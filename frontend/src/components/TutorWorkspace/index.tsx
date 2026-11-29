@@ -936,9 +936,12 @@ const includeNodeSources = useCallback(() => {
       setCurrentNode(action.nodeId);
       void updateTutorSession({ subject_id: subjectId, node_id: action.nodeId });
     }
-    if (action.type === 'practice') {
+    if (action.type === 'practice' || action.type === 'adaptive_quiz') {
       setAbility('practice');
-      void send(`请围绕「${action.label}」给我出 2 道巩固检测题。`, 'practice');
+      void send(`请围绕「${action.label}」结合我的学情档案给我出 3 道针对性巩固检测题。`, 'practice');
+    } else if (action.type === 'plan') {
+      setAbility('organize');
+      void send(`请结合我的个人学情档案与知识图谱先修顺序，围绕「${action.label}」及关联薄弱点制定可执行学习规划。`, 'organize');
     } else if (action.type === 'prereq') {
       setAbility('explain');
       void send(`知识图谱显示我的前置概念「${action.label}」薄弱，请先帮我通俗讲清「${action.label}」，再给 1 道检查题。`, 'explain');
@@ -1528,12 +1531,17 @@ const includeNodeSources = useCallback(() => {
                   {msg.messageType === 'quiz' && msg.payload?.quiz?.length > 0 && (
                     <PracticeCard questions={msg.payload.quiz as PracticeQuestion[]}
                                   subjectId={subjectId} nodeId={currentNode || null}
+                                  adaptation={msg.payload?.profile_adaptation || null}
                                   onAnswered={() => {
                                     loadNode(subjectId, currentNode);
                                     loadMap(subjectId);
                                   }}
                                   onAskExplain={() => startNodeActivity('learn')}
                                   onPracticeMore={() => startNodeActivity('practice')}
+                                  onFixPrereq={(concept) => {
+                                    setAbility('explain');
+                                    void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
+                                  }}
                                   onNextNode={map?.next_node && map.next_node.node_id !== currentNode ? () => {
                                     setCurrentNode(map.next_node!.node_id);
                                     updateTutorSession({ subject_id: subjectId, node_id: map.next_node!.node_id, ability: 'explain' });

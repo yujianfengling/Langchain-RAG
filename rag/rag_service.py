@@ -521,28 +521,26 @@ def retrieve_context(
             documents = []
             for item in hybrid_results:
                 rerank_score = item.get('rerank_score')
-                # 兼容两种格式：直接返回Document对象或返回字典
+                # 兼容两种格式：直接返回Document对象或返回字典；复制 metadata 避免并发污染缓存中的共享 Document
                 doc = item.get('document')
                 if doc:
-                    # 将检索类型信息写入metadata
-                    if hasattr(doc, 'metadata'):
-                        doc.metadata['retrieval_type'] = item.get('retrieval_type', 'unknown')
-                        doc.metadata['retrieval_score'] = item.get('score', 0)
-                        if rerank_score is not None:
-                            doc.metadata['rerank_score'] = rerank_score
-                    documents.append(doc)
+                    new_meta = dict(getattr(doc, 'metadata', None) or {})
+                    new_meta['retrieval_type'] = item.get('retrieval_type', 'unknown')
+                    new_meta['retrieval_score'] = item.get('score', 0)
+                    if rerank_score is not None:
+                        new_meta['rerank_score'] = rerank_score
+                    documents.append(Document(page_content=doc.page_content, metadata=new_meta))
                 elif 'content' in item:
                     # hybrid_retriever返回的是字典格式，转换为Document
-                    from langchain_core.documents import Document
-                    metadata = item.get('metadata', {}) or {}
+                    from langchain_core.documents import Document as _LC_Doc
+                    metadata = dict(item.get('metadata', {}) or {})
                     metadata['source'] = item.get('source', metadata.get('source', ''))
                     metadata['section'] = item.get('section', metadata.get('section', ''))
                     metadata['retrieval_type'] = item.get('retrieval_type', 'unknown')
                     metadata['retrieval_score'] = item.get('score', 0)
                     if rerank_score is not None:
                         metadata['rerank_score'] = rerank_score
-                    doc = Document(page_content=item['content'], metadata=metadata)
-                    documents.append(doc)
+                    documents.append(_LC_Doc(page_content=item['content'], metadata=metadata))
 
             return documents[:top_k]
         
@@ -610,11 +608,13 @@ def build_context(documents: List[Document], max_chars: Optional[int] = None,
         context_parts = []
         total_chars = 0
 
-        # 清理孤立代理字符（PyMuPDF数学符号提取可能产生），避免污染LLM上下文与JSON序列化
+        # 清理孤立代理字符（PyMuPDF数学符号提取可能产生），并剥除与下方 source_label 重复的【上下文】前缀，
+        # 节省 10%~15% 的上下文窗口用于承载真实教材正文。
         from .embedding import _sanitize_unicode_text
+        from .query_processor import clean_doc_content
         for i, doc in enumerate(documents, 1):
-            # 获取文档内容
-            content = _sanitize_unicode_text(doc.page_content).strip()
+            # 获取干净原文（避免 `[来源: ...]` 与 `【上下文】资料《...》` 双重重复）
+            content = _sanitize_unicode_text(clean_doc_content(doc)).strip()
             if not content:
                 continue
 

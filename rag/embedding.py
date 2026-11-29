@@ -16,8 +16,9 @@ import re
 import time
 import logging
 import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Union, Dict, Any
+from typing import TYPE_CHECKING, List, Optional, Union, Dict, Any, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供静态检查；运行时按需导入 langchain
     from langchain_core.documents import Document
@@ -59,6 +60,9 @@ LOAD_MODE_ONLINE = "online"
 VALID_LOAD_MODES = (LOAD_MODE_AUTO, LOAD_MODE_OFFLINE, LOAD_MODE_ONLINE)
 
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+# BAAI BGE 中文检索模型官方要求的非对称查询前缀（仅用于 embed_query，文档侧 embed_documents 绝不加，
+# 因此磁盘已有 FAISS 索引无需重建即可直接享受余弦区分度与召回率提升）
+BGE_ZH_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 
 # 孤立代理字符（lone surrogate）：PyMuPDF 提取数学符号时可能产生残缺的代理对，
 # 会导致 sentence-transformers tokenizer 抛出 TextEncodeInput 错误。
@@ -109,7 +113,8 @@ class BatchedHuggingFaceEmbeddings(Embeddings):
 
     def __init__(self, model_name: str, model_kwargs: dict = None,
                  encode_kwargs: dict = None, batch_size: int = 64,
-                 local_files_only: Optional[bool] = None):
+                 local_files_only: Optional[bool] = None,
+                 logical_model_name: Optional[str] = None):
         """
         初始化批量Embeddings包装器
 
@@ -119,6 +124,7 @@ class BatchedHuggingFaceEmbeddings(Embeddings):
             encode_kwargs: 编码参数
             batch_size: 批量处理大小
             local_files_only: 仅使用本地文件，不访问网络（透传给SentenceTransformer）
+            logical_model_name: 逻辑模型名（本地快照路径为哈希目录时用于识别 bge-*-zh）
         """
         try:
             from langchain_community.embeddings import HuggingFaceEmbeddings
@@ -127,14 +133,31 @@ class BatchedHuggingFaceEmbeddings(Embeddings):
             if local_files_only is not None:
                 kwargs["local_files_only"] = local_files_only
 
+            ident = f"{logical_model_name or ''} {model_name or ''}".lower()
+            inst_enabled = os.getenv("BGE_QUERY_INSTRUCTION", "1").strip().lower() not in (
+                "0", "false", "no", "off"
+            )
+            self._query_instruction = (
+                BGE_ZH_QUERY_INSTRUCTION
+                if (inst_enabled and "bge-" in ident and "-zh" in ident)
+                else ""
+            )
+
             self._batch_size = batch_size
+            self._cache_key_prefix = f"{logical_model_name or ''}::{model_name}"
+            self._query_cache: "OrderedDict[str, List[float]]" = OrderedDict()
+            self._query_cache_lock = threading.Lock()
+            self._query_cache_max = 512
             self._model = HuggingFaceEmbeddings(
                 model_name=model_name,
                 model_kwargs=kwargs,
                 encode_kwargs=encode_kwargs or {},
                 show_progress=False
             )
-            logger.info(f"[Embedding] 创建批量包装器: batch_size={batch_size}")
+            logger.info(
+                f"[Embedding] 创建批量包装器: batch_size={batch_size} "
+                f"bge_query_instruction={bool(self._query_instruction)}"
+            )
         except Exception as e:
             logger.error(f"[Embedding] 创建包装器失败: {e}")
             raise
@@ -247,7 +270,32 @@ class BatchedHuggingFaceEmbeddings(Embeddings):
         if _LONE_SURROGATE_RE.search(text):
             text = _LONE_SURROGATE_RE.sub('', text)
 
-        return self._model.embed_query(text)
+        # BGE 非对称检索前缀：仅对真实短查询生效（不作用于长段落或维度探测占位词）
+        stripped = text.strip()
+        if (self._query_instruction and stripped and stripped != "测试"
+                and len(stripped) <= 256
+                and not stripped.startswith(self._query_instruction)):
+            text = self._query_instruction + stripped
+
+        cache = getattr(self, "_query_cache", None)
+        cache_lock = getattr(self, "_query_cache_lock", None)
+        if cache is not None and cache_lock is not None and len(text) <= 512:
+            with cache_lock:
+                hit = cache.get(text)
+                if hit is not None:
+                    cache.move_to_end(text)
+                    return list(hit)
+
+        vec = self._model.embed_query(text)
+
+        if cache is not None and cache_lock is not None and len(text) <= 512:
+            with cache_lock:
+                cache[text] = list(vec)
+                cache.move_to_end(text)
+                if len(cache) > getattr(self, "_query_cache_max", 512):
+                    cache.popitem(last=False)
+
+        return vec
 
 
 # ============ 加载策略辅助函数 ============
@@ -449,6 +497,7 @@ def _build_embeddings(model_name: str, local_files_only: bool) -> BatchedHugging
         encode_kwargs=encode_kwargs,
         batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "64")),
         local_files_only=local_files_only,
+        logical_model_name=_get_model_name(),
     )
 
 

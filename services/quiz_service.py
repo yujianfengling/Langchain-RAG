@@ -587,6 +587,7 @@ def submit_attempt(
     linkage: Dict[str, Any] = {}
     if is_correct is not None:
         try:
+            import services.learning_handlers  # noqa: F401  确保非 Web 入口下作答联动处理器已注册
             from services.learning_events import emit_event
             ev = emit_event(
                 event_type="quiz_attempt_recorded",

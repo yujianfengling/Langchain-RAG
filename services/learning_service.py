@@ -46,11 +46,11 @@ TASK_STATUSES = ("TODO", "IN_PROGRESS", "COMPLETED")
 PLAN_STATUSES = ("ACTIVE", "COMPLETED", "ARCHIVED")
 
 # 计划生成 Prompt（严格 JSON）
-PLAN_PROMPT = """你是一名学习规划助手。请基于用户的学习目标与知识库知识点，生成一份分天的学习计划。
+PLAN_PROMPT = """你是一名学习规划助手。请基于用户的学习目标、知识库知识点及学情与图谱诊断，生成一份分天可执行的学习计划。
 
 ## 用户目标
 {goal}
-
+{profile_section}
 ## 知识库相关知识点（供参考，可补充但不超过目标范围）
 {context}
 
@@ -66,7 +66,7 @@ PLAN_PROMPT = """你是一名学习规划助手。请基于用户的学习目标
           "knowledge_point": "知识点",
           "task_type": "READ | REVIEW | QUIZ | PRACTICE",
           "title": "任务标题",
-          "description": "任务描述",
+          "description": "具体任务行动建议（说明看什么、练什么或重点防哪类错因）",
           "estimated_minutes": 30
         }}
       ]
@@ -77,8 +77,8 @@ PLAN_PROMPT = """你是一名学习规划助手。请基于用户的学习目标
 ## 规则
 1. 任务总数控制在 5-12 个之间，分布在 1-5 天内。
 2. 每天 1-3 个任务，task_type 覆盖 READ/REVIEW/QUIZ/PRACTICE 中至少两种。
-3. 任务基于知识库知识点，尽量贴近用户目标。
-4. estimated_minutes 为合理的分钟数估计。
+3. 若提供了【个人学情与知识图谱拓扑指引】：第 1 天优先安排「薄弱前置补齐（READ/PRACTICE）」与「遗忘预警复测（REVIEW/QUIZ）」，再安排核心薄弱知识点攻坚，已稳固知识点只做简要综合抽检或不重复铺垫基础；任务 description 结合学生真实高频错因给出可操作要求。
+4. estimated_minutes 为合理的分钟数估计，用词自然，不出现“知识库/画像/系统”等内部术语。
 """
 
 
@@ -510,8 +510,25 @@ def generate_plan(subject_id: str, goal: str, model: Optional[str] = None,
         except Exception:
             context = ""  # 检索失败不阻断计划生成
 
-        # 2. 构造 Prompt
-        prompt = PLAN_PROMPT.format(goal=goal.strip(), context=context or "（知识库中未检索到相关知识点）")
+        # 2. 构造 Prompt（融合个人学情档案与知识图谱先修拓扑链）
+        profile_section = ""
+        profile_adaptation: Dict[str, Any] = {"applied": False}
+        if user_id:
+            try:
+                from services.student_feedback import build_profile_generation_directive
+                directive = build_profile_generation_directive(
+                    user_id, subject_id, topic=goal.strip(), mode="plan"
+                )
+                profile_section = directive.get("prompt_section") or ""
+                profile_adaptation = directive.get("adaptation") or {"applied": False}
+            except Exception as e:
+                logger.debug(f"学习计划读取学情与图谱指引跳过: {e}")
+
+        prompt = PLAN_PROMPT.format(
+            goal=goal.strip(),
+            profile_section=profile_section,
+            context=context or "（知识库中未检索到相关知识点）",
+        )
 
         # 3. 调用 LLM
         answer = call_llm(prompt, system_message="你是智慧教育学习规划助手。", model=model)
@@ -573,6 +590,7 @@ def generate_plan(subject_id: str, goal: str, model: Optional[str] = None,
                 saved["budget"] = budget
         except Exception as e:
             logger.warning(f"计划预算校验失败（保留原状态）: {e}")
+        saved["profile_adaptation"] = profile_adaptation
         logger.info(f"学习计划已生成并保存: plan={saved['id']}, tasks={len(tasks)}")
         return saved
 

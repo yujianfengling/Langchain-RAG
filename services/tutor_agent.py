@@ -104,9 +104,9 @@ _ABILITY_PROMPTS: Dict[str, str] = {
 - 生成后简要说明覆盖的资料与未覆盖项，提示学生点击地图节点即可逐点学习。
 """,
     tutor_session.ABILITY_ORGANIZE: """
-## 当前能力：学习整理（笔记、提纲、学习安排）
-- 将当前内容整理为结构化可复用成果（笔记 / 提纲 / 计划 / 复习卡片），并调用 `save_artifact` 保存。
-- 规划学习安排前先调用 `get_learning_state` 读取真实薄弱点、待复习与时间预算；若超出预算需标明草案并请学生确认。
+## 当前能力：学习整理（笔记、提纲、学习规划）
+- 将当前内容整理为结构化可复用成果（笔记 / 提纲 / 计划 / 复习卡片），或生成可执行学习规划。
+- 规划学习安排时：先调用 `get_learning_state` 读取真实薄弱点、FSRS 遗忘预警、错因画像与图谱推荐攻克链（`recommended_chain`），再调用 `create_plan` 生成落库任务并结合 `save_artifact` 保存规划说明；正文清晰交代「先补哪个图谱前置 → 攻克哪个薄弱点 → 复测哪个遗忘项 → 针对哪类错因怎么练」。若超出时间预算需标明草案并请学生确认。
 """,
 }
 
@@ -348,7 +348,9 @@ def _summarize_tool_result(name: str, result: Dict[str, Any]) -> str:
         suffix += "（OCR）" if result.get("used_ocr") else ""
         return f"读取《{result.get('file_name')}》{suffix}"
     if name == "generate_practice":
-        return f"生成 {result.get('question_count', 0)} 道题（答案不下发）"
+        adap = result.get("profile_adaptation") or {}
+        adap_tag = f" · {adap.get('tier_label') or '学情定制'}" if adap.get("applied") else ""
+        return f"生成 {result.get('question_count', 0)} 道题（答案不下发{adap_tag}）"
     if name == "generate_node_lesson":
         return f"生成讲解《{result.get('title')}》"
     if name == "generate_knowledge_map":
@@ -358,14 +360,18 @@ def _summarize_tool_result(name: str, result: Dict[str, Any]) -> str:
     if name == "get_learning_state":
         mastery = result.get("mastery") or {}
         dist = mastery.get("distribution") or {}
+        chain_n = len(result.get("recommended_chain") or [])
+        chain_txt = f"，推荐链路 {chain_n} 步" if chain_n else ""
         return (f"知识点 {sum(dist.values())} 个，错题 {result.get('wrong_count', 0)} 道，"
-                f"待复习 {len(result.get('pending_reviews') or [])} 项")
+                f"待复习 {len(result.get('pending_reviews') or [])} 项{chain_txt}")
     if name == "save_artifact":
         return f"已保存成果《{result.get('title')}》"
     if name == "schedule_review":
         return f"已安排复习（到期 {result.get('due_date')}）"
     if name == "create_plan":
-        return f"生成计划《{result.get('title')}》"
+        adap = result.get("profile_adaptation") or {}
+        suffix = f"（{adap.get('tier_label')}）" if adap.get("applied") and adap.get("tier_label") else ""
+        return f"生成计划《{result.get('title')}》{suffix}"
     if name == "ask_user":
         return "等待学生确认"
     return "已完成"
@@ -376,8 +382,14 @@ def _message_type_from_trace(trace: List[Dict[str, Any]]) -> Dict[str, Any]:
     for step in reversed(trace):
         result = step.get("result") or {}
         if step.get("tool") == "generate_practice" and result.get("questions"):
-            return {"message_type": "quiz", "payload": {"quiz": result["questions"],
-                                                        "topic": result.get("topic")}}
+            return {
+                "message_type": "quiz",
+                "payload": {
+                    "quiz": result["questions"],
+                    "topic": result.get("topic"),
+                    "profile_adaptation": result.get("profile_adaptation"),
+                },
+            }
         if step.get("tool") == "generate_node_lesson":
             return {"message_type": "note",
                     "payload": {"artifact_id": result.get("artifact_id"),

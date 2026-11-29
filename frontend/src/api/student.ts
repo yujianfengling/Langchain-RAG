@@ -343,6 +343,31 @@ export interface TeacherFeedbackItem {
   teacher_graded_at?: string | null;
 }
 
+export interface LearningChainStep {
+  step_no: number;
+  phase: 'prereq' | 'weak_core' | 'forgetting_review' | 'next_unlock' | string;
+  phase_label: string;
+  concept: string;
+  node_id?: string | null;
+  action: 'prereq' | 'adaptive_quiz' | 'review' | 'explain' | 'practice' | string;
+  action_label: string;
+  reason: string;
+  unlocks_count?: number;
+  mastery_level?: number | null;
+  target_error_cause?: string | null;
+}
+
+export interface ProfileAdaptation {
+  applied: boolean;
+  difficulty_tier?: string;
+  tier_label?: string;
+  summary?: string;
+  targeted_error_causes?: string[];
+  weak_prerequisites?: string[];
+  graph_neighbors?: string[];
+  mastery_level?: number | null;
+}
+
 export interface StudentFeedbackSummary {
   subject_id: string;
   days: number;
@@ -354,6 +379,7 @@ export interface StudentFeedbackSummary {
     concept: string;
     reason: string;
   } | null;
+  learning_chain?: LearningChainStep[];
   summary: any;
   knowledge_points: StudentFeedbackPoint[];
   root_causes: {
@@ -398,6 +424,7 @@ export interface StudentGraphOverlay {
     weak_prerequisites: PrerequisiteEntry[];
     summary: string;
   }[];
+  recommended_chain?: LearningChainStep[];
 }
 
 export const getStudentFeedback = async (subjectId: string, days = 30)

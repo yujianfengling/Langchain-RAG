@@ -126,11 +126,123 @@ def get_rag_context(
             logger.info(
                 "按资料范围过滤检索结果: 选中=%d 候选=%d 命中=%d subject=%s",
                 len(source_filter), fetch_k, len(context_docs), subject_id)
+        # Small-to-Big 同源相邻分块窗口补全：对排名靠前但被切在半截（如定义后紧跟公式/例题下半步）的分块，
+        # 从内存已加载的同一份授权资料中无缝拼回紧邻下一块，不产生额外向量化开销、也不越过可见性边界。
+        context_docs = _expand_neighbor_window(context_docs, subject_id, question)
         return context_docs
     except Exception as e:
         error_msg = f"RAG检索失败: {str(e)}"
         logger.error(error_msg, exc_info=True)
         raise AIServiceError(error_msg)
+
+
+def _expand_neighbor_window(
+    docs: List[Any],
+    subject_id: Optional[str],
+    question: str,
+    max_expand_docs: int = 2,
+    max_extra_chars: int = 420,
+) -> List[Any]:
+    """同源顺延邻块补全（Small-to-Big Context Window）：
+    当高优命中块较短、以冒号/引出词结尾，或提问涉及推导/公式/步骤时，
+    自动从已驻留内存的同源文档中拼接紧邻的 `chunk_index + 1`，避免公式或例题下半截丢失。
+    """
+    if not docs or not subject_id:
+        return docs
+    try:
+        from rag.vector_store import GlobalFAISS, _safe_dir_name
+        from rag.query_processor import clean_doc_content, needs_neighbor_expansion
+
+        safe_name = _safe_dir_name(subject_id)
+        store = GlobalFAISS._instances.get(safe_name)
+        corpus = getattr(store, "documents", None) if store is not None else None
+        if not corpus:
+            return docs
+
+        # 建立并缓存 (来源标识, chunk_index) -> doc 映射，避免每次查询 O(N) 重扫语料
+        def _src_id(meta: Dict[str, Any]) -> str:
+            return str(meta.get("material_id") or meta.get("file_name") or meta.get("source") or "").strip()
+
+        cached_pair = getattr(store, "_neighbor_pos_cache", None)
+        if isinstance(cached_pair, tuple) and len(cached_pair) == 2 and cached_pair[0] == len(corpus):
+            by_pos = cached_pair[1]
+        else:
+            by_pos: Dict[tuple, Any] = {}
+            for cdoc in corpus:
+                cmeta = getattr(cdoc, "metadata", None) or {}
+                if not isinstance(cmeta, dict):
+                    continue
+                sid = _src_id(cmeta)
+                cidx = cmeta.get("chunk_index")
+                if sid and isinstance(cidx, int):
+                    by_pos[(sid, cidx)] = cdoc
+            try:
+                store._neighbor_pos_cache = (len(corpus), by_pos)
+            except Exception:
+                pass
+
+        if not by_pos:
+            return docs
+
+        existing_positions = set()
+        for d in docs:
+            m = getattr(d, "metadata", None) or {}
+            if isinstance(m, dict) and isinstance(m.get("chunk_index"), int):
+                existing_positions.add((_src_id(m), m.get("chunk_index")))
+
+        step_query = needs_neighbor_expansion(question)
+        expanded_count = 0
+        out: List[Any] = []
+
+        for rank_idx, doc in enumerate(docs):
+            meta = getattr(doc, "metadata", None)
+            if not isinstance(meta, dict) or expanded_count >= max_expand_docs or rank_idx >= 3:
+                out.append(doc)
+                continue
+            cidx = meta.get("chunk_index")
+            sid = _src_id(meta)
+            if not sid or not isinstance(cidx, int):
+                out.append(doc)
+                continue
+
+            clean_cur = clean_doc_content(doc)
+            incomplete_tail = clean_cur.endswith(("：", ":", "如下", "公式为", "表达式为", "步骤如下", "即", "得"))
+            should_expand = incomplete_tail or (step_query and rank_idx == 0) or len(clean_cur) < 220
+
+            next_key = (sid, cidx + 1)
+            next_doc = by_pos.get(next_key) if should_expand and next_key not in existing_positions else None
+            if next_doc is None:
+                out.append(doc)
+                continue
+
+            next_clean = clean_doc_content(next_doc)
+            if not next_clean or next_clean in clean_cur:
+                out.append(doc)
+                continue
+
+            snippet_extra = next_clean[:max_extra_chars].rstrip()
+            if len(next_clean) > max_extra_chars:
+                snippet_extra += "…"
+
+            new_meta = dict(meta)
+            new_meta["neighbor_expanded"] = True
+            merged_text = f"{clean_cur}\n{snippet_extra}"
+            try:
+                from langchain_core.documents import Document as _LCDoc
+                out.append(_LCDoc(page_content=merged_text, metadata=new_meta))
+            except ImportError:
+                class _SimpleDoc:
+                    def __init__(self, page_content, metadata):
+                        self.page_content = page_content
+                        self.metadata = metadata
+                out.append(_SimpleDoc(merged_text, new_meta))
+            existing_positions.add(next_key)
+            expanded_count += 1
+
+        return out
+    except Exception as e:
+        logger.debug(f"邻块窗口补全跳过: {e}")
+        return docs
 
 
 def build_context_string(context_docs: List) -> str:
@@ -189,9 +301,12 @@ def extract_sources(context_docs: List) -> List[Dict[str, Any]]:
             pass
         doc_type = metadata.get('type') or metadata.get('modality') or 'text'
 
-        # 原文片段：让学生能点开核对"回答依据的到底是哪段话"。
-        # 只截取真实检索到的 chunk，不拼接、不生成，杜绝编造引用。
-        content = getattr(doc, 'page_content', '') or ''
+        # 原文片段：让学生能点开核对"回答依据的到底是哪段话"（剥除入库【上下文】前缀，展示干净原文）。
+        try:
+            from rag.query_processor import clean_doc_content
+            content = clean_doc_content(doc)
+        except Exception:
+            content = getattr(doc, 'page_content', '') or ''
         snippet = re.sub(r'\s+', ' ', content).strip()[:300]
 
         # 章节/小节（有则给，没有不编）；2026-10-28：带父级标题链
@@ -515,6 +630,53 @@ def retrieve_and_build_context_scoped(
 
     seen = {_fingerprint(d) for d in docs}
     supplemented = 0
+    # 第 2 段优化：若全库候选池被其他资料挤占导致所选资料命中不足 top_k，
+    # 优先走引擎层范围下推（BM25 精确子集打分 + 向量深池过滤，不污染查询词向量）
+    if len(docs) < top_k and subject_id:
+        allowed_set = set()
+        for item in scope.get("selected") or []:
+            if item.get("doc_id"):
+                allowed_set.add(str(item["doc_id"]))
+            if item.get("material_id"):
+                allowed_set.add(f"m:{item['material_id']}")
+                allowed_set.add(str(item["material_id"]))
+            if item.get("file_name"):
+                allowed_set.add(str(item["file_name"]))
+                allowed_set.add(str(item["file_name"]).lower())
+        if allowed_set:
+            try:
+                from rag import hybrid_retriever
+                from services import teaching_access
+                from langchain_core.documents import Document as _LCDoc
+                threshold = float(min_score) if min_score is not None else 0.35
+                raw_scoped = hybrid_retriever.retrieve(
+                    query=question,
+                    subject_id=subject_id,
+                    top_k=top_k,
+                    candidate_k=max(top_k * 3, 15),
+                    threshold=threshold,
+                    allowed_sources=allowed_set,
+                )
+                scoped_docs = [
+                    _LCDoc(page_content=r["content"], metadata=dict(r.get("metadata") or {}))
+                    for r in (raw_scoped or []) if r.get("content")
+                ]
+                scoped_docs = teaching_access.filter_visible_documents(
+                    viewer_user_id, subject_id, scoped_docs
+                )
+                scoped_docs = _filter_existing_materials(scoped_docs, subject_id, viewer_user_id)
+                scoped_docs = material_scope.filter_documents_for_scope(scope, scoped_docs)
+                for doc in scoped_docs:
+                    if len(docs) >= top_k:
+                        break
+                    fp = _fingerprint(doc)
+                    if fp not in seen:
+                        seen.add(fp)
+                        docs.append(doc)
+                        supplemented += 1
+            except Exception as e:
+                logger.debug(f"引擎层范围下推检索跳过，回退逐文件补充: {e}")
+
     if len(docs) < top_k:
         for item in scope.get("selected") or []:
             if len(docs) >= top_k:

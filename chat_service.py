@@ -369,9 +369,14 @@ def chat_with_ai(
             except Exception as e:
                 logger.error(f"会话上下文处理失败: {e}", exc_info=True)
 
-        # 1. RAG检索（通过ai_service公共接口）
+        # 1. RAG检索（先对多轮指代/省略做确定性主题补全，不修改发给大模型的原问题）
         try:
-            context_docs = get_rag_context(question, subject_id, _default_top_k(),
+            from rag.query_processor import rewrite_conversational_query
+            rag_query = rewrite_conversational_query(question, history)
+        except Exception:
+            rag_query = question
+        try:
+            context_docs = get_rag_context(rag_query, subject_id, _default_top_k(),
                                            viewer_user_id=user_id,
                                            source_filter=source_filter)
             context_used = len(context_docs) > 0
@@ -623,10 +628,15 @@ def chat_stream(
             except Exception as e:
                 logger.error(f"写入用户消息失败: {e}", exc_info=True)
 
-        # 3. RAG检索（V2.5.4：记录 rag_start/rag_end）
+        # 3. RAG检索（V2.5.4：记录 rag_start/rag_end；支持多轮指代主题补全）
         rag_start = time.time()
         try:
-            context_docs = get_rag_context(question, subject_id, _default_top_k(),
+            from rag.query_processor import rewrite_conversational_query
+            rag_query = rewrite_conversational_query(question, history)
+        except Exception:
+            rag_query = question
+        try:
+            context_docs = get_rag_context(rag_query, subject_id, _default_top_k(),
                                            viewer_user_id=user_id,
                                            source_filter=source_filter)
             context_used = len(context_docs) > 0

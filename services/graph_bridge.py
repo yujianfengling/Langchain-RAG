@@ -67,15 +67,42 @@ def _token_overlap(a: str, b: str) -> float:
     return inter / union if union else 0.0
 
 
+_GRAPH_MEM_CACHE: Dict[Tuple[str, str], Tuple[float, int, Dict[str, Any]]] = {}
+
+
 def load_subject_graph(subject_id: str) -> Optional[Dict[str, Any]]:
-    """安全加载学科知识图谱（不存在或读取失败返回 None，不抛异常）。"""
+    """安全加载学科知识图谱（带 (mtime, size) 校验的内存缓存，避免每次检索重复读盘解析 JSON）。"""
     if not subject_id:
         return None
     try:
+        import os
+        from config.path_config import get_data_dir
+        from rag.vector_store import _safe_dir_name
+
+        data_root = str(get_data_dir())
+        gpath = os.path.join(data_root, "knowledge_graph", f"{_safe_dir_name(subject_id)}.json")
+        cache_key = (data_root, subject_id)
+        try:
+            st = os.stat(gpath)
+            fp = (st.st_mtime, st.st_size)
+        except OSError:
+            _GRAPH_MEM_CACHE.pop(cache_key, None)
+            fp = None
+
+        if fp is not None:
+            cached = _GRAPH_MEM_CACHE.get(cache_key)
+            if cached is not None and cached[0] == fp[0] and cached[1] == fp[1]:
+                return cached[2]
+
         from rag.knowledge_graph import load_knowledge_graph
         graph = load_knowledge_graph(subject_id)
         if not graph or not isinstance(graph.get("nodes"), list):
+            _GRAPH_MEM_CACHE.pop(cache_key, None)
             return None
+        if fp is not None:
+            if len(_GRAPH_MEM_CACHE) > 32:
+                _GRAPH_MEM_CACHE.clear()
+            _GRAPH_MEM_CACHE[cache_key] = (fp[0], fp[1], graph)
         return graph
     except Exception as e:
         logger.debug(f"加载学科知识图谱跳过 subject={subject_id}: {e}")
@@ -490,6 +517,7 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
 
     nodes = [dict(n) for n in (graph.get("nodes") or [])]
     _, node_to_kps = align_labels_to_graph(list(kp_records.keys()), nodes)
+    _, downstream_adj, norm_to_canon = _build_prereq_adjacency(graph, lmap)
 
     today_str = date.today().isoformat()
     soon_str = (date.today() + timedelta(days=2)).isoformat()
@@ -512,6 +540,8 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
 
         # 同时关联学习路线节点，点击图谱节点可以直接定位到伴学路线
         nnorm = normalize_concept(nlabel)
+        canon_self = norm_to_canon.get(nnorm, nlabel)
+        down_list = [d for d, _ in downstream_adj.get(canon_self, [])]
         map_hit = map_by_norm.get(nnorm)
         if not map_hit:
             for mn in map_nodes:
@@ -535,6 +565,8 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
                 "consolidated": False,
                 "matched_kps": matched_kps,
                 "map_node_id": map_hit.get("node_id") if map_hit else None,
+                "unlocks_count": len(down_list),
+                "downstream_concepts": down_list[:4],
                 "prerequisite_diagnosis": None,
             }
             continue
@@ -597,16 +629,22 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
             "consolidated": consolidated,
             "matched_kps": matched_kps,
             "map_node_id": map_hit.get("node_id") if map_hit else None,
+            "unlocks_count": len(down_list),
+            "downstream_concepts": down_list[:4],
             "prerequisite_diagnosis": prereq_diag,
         }
 
     root_causes.sort(key=lambda r: (r["mastery_level"], -r["wrong_count"]))
+    recommended_chain = build_personalized_learning_chain(
+        user_id, subject_id, graph=graph, learning_map=lmap, max_steps=4,
+    )
     return {
         "exists": True,
         "subject_id": subject_id,
         "graph": {**graph, "nodes": nodes},
         "summary": counts,
         "root_causes": root_causes[:6],
+        "recommended_chain": recommended_chain,
     }
 
 
@@ -1005,6 +1043,258 @@ def query_concept_context(
     return out
 
 
+def build_personalized_learning_chain(
+    user_id: Optional[str],
+    subject_id: str,
+    *,
+    graph: Optional[Dict[str, Any]] = None,
+    learning_map: Optional[Dict[str, Any]] = None,
+    max_steps: int = 4,
+) -> List[Dict[str, Any]]:
+    """
+    构建「知识图谱拓扑 × 个人学情档案」驱动的推荐攻克与规划链路（零 LLM 开销、100% 基于真实记录）。
+
+    排序优先级（严格遵循认知先修顺序与记忆规律）：
+    1. prereq（先补根因前置）：薄弱/遗忘知识点上游尚未掌握的图谱先修概念，优先打通阻塞链；
+    2. weak_core（攻克高杠杆薄弱）：按「图谱支撑后续节点数 + 独立答错次数 + 掌握缺口」挑出核心薄弱点；
+    3. forgetting_review（抗遗忘间隔复测）：FSRS 已到期或保持率偏低的概念，趁未彻底遗忘快速提取复测；
+    4. next_unlock（解锁下一图谱概念）：前置已稳固、尚未评估或巩固中的下一顺位节点。
+    """
+    if not user_id or not subject_id:
+        return []
+    try:
+        from services.auth_service import LEGACY_USERNAME
+        if user_id == LEGACY_USERNAME or user_id == "default_user":
+            return []
+    except Exception:
+        pass
+
+    if graph is None:
+        graph = load_subject_graph(subject_id)
+    if learning_map is None:
+        try:
+            from services import knowledge_map
+            learning_map = knowledge_map.get_map(subject_id)
+        except Exception:
+            learning_map = None
+
+    upstream, downstream, norm_to_canon = _build_prereq_adjacency(graph, learning_map)
+    map_nodes = [
+        n for n in ((learning_map or {}).get("nodes") or [])
+        if n.get("level") != "chapter" and n.get("label")
+    ]
+    map_id_by_norm = {normalize_concept(n["label"]): n.get("node_id") for n in map_nodes}
+
+    def _clean_label(raw: str) -> str:
+        s = str(raw or "").strip()
+        if "（重点讲：" in s:
+            s = s.split("（重点讲：", 1)[0].strip()
+        return s
+
+    def _unlock_cnt(label: str) -> int:
+        c = norm_to_canon.get(normalize_concept(label), label)
+        return len(downstream.get(c, []))
+
+    def _node_id_for(label: str) -> Optional[str]:
+        nn = normalize_concept(label)
+        if nn in map_id_by_norm:
+            return map_id_by_norm[nn]
+        for mn in map_nodes:
+            mnorm = normalize_concept(mn.get("label") or "")
+            if len(mnorm) >= 2 and (nn in mnorm or mnorm in nn):
+                return mn.get("node_id")
+        return None
+
+    try:
+        from services import fsrs_scheduler, learning_data, mastery_service, quiz_service
+        points = mastery_service.list_mastery(user_id, subject_id) or []
+        cards = fsrs_scheduler.list_cards(user_id, subject_id) or []
+    except Exception as e:
+        logger.debug(f"构建个性化学习链读取数据跳过: {e}")
+        return []
+
+    # 读取近期高频错因（用于给出针对性行动说明）
+    top_cause_label: Optional[str] = None
+    try:
+        conn = learning_data._get_db()
+        try:
+            learning_data.ensure_columns(conn, "quiz_attempts")
+            c_rows = conn.execute(
+                """SELECT error_code, COUNT(*) AS cnt FROM quiz_attempts
+                   WHERE user_id=? AND subject_id=? AND error_code IS NOT NULL AND error_code != ''
+                   GROUP BY error_code ORDER BY cnt DESC LIMIT 1""",
+                (user_id, subject_id),
+            ).fetchall()
+            if c_rows:
+                code = str(c_rows[0]["error_code"] or "").strip()
+                top_cause_label = quiz_service.ERROR_CAUSES.get(code)
+        finally:
+            conn.close()
+    except Exception:
+        top_cause_label = None
+
+    cards_by_kpid = {c["knowledge_point_id"]: c for c in cards if c.get("knowledge_point_id")}
+    today_str = date.today().isoformat()
+    soon_str = (date.today() + timedelta(days=2)).isoformat()
+
+    metrics_by_label: Dict[str, Dict[str, Any]] = {}
+    weak_candidates: List[Dict[str, Any]] = []
+    forgetting_candidates: List[Dict[str, Any]] = []
+    assessed_norms: Set[str] = set()
+    weak_norms: Set[str] = set()
+
+    for p in points:
+        raw_kp = str(p.get("knowledge_point") or "").strip()
+        if not raw_kp or raw_kp == "待确认":
+            continue
+        kp_clean = _clean_label(raw_kp)
+        lvl, ev, wrong = _effective_mastery(p)
+        metrics_by_label[raw_kp] = {"mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong}
+        metrics_by_label[kp_clean] = {"mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong}
+        kn = normalize_concept(kp_clean)
+        if lvl is not None and ev > 0:
+            assessed_norms.add(kn)
+        card = cards_by_kpid.get(p.get("knowledge_point_id") or "")
+        ret = card.get("retrievability") if card else None
+        due = card.get("due") if card else None
+
+        if lvl is not None and ev > 0 and (lvl < 0.5 or (wrong > 0 and lvl < 0.65)):
+            weak_norms.add(kn)
+            weak_candidates.append({
+                "concept": kp_clean,
+                "raw_kp": raw_kp,
+                "mastery_level": round(lvl, 4),
+                "wrong_count": wrong,
+                "unlocks_count": _unlock_cnt(kp_clean),
+            })
+        elif lvl is not None and ev > 0 and (
+            (ret is not None and ret < 0.78) or (due is not None and due <= soon_str and lvl >= 0.5)
+        ):
+            forgetting_candidates.append({
+                "concept": kp_clean,
+                "mastery_level": round(lvl, 4),
+                "retrievability": ret,
+                "due_date": due,
+                "overdue": bool(due and due < today_str),
+                "unlocks_count": _unlock_cnt(kp_clean),
+            })
+
+    chain: List[Dict[str, Any]] = []
+    used_norms: Set[str] = set()
+
+    def _push(phase: str, phase_label: str, concept: str, action: str, action_label: str,
+              reason: str, mastery_val: Optional[float] = None) -> None:
+        clean = _clean_label(concept)
+        nn = normalize_concept(clean)
+        if not clean or not nn or nn in used_norms or len(chain) >= max_steps:
+            return
+        used_norms.add(nn)
+        chain.append({
+            "step_no": len(chain) + 1,
+            "phase": phase,
+            "phase_label": phase_label,
+            "concept": clean,
+            "node_id": _node_id_for(clean),
+            "action": action,
+            "action_label": action_label,
+            "reason": reason,
+            "unlocks_count": _unlock_cnt(clean),
+            "mastery_level": mastery_val,
+            "target_error_cause": top_cause_label,
+        })
+
+    # 1) 先补根因前置：从薄弱点反查知识图谱先修缺口
+    weak_candidates.sort(key=lambda w: (-w["unlocks_count"], -w["wrong_count"], w["mastery_level"]))
+    for w in weak_candidates:
+        diag = diagnose_prerequisites(
+            w["concept"], metrics_by_label, graph=graph, learning_map=learning_map, mode="student"
+        )
+        if diag.get("root_cause_type") == "prerequisite_gap" and diag.get("weak_prerequisites"):
+            pre = diag["weak_prerequisites"][0]
+            pre_name = pre["concept"]
+            _push(
+                "prereq",
+                "先补前置",
+                pre_name,
+                "prereq",
+                "AI 补前置",
+                f"它是薄弱点「{w['concept']}」的{pre.get('role') or '先修基础'}，先补齐再往后推最高效",
+                pre.get("mastery_level"),
+            )
+            break
+
+    # 2) 攻克高杠杆核心薄弱点（结合错因定制练习/精讲）
+    for w in weak_candidates:
+        if len(chain) >= max(2, max_steps - 1):
+            break
+        pct = round((w["mastery_level"] or 0) * 100)
+        cause_hint = f"，结合近期「{top_cause_label}」倾向出变式题" if top_cause_label else ""
+        unlock_hint = f"，打通后支撑后续 {w['unlocks_count']} 个概念" if w["unlocks_count"] > 0 else ""
+        _push(
+            "weak_core",
+            "薄弱攻坚",
+            w["concept"],
+            "adaptive_quiz",
+            "定制练题",
+            f"当前掌握约 {pct}%（错 {w['wrong_count']} 次）{unlock_hint}{cause_hint}",
+            w["mastery_level"],
+        )
+
+    # 3) FSRS 抗遗忘复测
+    forgetting_candidates.sort(
+        key=lambda f: (not f["overdue"], f["retrievability"] if f["retrievability"] is not None else 1.0)
+    )
+    for f in forgetting_candidates:
+        if len(chain) >= max_steps:
+            break
+        ret_str = f"保持率 {round(f['retrievability'] * 100)}%" if f.get("retrievability") is not None else "已到复测期"
+        _push(
+            "forgetting_review",
+            "抗遗忘复测",
+            f["concept"],
+            "review",
+            "间隔复测",
+            f"FSRS 预警（{ret_str}），2 道短题快速唤醒记忆",
+            f["mastery_level"],
+        )
+
+    # 4) 图谱/学习路线下一顺位进阶解锁（挑上游先修无薄弱的核心未评估概念）
+    if len(chain) < max_steps:
+        all_graph_nodes = list((graph or {}).get("nodes") or [])
+        cand_next: List[Tuple[int, float, str]] = []
+        for n in all_graph_nodes:
+            lbl = _clean_label(n.get("label") or n.get("id") or "")
+            nn = normalize_concept(lbl)
+            if len(nn) < 2 or nn in used_norms or nn in assessed_norms:
+                continue
+            canon = norm_to_canon.get(nn, lbl)
+            prereqs = upstream.get(canon, [])
+            if any(normalize_concept(pr) in weak_norms for pr, _ in prereqs):
+                continue
+            cand_next.append((_unlock_cnt(lbl), float(n.get("weight") or 1.0), lbl))
+        cand_next.sort(key=lambda x: (-x[0], -x[1]))
+        if cand_next and (assessed_norms or weak_candidates or forgetting_candidates):
+            unlock_n, _, next_lbl = cand_next[0]
+            _push(
+                "next_unlock",
+                "图谱进阶",
+                next_lbl,
+                "explain",
+                "AI 精讲",
+                f"先修基础已就绪" + (f"，掌握后可衔接 {unlock_n} 个关联概念" if unlock_n > 0 else "，可顺势推进新概念"),
+                None,
+            )
+        elif not cand_next and map_nodes and (assessed_norms or weak_candidates or forgetting_candidates):
+            for mn in map_nodes:
+                lbl = _clean_label(mn.get("label") or "")
+                nn = normalize_concept(lbl)
+                if nn and nn not in used_norms and nn not in assessed_norms:
+                    _push("next_unlock", "路线推进", lbl, "explain", "AI 精讲", "按课程路线顺延学习下一节点", None)
+                    break
+
+    return chain
+
+
 __all__ = [
     "normalize_concept",
     "load_subject_graph",
@@ -1015,4 +1305,5 @@ __all__ = [
     "build_class_graph_overlay",
     "expand_query_with_graph",
     "query_concept_context",
+    "build_personalized_learning_chain",
 ]

@@ -150,11 +150,16 @@ const ProfilePage: React.FC = () => {
     else if ((feedback.error_causes?.length || 0) > 0) setSignalTab('causes');
   }, [feedback]);
 
-  const jumpStudy = useCallback((kp: string, action: 'explain' | 'practice' | 'prereq' | 'review') => {
+  const jumpStudy = useCallback((
+    kp: string,
+    action: 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan',
+    nodeId?: string | null,
+  ) => {
     if (!currentSubjectId) return;
     const qs = new URLSearchParams();
     qs.set('subject', currentSubjectId);
-    qs.set('kp', kp);
+    if (kp) qs.set('kp', kp);
+    if (nodeId) qs.set('node', nodeId);
     qs.set('action', action);
     navigate(`/student?${qs.toString()}`);
   }, [currentSubjectId, navigate]);
@@ -682,6 +687,95 @@ const ProfilePage: React.FC = () => {
             </Col>
           </Row>
 
+          {/* 图谱 × 个人学情档案 → 推荐攻克链与 AI 规划/定制出题闭环带 */}
+          {hasLearningData && (
+            <Card
+              size="small"
+              style={{ marginBottom: 14, background: '#fafbff', borderColor: '#dbeafe' }}
+              styles={{ body: { padding: '10px 14px' } }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <Space size={8} wrap style={{ flex: 1, minWidth: 260 }}>
+                  <Tag color="geekblue" style={{ margin: 0, fontWeight: 600 }}>
+                    <ApiOutlined style={{ marginRight: 4 }} />
+                    图谱×学情攻克链
+                  </Tag>
+                  {(feedback?.learning_chain?.length || 0) > 0 ? (
+                    feedback!.learning_chain!.map((step, idx) => {
+                      const phaseColor =
+                        step.phase === 'prereq' ? '#dc2626'
+                        : step.phase === 'weak_core' ? '#d97706'
+                        : step.phase === 'forgetting_review' ? '#7c3aed'
+                        : '#0284c7';
+                      return (
+                        <React.Fragment key={step.step_no}>
+                          {idx > 0 && <RightOutlined style={{ fontSize: 10, color: '#94a3b8' }} />}
+                          <Tooltip title={`${step.reason}（点击立即执行：${step.action_label}）`}>
+                            <button
+                              type="button"
+                              onClick={() => jumpStudy(
+                                step.concept,
+                                (step.action as any) || 'explain',
+                                step.node_id,
+                              )}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                padding: '3px 10px',
+                                borderRadius: 99,
+                                border: '1px solid #e2e8f0',
+                                background: '#ffffff',
+                                cursor: 'pointer',
+                                fontSize: 12,
+                              }}
+                            >
+                              <span style={{
+                                fontSize: 11, fontWeight: 700, color: phaseColor,
+                              }}>
+                                {step.step_no}.{step.phase_label}
+                              </span>
+                              <span style={{ fontWeight: 500, color: '#1e293b' }}>{step.concept}</span>
+                            </button>
+                          </Tooltip>
+                        </React.Fragment>
+                      );
+                    })
+                  ) : (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      已汇总掌握度与错因记录，可一键结合知识图谱制定分天学习规划或靶向变式练习
+                    </Text>
+                  )}
+                </Space>
+
+                <Space size={8} wrap>
+                  <Button
+                    size="small"
+                    icon={<FormOutlined />}
+                    onClick={() => jumpStudy(
+                      feedback?.learning_chain?.[0]?.concept
+                      || feedback?.next_action?.concept
+                      || kpList[0]?.knowledge_point
+                      || '',
+                      'adaptive_quiz',
+                    )}
+                  >
+                    按画像定制出题
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    ghost
+                    icon={<RobotOutlined />}
+                    onClick={() => jumpStudy('', 'plan')}
+                  >
+                    AI 专属学习规划
+                  </Button>
+                </Space>
+              </div>
+            </Card>
+          )}
+
           {/* 4 模块标签区：把原本 3500px 的纵向长页拆为 4 个一屏可读的清晰模块 */}
           <Card size="small" styles={{ body: { padding: '8px 16px 16px' } }}>
             <Tabs
@@ -801,8 +895,8 @@ const ProfilePage: React.FC = () => {
                                           精讲
                                         </Button>
                                         <Button size="small" type="link" icon={<FormOutlined />} style={{ padding: '0 4px' }}
-                                                onClick={() => jumpStudy(r.knowledge_point, 'practice')}>
-                                          练题
+                                                onClick={() => jumpStudy(r.knowledge_point, 'adaptive_quiz')}>
+                                          定制练
                                         </Button>
                                       </Space>
                                     );
@@ -929,6 +1023,10 @@ const ProfilePage: React.FC = () => {
                                     <Button key="ex" size="small" type="link" style={{ padding: 0 }}
                                             onClick={() => jumpStudy(w.knowledge_point!, 'explain')}>
                                       精讲
+                                    </Button>,
+                                    <Button key="qz" size="small" type="link" style={{ padding: 0 }}
+                                            onClick={() => jumpStudy(w.knowledge_point!, 'adaptive_quiz')}>
+                                      定制练
                                     </Button>,
                                   ] : undefined}
                                 >

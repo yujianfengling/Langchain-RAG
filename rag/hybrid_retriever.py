@@ -110,6 +110,8 @@ def _reset_retrieval_diagnostics() -> None:
             "graph_expanded": False,
             "graph_entities": [],
             "graph_neighbors": [],
+            "sub_queries": [],
+            "threshold_relaxed": False,
             "candidate_count": 0,
             "rerank_available": False,
             "fallback_reason": None,
@@ -314,9 +316,10 @@ def retrieve(
     rrf_k: int = 60,
     candidate_k: Optional[int] = None,
     use_graph: Optional[bool] = None,
+    allowed_sources: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """
-    执行混合检索：向量检索 + BM25关键词检索，RRF融合排序
+    执行混合检索：向量检索 + BM25关键词检索 + 图谱扩展 + 子问题拆解 + 多信号精排与去重
 
     Args:
         query: 用户查询
@@ -328,18 +331,21 @@ def retrieve(
         rrf_k: RRF参数
         candidate_k: 每路召回条数。None 时：开了 Cross-Encoder 用 max(top_k*4, 20)，
             否则等于 top_k。调用方传入时至少取 top_k，这样 RRF 能看见比最终条数更多的候选。
+        use_graph: 是否启用知识图谱 1 跳扩展（None 读 GRAPH_RAG_ENABLED，默认开启）
+        allowed_sources: 允许的来源文件名/doc_id 集合（None 表示全范围；传入时在引擎层直接预过滤）
 
     Returns:
-        检索结果列表，每个元素包含：
-        - content: 文本内容
-        - source: 来源文件
-        - score: 融合分数（RRF 或单路原始分）
-        - rerank_score: Cross-Encoder 分数；未重排时为 None
-        - retrieval_type: "vector" | "bm25" | "hybrid"
+        检索结果列表
     """
     result_lists = []
     _reset_retrieval_diagnostics()
     from . import reranker
+    from .bm25_retriever import register_subject_vocabulary
+    from .query_processor import decompose_complex_query, post_fusion_rerank_and_diversify
+
+    if subject_id:
+        register_subject_vocabulary(subject_id)
+
     rerank_on = reranker.enabled()
     if candidate_k is None:
         fetch_k = max(top_k * 4, 20) if rerank_on else top_k
@@ -349,9 +355,14 @@ def retrieve(
             # 显式候选池不能把 Cross-Encoder 的召回深度缩回去
             fetch_k = max(fetch_k, top_k * 4, 20)
 
-    # 1. 向量检索（返回 (results, reason)；reason为None表示成功）
+    # 1. 向量检索（保持无 allowed_sources 时的 4 参数签名，兼容既有单元测试 mock）
     if use_vector:
-        vector_results, vector_reason = _vector_search(query, subject_id, fetch_k, threshold)
+        if allowed_sources is not None:
+            vector_results, vector_reason = _vector_search(
+                query, subject_id, fetch_k, threshold, allowed_sources=allowed_sources
+            )
+        else:
+            vector_results, vector_reason = _vector_search(query, subject_id, fetch_k, threshold)
         if vector_reason is not None:
             # 向量检索不可用：明确记录降级原因，不参与融合
             with _retrieval_lock:
@@ -370,7 +381,10 @@ def retrieve(
         if subject_id not in _bm25_retrievers:
             _load_bm25_index(subject_id)
         if subject_id in _bm25_retrievers:
-            bm25_results = _bm25_search(query, subject_id, fetch_k)
+            if allowed_sources is not None:
+                bm25_results = _bm25_search(query, subject_id, fetch_k, allowed_sources=allowed_sources)
+            else:
+                bm25_results = _bm25_search(query, subject_id, fetch_k)
             result_lists.append(bm25_results)
             with _retrieval_lock:
                 _retrieval_info["bm25_available"] = True
@@ -380,7 +394,38 @@ def retrieve(
             with _retrieval_lock:
                 _retrieval_info["bm25_available"] = False
 
-    # 2.5 轻量 GraphRAG 概念扩展（零额外 LLM，无图谱时直接跳过）
+    # 2.4 对比/并列型多概念子查询补充召回：
+    # 子查询已是抽出的明确实体名，优先走亚毫秒级稀疏倒排 BM25，避免串行发起多次慢速 Transformer 编码；
+    # 仅在未启用/无命中 BM25 时才回退向量子查询。
+    sub_queries = decompose_complex_query(query)
+    if len(sub_queries) >= 2:
+        sub_k = max(2, min(fetch_k, top_k))
+        added_subs = False
+        for sq in sub_queries:
+            sq_hits: List[Dict[str, Any]] = []
+            if use_bm25 and subject_id in _bm25_retrievers:
+                bm_sub = (
+                    _bm25_search(sq, subject_id, sub_k, allowed_sources=allowed_sources)
+                    if allowed_sources is not None
+                    else _bm25_search(sq, subject_id, sub_k)
+                )
+                sq_hits.extend(bm_sub)
+            if not sq_hits and use_vector and _retrieval_info.get("vector_available"):
+                vec_sub, vec_err = (
+                    _vector_search(sq, subject_id, sub_k, threshold, allowed_sources=allowed_sources)
+                    if allowed_sources is not None
+                    else _vector_search(sq, subject_id, sub_k, threshold)
+                )
+                if vec_err is None:
+                    sq_hits.extend(vec_sub)
+            if sq_hits:
+                result_lists.append(sq_hits)
+                added_subs = True
+        if added_subs:
+            with _retrieval_lock:
+                _retrieval_info["sub_queries"] = list(sub_queries)
+
+    # 2.5 轻量 GraphRAG 概念扩展（BM25 稀疏倒排亚毫秒级召回为主，零额外模型编码延迟；仅 BM25 无命中时才调向量）
     graph_on = (
         os.getenv("GRAPH_RAG_ENABLED", "true").strip().lower() not in ("0", "false", "no")
         if use_graph is None else bool(use_graph)
@@ -394,10 +439,19 @@ def retrieve(
                 g_k = min(fetch_k, max(top_k, 4))
                 g_results: List[Dict[str, Any]] = []
                 if use_bm25 and subject_id in _bm25_retrievers:
-                    for item in _bm25_search(expanded_q, subject_id, g_k):
+                    bm_extra = (
+                        _bm25_search(expanded_q, subject_id, g_k, allowed_sources=allowed_sources)
+                        if allowed_sources is not None
+                        else _bm25_search(expanded_q, subject_id, g_k)
+                    )
+                    for item in bm_extra:
                         g_results.append({**item, "retrieval_type": "graph_bm25"})
-                elif use_vector:
-                    vec_extra, vec_err = _vector_search(expanded_q, subject_id, g_k, threshold)
+                if not g_results and use_vector and _retrieval_info.get("vector_available"):
+                    vec_extra, vec_err = (
+                        _vector_search(expanded_q, subject_id, g_k, threshold, allowed_sources=allowed_sources)
+                        if allowed_sources is not None
+                        else _vector_search(expanded_q, subject_id, g_k, threshold)
+                    )
                     if vec_err is None:
                         for item in vec_extra:
                             g_results.append({**item, "retrieval_type": "graph_vector"})
@@ -413,26 +467,32 @@ def retrieve(
         except Exception as e:
             logger.debug(f"图谱扩展检索跳过: {e}")
 
-    # 3. 结果融合
+    # 3. 结果融合 + 精排 + 多样性去重
     if not result_lists:
         _finalize_retrieval_mode()
         return []
 
     if len(result_lists) == 1:
-        # 单路检索：保留候选，交给重排后截断
+        # 单路检索：保留候选，交给精排与去重后截断
         fused = result_lists[0]
     else:
-        # 多路检索，RRF融合（不先截断，否则重排没有候选空间）
+        # 多路检索，RRF融合（不先截断，否则重排与去重没有候选空间）
         fused = reciprocal_rank_fusion(result_lists, k=rrf_k)
 
     with _retrieval_lock:
         _retrieval_info["candidate_count"] = len(fused)
     if rerank_on:
-        fused, rerank_used = reranker.rerank(query, fused, top_k)
+        ce_pool = max(top_k * 2, min(len(fused), 16))
+        fused, rerank_used = reranker.rerank(query, fused, ce_pool)
         with _retrieval_lock:
             _retrieval_info["rerank_available"] = bool(rerank_used)
+        fused = post_fusion_rerank_and_diversify(
+            query, fused, top_k, preserve_primary_score=bool(rerank_used)
+        )
     else:
-        fused = fused[:top_k]
+        fused = post_fusion_rerank_and_diversify(
+            query, fused, top_k, preserve_primary_score=False
+        )
 
     _finalize_retrieval_mode()
 
@@ -464,16 +524,19 @@ def _vector_search(
     query: str,
     subject_id: str,
     top_k: int,
-    threshold: float
+    threshold: float,
+    allowed_sources: Optional[set] = None,
 ):
     """
-    执行向量检索
+    执行向量检索（支持单次 FAISS 查询内的自适应软阈值兜底与可选资料范围过滤）
 
     Returns:
         (results, reason)：reason为None表示成功；否则为降级原因
         （embedding_load_failed | faiss_index_missing | vector_search_failed）
     """
     from .embedding import get_embedding_status
+    from .bm25_retriever import _doc_matches_allowed
+    from .query_processor import clean_query_text
 
     # 获取Embedding模型（失败时快速返回明确原因，不静默）
     try:
@@ -490,26 +553,51 @@ def _vector_search(
     if vector_store is None:
         return [], "faiss_index_missing"
 
+    search_k = top_k
+    if allowed_sources is not None:
+        search_k = min(max(1, vector_store.count()), max(top_k * 8, 80))
+
+    vec_query = clean_query_text(query) or query
     try:
-        # v2.6：取回真实相似度并按 threshold 过滤。
-        # 此前 distances 在 vector_store 内被丢弃，threshold 形同虚设，
-        # 毫不相关的 chunk 会一路进入 RRF → rerank → LLM 上下文。
-        scored = vector_store.similarity_search(
-            query, k=top_k, with_scores=True, score_threshold=threshold)
+        # 一次 FAISS 检索取回原始余弦相似度，在内存侧完成阈值与软回退判定（零额外编码开销）
+        raw_scored = vector_store.similarity_search(
+            vec_query, k=search_k, with_scores=True, score_threshold=None
+        )
     except Exception as e:
         logger.error(f"向量检索失败: {str(e)}", exc_info=True)
         return [], "vector_search_failed"
 
-    formatted = []
-    for result in scored:
-        # with_scores=True 返回 (Document, similarity)
+    pairs = []
+    for result in raw_scored:
         if isinstance(result, tuple) and len(result) == 2:
             doc, score = result
         else:
             doc, score = result, 0.0
+        meta = getattr(doc, "metadata", None) or {}
+        if allowed_sources is not None and not _doc_matches_allowed(meta, allowed_sources):
+            continue
+        pairs.append((doc, float(score)))
 
+    strict_pairs = [(d, s) for d, s in pairs if s >= threshold][:top_k]
+    chosen_pairs = strict_pairs
+    # 自适应软阈值：当默认阈值（如 0.50）因口语改写将中等高相关分块（如 0.36~0.49）全部卡死时，
+    # 自动放宽到合理下限挽救最多 4 条边缘相关证据，而真正无关查询（<0.35）依然返回空。
+    if not chosen_pairs and 0.34 < threshold <= 0.65 and pairs:
+        soft_floor = max(0.35, round(threshold * 0.72, 3))
+        soft_pairs = [(d, s) for d, s in pairs if s >= soft_floor][:min(top_k, 4)]
+        if soft_pairs:
+            chosen_pairs = soft_pairs
+            with _retrieval_lock:
+                _retrieval_info["threshold_relaxed"] = True
+            logger.info(
+                f"向量检索自适应软阈值生效: threshold={threshold} -> {soft_floor}, "
+                f"挽救 {len(soft_pairs)} 条候选 (subject={subject_id})"
+            )
+
+    formatted = []
+    for doc, score in chosen_pairs:
         content = getattr(doc, "page_content", "") or ""
-        metadata = getattr(doc, "metadata", {}) or {}
+        metadata = dict(getattr(doc, "metadata", {}) or {})
         if content:
             formatted.append({
                 'document': _make_simple_doc(content, metadata),
@@ -526,7 +614,8 @@ def _vector_search(
 def _bm25_search(
     query: str,
     subject_id: str,
-    top_k: int
+    top_k: int,
+    allowed_sources: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """执行BM25检索"""
     bm25 = _bm25_retrievers.get(subject_id)
@@ -534,8 +623,9 @@ def _bm25_search(
         return []
     
     try:
-        results = bm25.search(query, top_k=top_k)
-        return results
+        if allowed_sources is not None:
+            return bm25.search(query, top_k=top_k, allowed_sources=allowed_sources)
+        return bm25.search(query, top_k=top_k)
     except Exception as e:
         logger.error(f"BM25检索失败: {str(e)}", exc_info=True)
         return []

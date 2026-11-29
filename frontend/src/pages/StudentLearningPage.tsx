@@ -52,6 +52,22 @@ const StudentLearningPage: React.FC = () => {
   const initialAction = useMemo(() => {
     if (!action) return undefined;
     const topic = kp || '';
+    if (action === 'adaptive_quiz') {
+      return {
+        prompt: topic
+          ? `请围绕「${topic}」结合我的个人学情档案与错因倾向，给我出 3 道针对性巩固检测题。`
+          : '请结合我的个人学情档案，围绕当前薄弱点给我出 3 道针对性巩固检测题。',
+        ability: 'practice',
+      };
+    }
+    if (action === 'plan') {
+      return {
+        prompt: topic
+          ? `请结合我的个人学情档案、错因画像与知识图谱先修攻克链，围绕「${topic}」及关联薄弱项制定一份分天可执行的学习规划并保存。`
+          : '请先读取我的个人学情档案（薄弱点、FSRS遗忘预警、错因画像与知识图谱推荐攻克链），为我制定一份分天可执行的学习规划并生成任务清单。',
+        ability: 'organize',
+      };
+    }
     if (action === 'practice') {
       return {
         prompt: topic ? `请围绕「${topic}」给我出 2 道巩固检测题。` : '请围绕当前知识点给我出 2 道巩固检测题。',

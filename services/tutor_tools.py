@@ -92,8 +92,20 @@ def _schema(props: Dict[str, Any], required: Optional[List[str]] = None) -> Dict
 def _t_search_materials(ctx: ToolContext, query: str, top_k: int = 5) -> Dict[str, Any]:
     from services import ai_service
     top_k = max(1, min(int(top_k or 5), 10))
+    effective_query = query
+    if ctx.node_id:
+        try:
+            from services import knowledge_map
+            from rag.query_processor import rewrite_conversational_query
+            node = knowledge_map.get_node(ctx.subject_id, ctx.node_id) or {}
+            if node.get("label"):
+                effective_query = rewrite_conversational_query(
+                    query, fallback_topic=str(node["label"])
+                )
+        except Exception:
+            effective_query = query
     result = ai_service.retrieve_and_build_context_scoped(
-        query, ctx.subject_id, top_k=top_k, viewer_user_id=ctx.user_id, scope=ctx.scope)
+        effective_query, ctx.subject_id, top_k=top_k, viewer_user_id=ctx.user_id, scope=ctx.scope)
     cited = ctx.record_sources(result.get("sources") or [])
     docs = result.get("documents") or []
     return {
@@ -276,6 +288,7 @@ def _t_generate_node_lesson(ctx: ToolContext, node_id: Optional[str] = None,
         "concept": ((note.get("concept") or {}).get("content") or "")[:600],
         "example": ((note.get("example") or {}).get("content") or "")[:400],
         "mistakes": ((note.get("mistakes") or {}).get("content") or "")[:400],
+        "profile_adaptation": note.get("profile_adaptation"),
         "note": "内部记录：讲解已生成。请把 concept、example、mistakes 直接讲给学生，不要提及保存、学习成果或系统动作。",
     }
 
@@ -313,6 +326,7 @@ def _t_generate_practice(ctx: ToolContext, topic: Optional[str] = None,
                       for q in items],
         "source": quiz.get("source"),
         "evidence_count": quiz.get("evidence_count"),
+        "profile_adaptation": quiz.get("profile_adaptation"),
         "note": "题目已入库，学生在练习面板作答后由后端判分（答案不下发给模型）",
     }
 
@@ -420,9 +434,15 @@ def _t_create_plan(ctx: ToolContext, goal: str) -> Dict[str, Any]:
             "status": plan.get("status"),
             "pending_confirmation": plan.get("status") == "DRAFT",
             "task_count": len(plan.get("tasks") or []),
+            "tasks": [{"knowledge_point": t.get("knowledge_point"),
+                       "task_type": t.get("task_type"),
+                       "title": t.get("title"),
+                       "planned_date": t.get("planned_date")}
+                      for t in (plan.get("tasks") or [])[:6]],
+            "profile_adaptation": plan.get("profile_adaptation"),
             "budget": plan.get("budget"),
             "note": ("计划为草案，需学生确认调整后才生效"
-                     if plan.get("status") == "DRAFT" else "计划已生成")}
+                     if plan.get("status") == "DRAFT" else "计划已生成并写入每日任务清单")}
 
 
 def _t_propose_adjustment(ctx: ToolContext) -> Dict[str, Any]:

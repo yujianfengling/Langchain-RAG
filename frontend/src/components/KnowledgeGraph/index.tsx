@@ -13,7 +13,7 @@ import katex from 'katex';
 import { SkeletonCard } from '../AnimateMotion';
 import { MarkdownText } from '../TutorWorkspace/markdown';
 import { getKnowledgeGraph, buildKnowledgeGraph, getKnowledgeGraphStatus } from '../../api/knowledge';
-import { getStudentKnowledgeGraph, type PrerequisiteDiagnosis } from '../../api/student';
+import { getStudentKnowledgeGraph, type LearningChainStep, type PrerequisiteDiagnosis } from '../../api/student';
 import { getClassAnalyticsGraph } from '../../api/teacher';
 import { isLoggedIn } from '../../api/auth';
 
@@ -39,6 +39,8 @@ interface StudentLearningState {
   consolidated?: boolean;
   matched_kps?: string[];
   map_node_id?: string | null;
+  unlocks_count?: number;
+  downstream_concepts?: string[];
   prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
 }
 
@@ -93,7 +95,7 @@ interface RootCauseItem {
 }
 
 export interface KnowledgeGraphAction {
-  type: 'explain' | 'practice' | 'prereq' | 'mistakes' | 'teacher_drill' | 'teacher_assign' | 'teacher_plan';
+  type: 'explain' | 'practice' | 'prereq' | 'adaptive_quiz' | 'plan' | 'mistakes' | 'teacher_drill' | 'teacher_assign' | 'teacher_plan';
   label: string;
   nodeId?: string | null;
   kpId?: string | null;
@@ -625,9 +627,17 @@ function NodePopup({
                   记忆保持 {Math.round(st.retrievability * 100)}%
                 </Text>
               )}
+              {(st.unlocks_count || 0) > 0 && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>支撑后续 {st.unlocks_count} 项</Tag>
+              )}
             </Space>
           ) : (
-            <Text type="secondary">尚无作答证据，点击下方直接开始学习或检测。</Text>
+            <Space size={6} wrap>
+              <Text type="secondary">尚无作答证据，点击下方开始学习或检测。</Text>
+              {(st.unlocks_count || 0) > 0 && (
+                <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>支撑后续 {st.unlocks_count} 项</Tag>
+              )}
+            </Space>
           )}
           {diag?.summary && (
             <div style={{ marginTop: 6, padding: '6px 8px', background: '#fff7ed', borderRadius: 6, color: '#9a3412' }}>
@@ -720,9 +730,16 @@ function NodePopup({
               <Button
                 size="small"
                 icon={<FormOutlined />}
-                onClick={() => onAction({ type: 'practice', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'adaptive_quiz', label: node.label, nodeId: st?.map_node_id })}
               >
-                练 2 题
+                定制练题
+              </Button>
+              <Button
+                size="small"
+                icon={<AimOutlined />}
+                onClick={() => onAction({ type: 'plan', label: node.label, nodeId: st?.map_node_id })}
+              >
+                纳入规划
               </Button>
             </>
           )}
@@ -768,6 +785,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [graph, setGraph] = useState<GraphData | null>(null);
   const [rootCauses, setRootCauses] = useState<RootCauseItem[]>([]);
+  const [recommendedChain, setRecommendedChain] = useState<LearningChainStep[]>([]);
   const [hasHeatData, setHasHeatData] = useState(false);
   const [view, setView] = useState<GraphView>('force');
   const [colorMode, setColorMode] = useState<ColorMode>('heat');
@@ -920,6 +938,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         if (overlay?.exists && overlay.graph?.nodes?.length) {
           setGraph(overlay.graph);
           setRootCauses(overlay.root_causes || []);
+          setRecommendedChain(overlay.recommended_chain || []);
           const covered = (overlay.summary?.covered_nodes || 0) > 0;
           setHasHeatData(covered);
           setColorMode(covered ? 'heat' : 'type');
@@ -931,11 +950,13 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       if (data?.nodes) {
         setGraph(data);
         setRootCauses([]);
+        setRecommendedChain([]);
         setHasHeatData(false);
         setColorMode('type');
       } else {
         setGraph(null);
         setRootCauses([]);
+        setRecommendedChain([]);
       }
     } catch {
       try {
@@ -946,6 +967,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         setGraph(null);
       }
       setRootCauses([]);
+      setRecommendedChain([]);
       setHasHeatData(false);
     } finally {
       setLoading(false);
@@ -958,11 +980,17 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       onAction(action);
       return;
     }
-    if (action.type === 'explain' || action.type === 'practice' || action.type === 'prereq') {
+    if (
+      action.type === 'explain'
+      || action.type === 'practice'
+      || action.type === 'prereq'
+      || action.type === 'adaptive_quiz'
+      || action.type === 'plan'
+    ) {
       const qs = new URLSearchParams();
       qs.set('subject', subjectId);
       if (action.nodeId) qs.set('node', action.nodeId);
-      else qs.set('kp', action.label);
+      if (action.label) qs.set('kp', action.label);
       qs.set('action', action.type);
       navigate(`/student?${qs.toString()}`);
     }
@@ -1409,6 +1437,58 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             </Space>
           }
         />
+      )}
+
+      {effectiveMode === 'student' && recommendedChain.length > 0 && (
+        <div
+          style={{
+            marginBottom: 10,
+            padding: '7px 12px',
+            borderRadius: 8,
+            background: '#f8fafc',
+            border: '1px solid #e2e8f0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+          }}
+        >
+          <Space size={6} wrap>
+            <Tag color="geekblue" style={{ margin: 0 }}>推荐攻克顺序</Tag>
+            {recommendedChain.map((step, idx) => (
+              <React.Fragment key={step.step_no}>
+                {idx > 0 && <span style={{ color: '#94a3b8', fontSize: 11 }}>→</span>}
+                <Tooltip title={`${step.reason}（点击执行：${step.action_label}）`}>
+                  <Button
+                    size="small"
+                    type="text"
+                    style={{ padding: '0 6px', height: 24, fontSize: 12 }}
+                    onClick={() => handleAction({
+                      type: (step.action as any) || 'explain',
+                      label: step.concept,
+                      nodeId: step.node_id,
+                    })}
+                  >
+                    <strong>{step.step_no}.{step.phase_label}</strong> {step.concept}
+                  </Button>
+                </Tooltip>
+              </React.Fragment>
+            ))}
+          </Space>
+          <Button
+            size="small"
+            type="link"
+            style={{ padding: 0, height: 'auto' }}
+            onClick={() => handleAction({
+              type: 'plan',
+              label: recommendedChain[0]?.concept || '',
+              nodeId: recommendedChain[0]?.node_id,
+            })}
+          >
+            生成 AI 规划 →
+          </Button>
+        </div>
       )}
 
       {/* 顶部控制条：视图 + 热力配色 + 渐进展开切换 + 搜索定位 + 缩放复位 */}

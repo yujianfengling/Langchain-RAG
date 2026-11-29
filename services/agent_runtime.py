@@ -182,6 +182,33 @@ def _tool_get_learning_state(user_id: str, subject_id: str, **_) -> Dict[str, An
                 if p.get("consolidated")
                 and mastery_service.is_spaced_consolidation(
                     p.get("first_correct_at"), p.get("last_correct_at"))]
+    # 融合知识图谱前置薄弱溯因、FSRS 遗忘预警、错因画像与推荐拓扑学习链
+    forgetting_alerts = []
+    error_causes = []
+    graph_root_causes = []
+    recommended_chain = []
+    try:
+        from services import student_feedback
+        fb = student_feedback.get_student_feedback_summary(user_id, subject_id, days=30)
+        forgetting_alerts = [
+            {"knowledge_point": f["knowledge_point"], "retrievability": f.get("retrievability"),
+             "due_date": f.get("due_date"), "overdue": f.get("overdue")}
+            for f in (fb.get("forgetting_alerts") or [])[:4]
+        ]
+        error_causes = [
+            {"code": c["code"], "label": c["label"], "count": c["count"],
+             "ratio": c["ratio"], "advice": c.get("advice")}
+            for c in (fb.get("error_causes") or [])[:3]
+        ]
+        graph_root_causes = [
+            {"knowledge_point": r["knowledge_point"], "summary": r.get("summary"),
+             "weak_prerequisites": [p.get("concept") for p in (r.get("weak_prerequisites") or [])[:2]]}
+            for r in (fb.get("root_causes") or [])[:3]
+        ]
+        recommended_chain = fb.get("learning_chain") or []
+    except Exception as e:
+        logger.debug(f"Agent 读取扩展学情与图谱链跳过: {e}")
+
     return {
         "mastery_basis": "当前掌握=每题最新一次有效作答（与学生面板一致）；history_mastery_level 为历史累计",
         "mastery": {
@@ -200,6 +227,10 @@ def _tool_get_learning_state(user_id: str, subject_id: str, **_) -> Dict[str, An
         "consolidated_points": [p["knowledge_point"] for p in advanced[:5]],
         "no_evidence_points": [p["knowledge_point"] for p in points
                                if _current_level(p) is None][:8],
+        "forgetting_alerts": forgetting_alerts,
+        "error_causes": error_causes,
+        "graph_root_causes": graph_root_causes,
+        "recommended_chain": recommended_chain,
         # 学习记忆（偏好 + 由真实记录推断的记忆；与普通问答同一口径）
         "memory": memory_items,
         "wrong_count": len(wrong),

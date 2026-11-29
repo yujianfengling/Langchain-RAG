@@ -414,12 +414,17 @@ def get_student_feedback_summary(
     else:
         headline = "本学科暂无足够作答证据，去「开始学习」完成几道检测题后即可生成完整学情诊断。"
 
+    learning_chain = graph_bridge.build_personalized_learning_chain(
+        user_id, subject_id, graph=graph, learning_map=lmap, max_steps=4,
+    )
+
     return {
         "subject_id": subject_id,
         "days": days,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "headline": headline,
         "next_action": next_action,
+        "learning_chain": learning_chain,
         "summary": mastery_summary,
         "knowledge_points": unified_points,
         "root_causes": root_causes[:6],
@@ -439,4 +444,291 @@ def get_student_feedback_summary(
     }
 
 
-__all__ = ["ERROR_CAUSE_ADVICE", "get_student_feedback_summary"]
+_QUIZ_CAUSE_DIRECTIVES: Dict[str, str] = {
+    "concept_confusion": "学生近期存在「概念混淆」倾向：单选题干扰项请专门放入易混淆的相邻概念或反例，解析里明确对比两者的定义边界。",
+    "misread": "学生近期存在「审题偏差」倾向：题干中设置清晰的适用范围或限定词（如“线弹性阶段”“唯一”“不成立”），培养圈画条件习惯。",
+    "formula_recall": "学生近期存在「公式记错」倾向：优先考查公式各物理量含义、正负号约定、量纲或适用前提，不考死记偏僻常数。",
+    "calculation": "学生近期存在「计算失误」倾向：数值设计简洁好算，聚焦关键代入步骤与数量级判断，避免繁琐小数干扰核心考点。",
+    "step_omission": "学生近期存在「步骤遗漏」倾向：简答或判断题重点检验推导前提、边界条件讨论是否完整。",
+    "expression": "学生近期存在「表达不规范」倾向：解析示范标准教材术语表述，点出口语化漏分点。",
+}
+
+
+def build_profile_generation_directive(
+    user_id: Optional[str],
+    subject_id: Optional[str],
+    topic: str = "",
+    *,
+    mode: str = "quiz",
+) -> Dict[str, Any]:
+    """
+    将「个人学情档案 + 知识图谱拓扑关系」转化为出题（quiz）、精讲笔记（note）与学习规划（plan）的结构化指令。
+
+    原则：
+    - 隐私与零污染：未登录 / legacy 共享账号 / 无真实学情信号时返回空串，绝不虚构学生水平；
+    - 零额外 LLM 调用：纯 SQLite + 内存图谱毫秒级拼装，严格限制字符预算。
+    """
+    empty = {"prompt_section": "", "adaptation": {"applied": False}}
+    if not user_id or not subject_id:
+        return empty
+    try:
+        from services.auth_service import LEGACY_USERNAME
+        if user_id in (LEGACY_USERNAME, "default_user"):
+            return empty
+    except Exception:
+        if user_id == "default_user":
+            return empty
+
+    # 规划模式：汇总整门学科的图谱攻克链 + 薄弱点 + FSRS 遗忘预警 + 已巩固跳过项 + 错因画像
+    if mode == "plan":
+        try:
+            fb = get_student_feedback_summary(user_id, subject_id, days=30)
+        except Exception as e:
+            logger.debug(f"生成计划读取学情摘要失败: {e}")
+            return empty
+
+        chain = fb.get("learning_chain") or []
+        kps = fb.get("knowledge_points") or []
+        weak_kps = [p["knowledge_point"] for p in kps if p.get("stage") == "weak"][:4]
+        solid_kps = [p["knowledge_point"] for p in kps if p.get("stage") == "consolidated"][:4]
+        forget_kps = [f["knowledge_point"] for f in (fb.get("forgetting_alerts") or [])[:3]]
+        causes = fb.get("error_causes") or []
+        top_causes = [c["label"] for c in causes[:2]]
+
+        if not (chain or weak_kps or forget_kps or solid_kps or top_causes):
+            return empty
+
+        lines = ["\n## 个人学情与知识图谱拓扑指引（真实档案，排期必须遵循）"]
+        if chain:
+            seq_txt = " → ".join(
+                f"第{s['step_no']}步[{s['phase_label']}]「{s['concept']}」" for s in chain
+            )
+            lines.append(f"- 推荐拓扑攻克顺序：{seq_txt}")
+        if weak_kps:
+            lines.append(f"- 当前薄弱知识点（需优先安排 READ+PRACTICE）：{'、'.join(weak_kps)}")
+        if forget_kps:
+            lines.append(f"- FSRS 遗忘预警（需在 Day 1~2 安排 REVIEW/QUIZ 复测）：{'、'.join(forget_kps)}")
+        if solid_kps:
+            lines.append(f"- 已跨天巩固知识点（跳过基础重复阅读，仅必要时做综合抽检）：{'、'.join(solid_kps)}")
+        if top_causes:
+            c0 = causes[0]
+            lines.append(
+                f"- 近期高频错因：{'、'.join(top_causes)}（建议在练习任务描述中提醒：{c0.get('advice') or '先审清条件再动笔'}）"
+            )
+
+        summary_parts = []
+        if chain:
+            summary_parts.append(f"按图谱先修链排入 {len(chain)} 个核心节点")
+        if forget_kps:
+            summary_parts.append(f"含 {len(forget_kps)} 项抗遗忘复测")
+        if top_causes:
+            summary_parts.append(f"针对「{top_causes[0]}」强化")
+
+        return {
+            "prompt_section": "\n".join(lines)[:1050] + "\n",
+            "adaptation": {
+                "applied": True,
+                "difficulty_tier": "personalized_plan",
+                "tier_label": "图谱×学情定制规划",
+                "summary": "；".join(summary_parts) or "已结合个人掌握度与图谱先修顺序排期",
+                "targeted_error_causes": top_causes,
+                "weak_prerequisites": [
+                    s["concept"] for s in chain if s.get("phase") == "prereq"
+                ],
+                "chain_steps": len(chain),
+            },
+        }
+
+    # 出题（quiz）与精讲笔记（note）模式：聚焦当前 topic 的掌握度、图谱先修/相邻概念与错因
+    clean_topic = str(topic or "").strip()
+    if "（重点讲：" in clean_topic:
+        clean_topic = clean_topic.split("（重点讲：", 1)[0].strip()
+    topic_norm = graph_bridge.normalize_concept(clean_topic)
+
+    try:
+        points = mastery_service.list_mastery(user_id, subject_id) or []
+        cards = fsrs_scheduler.list_cards(user_id, subject_id) or []
+        wrongs = quiz_service.list_wrong_questions(user_id, subject_id) or []
+    except Exception as e:
+        logger.debug(f"读取单点学情画像失败: {e}")
+        return empty
+
+    cards_by_kpid = {c["knowledge_point_id"]: c for c in cards if c.get("knowledge_point_id")}
+    metrics_by_label: Dict[str, Dict[str, Any]] = {}
+    matched_point: Optional[Dict[str, Any]] = None
+    best_overlap = 0.0
+
+    for p in points:
+        kp_name = str(p.get("knowledge_point") or "").strip()
+        if not kp_name or kp_name == "待确认":
+            continue
+        lvl, ev, corr, wrong = _latest_mastery_tuple(p)
+        metrics_by_label[kp_name] = {
+            "mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong,
+        }
+        kn = graph_bridge.normalize_concept(kp_name)
+        if topic_norm and kn:
+            if kn == topic_norm:
+                matched_point = p
+                best_overlap = 1.0
+            elif (topic_norm in kn or kn in topic_norm) and best_overlap < 0.85:
+                matched_point = p
+                best_overlap = 0.85
+
+    # 读取该生高频错因（优先当前知识点错因，不足时回退本学科整体错因）
+    topic_causes: Dict[str, int] = {}
+    subj_causes: Dict[str, int] = {}
+    try:
+        conn = learning_data._get_db()
+        try:
+            learning_data.ensure_columns(conn, "quiz_attempts")
+            rows = conn.execute(
+                """SELECT knowledge_point_name, error_code FROM quiz_attempts
+                   WHERE user_id=? AND subject_id=? AND error_code IS NOT NULL AND error_code != ''
+                   ORDER BY rowid DESC LIMIT 80""",
+                (user_id, subject_id),
+            ).fetchall()
+            for r in rows:
+                code = str(r["error_code"] or "").strip()
+                if code not in quiz_service.ERROR_CAUSES:
+                    continue
+                subj_causes[code] = subj_causes.get(code, 0) + 1
+                r_norm = graph_bridge.normalize_concept(r["knowledge_point_name"] or "")
+                if topic_norm and r_norm and (topic_norm in r_norm or r_norm in topic_norm):
+                    topic_causes[code] = topic_causes.get(code, 0) + 1
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    active_causes = topic_causes if topic_causes else subj_causes
+    sorted_cause_codes = [
+        k for k, _ in sorted(active_causes.items(), key=lambda kv: -kv[1])[:2]
+    ]
+    cause_labels = [quiz_service.ERROR_CAUSES[c] for c in sorted_cause_codes]
+
+    # 当前主题下的历史错题题干（不含答案，用于针对性变式且防撞题）
+    topic_wrongs: List[str] = []
+    for w in wrongs:
+        wn = graph_bridge.normalize_concept(w.get("knowledge_point") or "")
+        if topic_norm and wn and (topic_norm in wn or wn in topic_norm):
+            stem = str(w.get("stem") or "").strip()
+            if stem:
+                topic_wrongs.append(stem[:70])
+        if len(topic_wrongs) >= 2:
+            break
+
+    # 知识图谱前置溯因 + 1 跳相邻概念（用于干扰项对比与知识串联）
+    graph = graph_bridge.load_subject_graph(subject_id)
+    weak_prereqs: List[str] = []
+    graph_neighbors: List[str] = []
+    if graph and clean_topic:
+        try:
+            exp = graph_bridge.expand_query_with_graph(
+                clean_topic, subject_id, max_hops=1, max_neighbors=4, graph=graph
+            )
+            graph_neighbors = (exp.get("neighbor_nodes") or [])[:3]
+            if metrics_by_label:
+                diag = graph_bridge.diagnose_prerequisites(
+                    clean_topic, metrics_by_label, subject_id=subject_id, graph=graph, mode="student"
+                )
+                if diag.get("root_cause_type") == "prerequisite_gap":
+                    weak_prereqs = [x["concept"] for x in (diag.get("weak_prerequisites") or [])[:2]]
+        except Exception:
+            pass
+
+    lvl, ev, corr, wrong = _latest_mastery_tuple(matched_point) if matched_point else (None, 0, 0, 0)
+    card = cards_by_kpid.get((matched_point or {}).get("knowledge_point_id") or "")
+    ret = card.get("retrievability") if card else None
+    due = card.get("due") if card else None
+    soon_str = (date.today() + timedelta(days=2)).isoformat()
+    spaced = (
+        mastery_service.is_spaced_consolidation(
+            matched_point.get("first_correct_at"), matched_point.get("last_correct_at")
+        )
+        if matched_point else False
+    )
+
+    # 若完全没有任何个人作答证据、错因标签或薄弱前置，保持原普通出题/笔记，不强行贴标签
+    has_personal_signal = bool(
+        (lvl is not None and ev > 0) or sorted_cause_codes or topic_wrongs or weak_prereqs
+    )
+    if not has_personal_signal:
+        return empty
+
+    if weak_prereqs or (lvl is not None and ev > 0 and (lvl < 0.5 or (wrong > 0 and lvl < 0.65))):
+        tier, tier_label = "foundation", "基础与前置巩固"
+        tier_rule = (
+            "难度梯度：基础巩固级——先从核心定义、基本判据或前置衔接切入，避免一上来堆叠多步复杂计算。"
+        )
+    elif lvl is not None and ev > 0 and (
+        (ret is not None and ret < 0.78) or (due is not None and due <= soon_str and lvl >= 0.5)
+    ):
+        tier, tier_label = "review", "间隔记忆复测"
+        tier_rule = (
+            "难度梯度：间隔提取复测级——聚焦核心公式适用条件、易忘判据与典型正反例辨析，高效唤醒长期记忆。"
+        )
+    elif lvl is not None and ev >= 2 and lvl >= 0.7 and matched_point and matched_point.get("consolidated") and spaced:
+        tier, tier_label = "advanced", "综合迁移进阶"
+        tier_rule = (
+            "难度梯度：综合迁移级——该生基础已稳固，请跳过纯定义背诵题，设计跨概念辨析、多步推导或条件变化后的迁移应用题。"
+        )
+    else:
+        tier, tier_label = "standard", "针对性诊断"
+        tier_rule = "难度梯度：常规诊断级——兼顾核心概念理解与典型场景应用。"
+
+    lines: List[str] = [
+        "\n## 学情档案与图谱定制要求（仅指导命题/讲解侧重点，严禁在输出文字中提及“画像/档案”）",
+        f"- {tier_rule}",
+    ]
+    if weak_prereqs:
+        if mode == "quiz":
+            lines.append(
+                f"- 知识图谱前置薄弱：学生前置概念「{'、'.join(weak_prereqs)}」尚未稳固，请至少安排 1 道衔接该前置概念与「{clean_topic}」关系的基础辨析题。"
+            )
+        else:
+            lines.append(
+                f"- 知识图谱前置薄弱：讲解核心概念时先用 1~2 句话垫一下先修概念「{'、'.join(weak_prereqs)}」，帮学生把推导链条接上。"
+            )
+    if graph_neighbors:
+        lines.append(
+            f"- 图谱相邻概念参考：{'、'.join(graph_neighbors)}（若证据中有涉及，可用于区分边界或设计高质量干扰项）。"
+        )
+    for code in sorted_cause_codes:
+        hint = _QUIZ_CAUSE_DIRECTIVES.get(code)
+        if hint:
+            lines.append(f"- {hint}")
+    if topic_wrongs and mode == "quiz":
+        lines.append(
+            "- 学生此前在该主题答错过的题干参考（请针对同类盲点换新问法/新情境考查，不要重复原题）："
+            + "；".join(f"“{s}”" for s in topic_wrongs)
+        )
+
+    summary_bits = [tier_label]
+    if weak_prereqs:
+        summary_bits.append(f"衔接前置「{weak_prereqs[0]}」")
+    if cause_labels:
+        summary_bits.append(f"防「{'/'.join(cause_labels)}」")
+    elif topic_wrongs:
+        summary_bits.append("历史错题变式")
+
+    return {
+        "prompt_section": "\n".join(lines)[:720] + "\n",
+        "adaptation": {
+            "applied": True,
+            "difficulty_tier": tier,
+            "tier_label": tier_label,
+            "summary": " · ".join(summary_bits),
+            "targeted_error_causes": cause_labels,
+            "weak_prerequisites": weak_prereqs,
+            "graph_neighbors": graph_neighbors[:2],
+            "mastery_level": round(lvl, 4) if lvl is not None else None,
+        },
+    }
+
+
+__all__ = [
+    "ERROR_CAUSE_ADVICE",
+    "get_student_feedback_summary",
+    "build_profile_generation_directive",
+]

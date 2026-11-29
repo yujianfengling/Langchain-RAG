@@ -500,7 +500,33 @@ async def practice_answer(request: PracticeAnswerRequest,
     if request.node_id:
         node_update = _sync_node_from_attempt(user_id, request.subject_id,
                                               request.node_id, result)
-    return {"success": True, "data": {"attempt": result, "node": node_update}}
+    post_diagnosis = None
+    if result.get("is_correct") is False and result.get("knowledge_point"):
+        try:
+            from services import graph_bridge, mastery_service
+            kp_label = str(result.get("knowledge_point") or "").strip()
+            if kp_label and kp_label != "待确认":
+                pts = await run_in_threadpool(mastery_service.list_mastery, user_id, request.subject_id)
+                metrics = {}
+                for p in pts or []:
+                    pname = str(p.get("knowledge_point") or "").strip()
+                    if not pname or pname == "待确认":
+                        continue
+                    lv = (p.get("latest_view") or {}).get("latest_mastery_level")
+                    if lv is None:
+                        lv = p.get("mastery_level")
+                    ev = (p.get("latest_view") or {}).get("latest_evidence_count") or p.get("evidence_count") or 0
+                    wr = (p.get("latest_view") or {}).get("latest_independent_wrong") or p.get("independent_wrong_count") or 0
+                    metrics[pname] = {"mastery_level": lv, "evidence_count": int(ev), "wrong_count": int(wr)}
+                diag = await run_in_threadpool(
+                    graph_bridge.diagnose_prerequisites,
+                    kp_label, metrics, subject_id=request.subject_id, mode="student"
+                )
+                if diag.get("has_graph_links"):
+                    post_diagnosis = diag
+        except Exception as e:
+            logger.debug(f"作答后图谱前置溯因跳过: {e}")
+    return {"success": True, "data": {"attempt": result, "node": node_update, "post_diagnosis": post_diagnosis}}
 
 
 def _sync_node_from_attempt(user_id: str, subject_id: str, node_id: str,

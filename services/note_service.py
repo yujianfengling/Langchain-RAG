@@ -446,11 +446,24 @@ def generate_quiz(
                 "不要直接重复原题。\n"
             )
 
+        profile_section = ""
+        profile_adaptation: Dict[str, Any] = {"applied": False}
+        if user_id:
+            try:
+                from services.student_feedback import build_profile_generation_directive
+                directive = build_profile_generation_directive(
+                    user_id, subject_id, topic=topic, mode="quiz"
+                )
+                profile_section = directive.get("prompt_section") or ""
+                profile_adaptation = directive.get("adaptation") or {"applied": False}
+            except Exception as e:
+                logger.debug(f"出题读取学情画像跳过: {e}")
+
         prompt = f"""你是一名教育自测题生成助手。请基于【知识库证据】生成自测题。
 
 ## 知识点主题
 {topic}
-{variant_note}
+{variant_note}{profile_section}
 
 ## 知识库证据（仅依据以下内容，不得编造）
 {context[:10000]}
@@ -475,7 +488,7 @@ def generate_quiz(
 3. 严禁编造资料里没有的概念或数值；`explanation` 用 1~3 句话讲透“为什么”，不要只复述答案。
 
 ## 用语要求（直接展示给学生，务必遵守）
-- **禁止出现**“知识库”“检索”“片段”“证据”“资料范围”“模型”等系统内部词。
+- **禁止出现**“知识库”“检索”“片段”“证据”“资料范围”“模型”“画像”等系统内部词。
 - 直接讲学科内容本身（确需说明来源时只说“课件/课本第 X 页”），不照抄原文中的“图7/启示1”等断章编号。
 """
         answer = call_llm(prompt, system_message="你是智慧教育自测题助手。", model=model)
@@ -489,7 +502,9 @@ def generate_quiz(
         if not quiz:
             # 有证据却没出出题来（模型没按结构输出）→ 同样降级，别让学生无题可做
             logger.info(f"基于证据出题为空，降级出题（subject={subject_id}, topic={topic}）")
-            return _generate_fallback_quiz(subject_id, topic, model, count)
+            fb_res = _generate_fallback_quiz(subject_id, topic, model, count)
+            fb_res["profile_adaptation"] = profile_adaptation
+            return fb_res
         # 阶段一：题目入库并返回服务端题目 ID（测验模式提交前不返回标准答案）
         public_quiz = _persist_and_publicize(subject_id, topic, quiz, source="quiz",
                                             turn_id=turn_id)
@@ -500,6 +515,7 @@ def generate_quiz(
             "evidence_count": len(sources),
             "source": "knowledge_base",
             "material_sources": [],
+            "profile_adaptation": profile_adaptation,
         }
 
     except KBError:
@@ -582,10 +598,23 @@ def generate_smart_note(
             logger.info(f"智能笔记证据不足（subject={subject_id}, topic={topic}）")
             return note
 
-        # 2. 构造 Prompt（含事实边界说明）
-        facts_note = ""
+        # 2. 构造 Prompt（含事实边界说明 + 个人学情与知识图谱靶向提示）
+        facts_parts: List[str] = []
         if user_instruction:
-            facts_note = f"\n## 用户附加要求\n{user_instruction}（在满足证据边界的前提下尽量满足）"
+            facts_parts.append(f"## 用户附加要求\n{user_instruction}（在满足证据边界的前提下尽量满足）")
+        profile_adaptation: Dict[str, Any] = {"applied": False}
+        if user_id:
+            try:
+                from services.student_feedback import build_profile_generation_directive
+                directive = build_profile_generation_directive(
+                    user_id, subject_id, topic=topic, mode="note"
+                )
+                if directive.get("prompt_section"):
+                    facts_parts.append(directive["prompt_section"].strip())
+                profile_adaptation = directive.get("adaptation") or {"applied": False}
+            except Exception as e:
+                logger.debug(f"智能笔记读取学情画像跳过: {e}")
+        facts_note = ("\n" + "\n\n".join(facts_parts)) if facts_parts else ""
         prompt = NOTE_PROMPT.format(topic=topic, context=context[:12000], facts_note=facts_note)
 
         # 3. 调用 LLM（复用 Model Provider）
@@ -627,6 +656,7 @@ def generate_smart_note(
             "model": _resolved_model_name(model),
             "context_used": True,
             "evidence_count": len(sources),
+            "profile_adaptation": profile_adaptation,
         }
 
     except KBError:

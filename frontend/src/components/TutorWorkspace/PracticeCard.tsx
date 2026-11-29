@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Alert, Button, Input, Radio, Space, Tag, Typography, message } from 'antd';
-import { CheckCircleOutlined, CloseCircleOutlined, SendOutlined } from '@ant-design/icons';
+import { AimOutlined, CheckCircleOutlined, CloseCircleOutlined, SendOutlined } from '@ant-design/icons';
 import { answerPractice } from '../../api/tutor';
+import { ERROR_CAUSE_LABELS, reportErrorCause, type ProfileAdaptation } from '../../api/student';
 
 const { Text } = Typography;
 
@@ -27,23 +28,26 @@ const TYPE_LABEL: Record<string, string> = {
  * 练习与检测卡片。
  *
  * 判分完全由后端完成（不接受前端传入的 is_correct）；
- * 结果里区分"本次检测通过"与"需要复习"，不会因为一次答对就显示"完全掌握"。
+ * 结果里区分"本次检测通过"与"需要复习"，并支持一键错因归档回流个人学情档案及图谱前置补课。
  */
 const PracticeCard: React.FC<{
   questions: PracticeQuestion[];
   subjectId: string;
   nodeId?: string | null;
+  adaptation?: ProfileAdaptation | null;
   onAnswered?: (result: any) => void;
-  /** 2026-10-31（ui-simplify）：作答后的低干扰行动入口（复用现有能力，不新增系统） */
   onAskExplain?: () => void;
   onPracticeMore?: () => void;
+  onFixPrereq?: (concept: string) => void;
   onNextNode?: () => void;
   nextNodeLabel?: string | null;
-}> = ({ questions, subjectId, nodeId, onAnswered,
-       onAskExplain, onPracticeMore, onNextNode, nextNodeLabel }) => {
+}> = ({ questions, subjectId, nodeId, adaptation, onAnswered,
+       onAskExplain, onPracticeMore, onFixPrereq, onNextNode, nextNodeLabel }) => {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [results, setResults] = useState<Record<string, any>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [taggedCause, setTaggedCause] = useState<Record<string, string>>({});
+  const [taggingId, setTaggingId] = useState<string | null>(null);
 
   const submit = async (q: PracticeQuestion) => {
     const value = (answers[q.id] || '').trim();
@@ -66,8 +70,43 @@ const PracticeCard: React.FC<{
     }
   };
 
+  const handleTagErrorCause = async (qId: string, attemptId: string, code: string) => {
+    if (!attemptId || taggingId) return;
+    setTaggingId(qId);
+    try {
+      await reportErrorCause(attemptId, code);
+      setTaggedCause((prev) => ({ ...prev, [qId]: code }));
+      message.success(`已归入个人学情档案（${ERROR_CAUSE_LABELS[code] || code}）`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || '错因记录失败');
+    } finally {
+      setTaggingId(null);
+    }
+  };
+
   return (
     <div className="tutor-practice">
+      {adaptation?.applied && (
+        <div
+          style={{
+            marginBottom: 10,
+            padding: '6px 10px',
+            borderRadius: 8,
+            background: '#eef2ff',
+            border: '1px solid #c7d2fe',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+            fontSize: 12,
+            color: '#3730a3',
+          }}
+        >
+          <AimOutlined style={{ color: '#4f46e5' }} />
+          <span style={{ fontWeight: 600 }}>学情档案定制：</span>
+          <span>{adaptation.summary || adaptation.tier_label || '已结合掌握度与错因生成'}</span>
+        </div>
+      )}
       {questions.map((q, index) => {
         // 后端带回来的"上次作答"要能当成本次结果展示——否则已答过的题看起来
         // 像没做过，学生会重复作答，历史记录与知识点状态也就对不上了。
@@ -155,15 +194,59 @@ const PracticeCard: React.FC<{
                           '（掌握度约 ' + Math.round(result.node.mastery_level * 100) + '%）'}
                       </div>
                     )}
-                    {/* 2026-10-31（ui-simplify）：作答后明确下一步——答错可直接
-                        换例子讲解/再练一道；答对可继续下一知识点。学生决定何时点。 */}
+                    {/* 图谱前置薄弱即时溯因：答错时若上游先修概念薄弱，直接给出补基入口 */}
+                    {!attempt.is_correct && result?.post_diagnosis?.root_cause_type === 'prerequisite_gap' && (
+                      <div style={{
+                        marginTop: 6, padding: '6px 8px', borderRadius: 6,
+                        background: '#fff7ed', border: '1px solid #fed7aa', color: '#9a3412',
+                      }}>
+                        <div>{result.post_diagnosis.summary}</div>
+                        {onFixPrereq && result.post_diagnosis.weak_prerequisites?.[0]?.concept && (
+                          <Button
+                            size="small"
+                            type="link"
+                            danger
+                            style={{ padding: 0, height: 'auto', marginTop: 2 }}
+                            onClick={() => onFixPrereq(result.post_diagnosis.weak_prerequisites[0].concept)}
+                          >
+                            先补前置：{result.post_diagnosis.weak_prerequisites[0].concept} →
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {/* 错因一键归档：直接写回个人学情档案，驱动后续定制出题与规划 */}
+                    {attempt.is_correct === false && attempt.attempt_id && (
+                      <div style={{ marginTop: 8 }}>
+                        {(taggedCause[q.id] || attempt.error_code) ? (
+                          <Tag color="orange" style={{ margin: 0 }}>
+                            已归档错因：{ERROR_CAUSE_LABELS[taggedCause[q.id] || attempt.error_code] || attempt.error_label || '已记录'}（后续出题与规划将重点防范）
+                          </Tag>
+                        ) : (
+                          <div>
+                            <span style={{ color: '#64748b', marginRight: 6 }}>标记错因（回流个人学情档案）：</span>
+                            <Space size={4} wrap style={{ marginTop: 4 }}>
+                              {Object.entries(ERROR_CAUSE_LABELS).map(([code, label]) => (
+                                <Tag
+                                  key={code}
+                                  style={{ cursor: 'pointer', margin: 0 }}
+                                  onClick={() => void handleTagErrorCause(q.id, attempt.attempt_id, code)}
+                                >
+                                  + {label}
+                                </Tag>
+                              ))}
+                            </Space>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {/* 作答后明确下一步——答错可直接换例子讲解/再练一道；答对可继续下一知识点 */}
                     {!attempt.is_correct && (onAskExplain || onPracticeMore) && (
                       <Space size={4} wrap style={{ marginTop: 8 }}>
                         {onAskExplain && (
                           <Button size="small" onClick={onAskExplain}>换个例子讲解</Button>
                         )}
                         {onPracticeMore && (
-                          <Button size="small" onClick={onPracticeMore}>再练一道</Button>
+                          <Button size="small" onClick={onPracticeMore}>按错因再练一道</Button>
                         )}
                       </Space>
                     )}
