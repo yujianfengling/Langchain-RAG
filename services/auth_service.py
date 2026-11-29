@@ -575,8 +575,22 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-def register_user(username: str, password: str, display_name: Optional[str] = None) -> Dict[str, Any]:
-    """注册新用户（用户名为唯一标识）"""
+def register_user(
+    username: str,
+    password: str,
+    display_name: Optional[str] = None,
+    *,
+    role: str = ROLE_STUDENT,
+    teacher_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """注册新用户（支持学生直接注册，或教师在注册时一次性完成邀请码/认证码校验）。
+
+    安全保证：
+    - 默认 role='student'，绝不静默提权；
+    - 当 role='teacher' 时，必须在落库前通过受控教师认证（管理员签发的教师邀请码
+      T-XXXXXXXX、部署环境变量 TEACHER_REGISTER_PASSCODE 或 TEACHER_USERS/ADMIN_USERS 白名单）；
+      校验不通过时绝不创建半成品账号，邀请码核销与用户创建在同一事务内完成。
+    """
     username = (username or "").strip()
     if not _USERNAME_RE.match(username):
         raise AuthError("用户名需为 3-32 位字母/数字/下划线/中文/点/连字符", "invalid_request")
@@ -585,23 +599,98 @@ def register_user(username: str, password: str, display_name: Optional[str] = No
     if username == LEGACY_USERNAME:
         raise AuthError("该用户名为历史数据保留账号，请使用其他用户名", "invalid_request")
 
+    target_role = (role or ROLE_STUDENT).strip().lower()
+    if target_role not in (ROLE_STUDENT, ROLE_TEACHER):
+        raise AuthError("不支持的注册角色", "invalid_role")
+
+    granted_role = ROLE_STUDENT
+    role_source: Optional[str] = None
+    redeem_invite_code: Optional[str] = None
+
+    if target_role == ROLE_TEACHER:
+        code_clean = (teacher_code or "").strip()
+        admin_names = {
+            n.strip().lower()
+            for n in (os.getenv("ADMIN_USERS") or "").split(",")
+            if n.strip()
+        }
+        env_passcode = (os.getenv("TEACHER_REGISTER_PASSCODE") or "").strip()
+
+        if username.lower() in _teacher_users_from_env() or username.lower() in admin_names:
+            granted_role = ROLE_TEACHER
+            role_source = "env"
+        elif env_passcode and code_clean and hmac.compare_digest(code_clean, env_passcode):
+            granted_role = ROLE_TEACHER
+            role_source = "passcode"
+        else:
+            if not code_clean:
+                raise AuthError(
+                    "注册教师账号需填写教师认证码或邀请码（形如 T-XXXXXXXX）",
+                    "invalid_invite",
+                )
+            invite = get_role_invite(code_clean)
+            reason = invite_invalid_reason(invite, "__register_pending__")
+            if reason:
+                raise AuthError(f"教师身份认证未通过：{reason}", "invalid_invite")
+            granted_role = ROLE_TEACHER
+            role_source = "invite"
+            redeem_invite_code = invite["code"]
+
     pwd_hash, salt = _hash_password(password)
     now = _now()
     uid = f"user_{uuid.uuid4().hex[:12]}"
     conn = _get_db()
     try:
+        _ensure_role_column(conn)
+        if redeem_invite_code:
+            _ensure_invite_table(conn)
         try:
+            if redeem_invite_code:
+                cur = conn.execute(
+                    """UPDATE role_invites
+                       SET used_count = used_count + 1
+                       WHERE code=? AND revoked_at IS NULL AND used_count < max_uses""",
+                    (redeem_invite_code,),
+                )
+                if cur.rowcount != 1:
+                    raise AuthError("教师身份认证未通过：邀请码可用次数已用完或已失效", "invalid_invite")
             conn.execute(
                 """INSERT INTO users
                    (id, username, display_name, password_hash, password_salt,
-                    is_legacy, status, created_at, updated_at)
-                   VALUES (?,?,?,?,?,0,'active',?,?)""",
-                (uid, username, (display_name or username), pwd_hash, salt, now, now))
+                    is_legacy, status, created_at, updated_at,
+                    role, role_granted_at, role_source)
+                   VALUES (?,?,?,?,?,0,'active',?,?, ?,?,?)""",
+                (
+                    uid,
+                    username,
+                    (display_name or username),
+                    pwd_hash,
+                    salt,
+                    now,
+                    now,
+                    granted_role,
+                    now if granted_role == ROLE_TEACHER else None,
+                    role_source,
+                ),
+            )
+            if redeem_invite_code:
+                conn.execute(
+                    "INSERT INTO role_invite_uses (id, code, user_id, used_at) VALUES (?,?,?,?)",
+                    (f"riu_{uuid.uuid4().hex[:10]}", redeem_invite_code, uid, now),
+                )
             conn.commit()
         except sqlite3.IntegrityError:
+            conn.rollback()
             raise AuthError("用户名已存在", "conflict")
-        return {"id": uid, "username": username,
-                "display_name": display_name or username, "is_legacy": False}
+        if granted_role == ROLE_TEACHER:
+            logger.info(f"新教师账号已注册认证: user={uid} username={username} source={role_source}")
+        return {
+            "id": uid,
+            "username": username,
+            "display_name": display_name or username,
+            "is_legacy": False,
+            "role": granted_role,
+        }
     finally:
         conn.close()
 

@@ -2,12 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert, Button, Card, Checkbox, Collapse, Empty, Form, Input, List, Modal, Popconfirm,
-  Progress, Space, Spin, Tag, Tooltip, Typography, message,
+  Progress, Segmented, Space, Spin, Tag, Tooltip, Typography, message,
 } from 'antd';
 import {
   BuildOutlined, DatabaseOutlined, DeleteOutlined,
-  FileImageOutlined, FileTextOutlined, PlusOutlined, ReadOutlined, ReloadOutlined, SyncOutlined,
-  TeamOutlined, UserOutlined,
+  FileImageOutlined, FileTextOutlined, FormOutlined, FolderOpenOutlined, PlusOutlined,
+  ReadOutlined, ReloadOutlined, SyncOutlined, TeamOutlined, UserOutlined,
 } from '@ant-design/icons';
 import { useCourse } from '../context/CourseContext';
 import { createSubject, deleteSubject } from '../api/subjects';
@@ -275,6 +275,7 @@ const MaterialsPage: React.FC = () => {
   const [joinOpen, setJoinOpen] = useState(false);
   const [joinCode, setJoinCode] = useState('');
   const [joining, setJoining] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'course' | 'personal'>('all');
   const [form] = Form.useForm<{ name: string; description?: string }>();
 
   // 从"首次使用空状态"或其它页面带参数进入：直接打开对应流程
@@ -695,19 +696,147 @@ const MaterialsPage: React.FC = () => {
     );
   }
 
-  return (
-    <div className="app-page">
-      <header className="page-header">
-        <div className="page-heading">
-          <Title level={1} className="page-title">资料库</Title>
+  const courseCards = useMemo(() => cards.filter((c) => c.source === 'course'), [cards]);
+  const personalCards = useMemo(() => cards.filter((c) => c.source === 'personal'), [cards]);
+
+  const renderSubjectCard = (item: SubjectCardData) => {
+    const active = item.subject_id === selectedId;
+    const hasProgress = item.progressText.startsWith('继续：');
+    const isCourse = item.source === 'course';
+    return (
+      <Card
+        key={item.subject_id}
+        className={'material-subject-card' + (active ? ' is-active' : '')}
+        style={{
+          borderTop: `3px solid ${isCourse ? '#3b82f6' : '#10b981'}`,
+        }}
+        onClick={() => setSelectedId(item.subject_id)}
+      >
+        <div className="material-card-head" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+            <div
+              className="material-card-icon"
+              style={{
+                background: isCourse ? '#eff6ff' : '#ecfdf5',
+                color: isCourse ? '#2563eb' : '#059669',
+              }}
+            >
+              {isCourse ? <TeamOutlined /> : <FolderOpenOutlined />}
+            </div>
+            <div className="material-card-title" title={item.name}>{item.name}</div>
+          </div>
+          <Tag color={isCourse ? 'blue' : 'green'} style={{ margin: 0, flexShrink: 0 }}>
+            {isCourse ? '班级资料' : '个人资料'}
+          </Tag>
         </div>
-        <Space className="page-actions" wrap>
-          <Button icon={<TeamOutlined />} onClick={() => setJoinOpen(true)}>加入课程</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
-            创建学科
+
+        <div className="material-card-type" style={{ marginTop: 4 }}>
+          {isCourse
+            ? `班级：${item.className || '在读班级'}${item.teacherName ? ` · 教师：${item.teacherName}` : ''}`
+            : '个人私有资料库 · 仅自己可见，可上传与删除'}
+        </div>
+
+        <div className="material-card-meta">
+          <span>{item.docCount === null ? '资料读取中' : `${isCourse ? '班级课件' : '个人文档'} ${item.docCount} 份`}</span>
+          <KbStatusTag state={item.state} />
+        </div>
+
+        {item.progressKp ? (
+          <Button
+            type="link"
+            size="small"
+            className="material-card-progress"
+            style={{ padding: 0, height: 'auto' }}
+            title={'继续学习：' + item.progressKp}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate('/student?subject=' + encodeURIComponent(item.subject_id)
+                + '&kp=' + encodeURIComponent(item.progressKp as string));
+            }}
+          >
+            {item.progressText}
           </Button>
-        </Space>
-      </header>
+        ) : (
+          <div className="material-card-progress" title={item.progressText}>{item.progressText}</div>
+        )}
+
+        <div className="material-card-actions">
+          <Button
+            type="primary"
+            icon={<ReadOutlined />}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate('/student?subject=' + encodeURIComponent(item.subject_id));
+            }}
+          >
+            {hasProgress ? '继续学习' : '进入伴学'}
+          </Button>
+          <Button
+            type="text"
+            onClick={(e) => { e.stopPropagation(); setSelectedId(item.subject_id); }}
+          >
+            {isCourse ? '查看课件' : '上传与管理'}
+          </Button>
+          {isCourse ? (
+            <Button
+              type="text"
+              icon={<FormOutlined />}
+              onClick={(e) => {
+                e.stopPropagation();
+                navigate('/student/assignments');
+              }}
+            >
+              作业
+            </Button>
+          ) : (
+            <span onClick={(e) => e.stopPropagation()}>
+              <Popconfirm
+                title="删除这个个人资料库？"
+                description="该学科下你自己上传的资料与索引会一并删除（不影响任何班级课程）。"
+                okText="删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={() => handleDeleteSubject(item.subject_id)}
+              >
+                <Button type="text" danger icon={<DeleteOutlined />}>删除</Button>
+              </Popconfirm>
+            </span>
+          )}
+        </div>
+      </Card>
+    );
+  };
+
+  return (
+    <div className="app-page app-page-wide">
+      {/* 顶部清晰分区导航条 */}
+      <Card size="small" styles={{ body: { padding: '12px 18px' } }} style={{ marginBottom: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+          <div>
+            <Title level={4} style={{ margin: 0, fontSize: 17 }}>课程与个人资料库</Title>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              「班级课程资料」由任课老师同步下发（只读学习）；「我的个人资料」由你自主创建上传（私有隔离）
+            </Text>
+          </div>
+          <Space size={8} wrap>
+            <Segmented
+              value={sourceFilter}
+              onChange={(v) => setSourceFilter(v as 'all' | 'course' | 'personal')}
+              options={[
+                { label: `全部 (${cards.length})`, value: 'all' },
+                { label: `班级课程资料 (${courseCards.length})`, value: 'course' },
+                { label: `我的个人资料 (${personalCards.length})`, value: 'personal' },
+              ]}
+            />
+            <Button icon={<TeamOutlined />} onClick={() => setJoinOpen(true)}>
+              输入班级码入班
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
+              新建个人资料库
+            </Button>
+          </Space>
+        </div>
+      </Card>
 
       {ctx.status === 'error' && (
         <Alert
@@ -719,113 +848,93 @@ const MaterialsPage: React.FC = () => {
       )}
       {ctx.forbidden && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={ctx.forbidden} />}
 
-      {cards.length === 0 ? (
-        <Card>
-          <Empty description="还没有学科。创建一个学科并上传资料，就能开始伴学。">
-            <Space>
-              <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>创建学科</Button>
-              {ctx.courses.length > 0 && (
-                <Button onClick={() => navigate('/student/courses')}>查看我的课程</Button>
-              )}
-            </Space>
-          </Empty>
-        </Card>
-      ) : (
-        /* 2026-10-31：CSS Grid 自适应列（300px 基准，随宽度增减列数），
-           卡片等宽等高、三区结构固定——参照 Notion Gallery 的统一卡片与
-           IBM Carbon 的同组对齐原则；不新增 UI 依赖。 */
-        <div className="material-grid">
-          {cards.map((item) => {
-            const active = item.subject_id === selectedId;
-            const hasProgress = item.progressText.startsWith('继续：');
-            return (
-              <Card
-                key={item.subject_id}
-                className={'material-subject-card' + (active ? ' is-active' : '')}
-                onClick={() => setSelectedId(item.subject_id)}
-              >
-                {/* 顶部：图标 + 名称（最多两行，悬停看全名）+ 类型标识 */}
-                <div className="material-card-head">
-                  <div className="material-card-icon">
-                    {item.source === 'course' ? <TeamOutlined /> : <UserOutlined />}
-                  </div>
-                  <div className="material-card-title" title={item.name}>{item.name}</div>
-                </div>
-                <div className="material-card-type">
-                  {item.source === 'course' ? '课程' : '个人'}
-                  {item.className ? ' · ' + item.className : ''}
-                  {item.teacherName ? ' · ' + item.teacherName : ''}
-                </div>
-
-                {/* 中部：真实数量 + 建库状态 + 可选一行最近学习 */}
-                <div className="material-card-meta">
-                  <span>{item.docCount === null ? '资料数量读取中' : '资料 ' + item.docCount + ' 份'}</span>
-                  <KbStatusTag state={item.state} />
-                </div>
-                {item.progressKp ? (
-                  <Button
-                    type="link"
-                    size="small"
-                    className="material-card-progress"
-                    style={{ padding: 0, height: 'auto' }}
-                    title={'继续学习：' + item.progressKp}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      navigate('/student?subject=' + encodeURIComponent(item.subject_id)
-                        + '&kp=' + encodeURIComponent(item.progressKp as string));
-                    }}
-                  >
-                    {item.progressText}
+      <Space direction="vertical" size={16} style={{ width: '100%', marginBottom: 16 }}>
+        {/* 分区一：班级课程资料 */}
+        {(sourceFilter === 'all' || sourceFilter === 'course') && (
+          <Card
+            size="small"
+            title={
+              <Space size={8}>
+                <Tag color="blue" style={{ margin: 0 }}><TeamOutlined /> 班级课程资料</Tag>
+                <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                  任课教师统一发布维护 · 同步班级课件与课程作业
+                </Text>
+              </Space>
+            }
+            extra={
+              <Space size={8}>
+                {courseCards.length > 0 && (
+                  <Button size="small" type="link" onClick={() => navigate('/student/assignments')}>
+                    查看班级作业 →
                   </Button>
-                ) : (
-                  <div className="material-card-progress" title={item.progressText}>{item.progressText}</div>
                 )}
+                <Button size="small" icon={<TeamOutlined />} onClick={() => setJoinOpen(true)}>
+                  加入新班级
+                </Button>
+              </Space>
+            }
+          >
+            {courseCards.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="尚未加入任何班级课程。向任课老师索取 6 位班级邀请码，加入后即可同步老师的课程资料与作业。"
+              >
+                <Button icon={<TeamOutlined />} onClick={() => setJoinOpen(true)}>输入班级邀请码加入</Button>
+              </Empty>
+            ) : (
+              <div className="material-grid">
+                {courseCards.map(renderSubjectCard)}
+              </div>
+            )}
+          </Card>
+        )}
 
-                {/* 底部：对齐的主次操作 */}
-                <div className="material-card-actions">
-                  <Button
-                    type="primary"
-                    icon={<ReadOutlined />}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      navigate('/student?subject=' + encodeURIComponent(item.subject_id));
-                    }}
-                  >
-                    {hasProgress ? '继续学习' : '开始学习'}
-                  </Button>
-                  <Button
-                    type="text"
-                    onClick={(e) => { e.stopPropagation(); setSelectedId(item.subject_id); }}
-                  >
-                    管理资料
-                  </Button>
-                  {item.source === 'personal' && (
-                    <span onClick={(e) => e.stopPropagation()}>
-                      <Popconfirm
-                        title="删除这个学科？"
-                        description="学科、已上传的资料和知识库会一起删除。"
-                        okText="删除" cancelText="取消"
-                        okButtonProps={{ danger: true }}
-                        onConfirm={() => handleDeleteSubject(item.subject_id)}
-                      >
-                        <Button type="text" danger icon={<DeleteOutlined />}>删除</Button>
-                      </Popconfirm>
-                    </span>
-                  )}
-                </div>
-              </Card>
-            );
-          })}
-        </div>
-      )}
+        {/* 分区二：我的个人资料 */}
+        {(sourceFilter === 'all' || sourceFilter === 'personal') && (
+          <Card
+            size="small"
+            title={
+              <Space size={8}>
+                <Tag color="green" style={{ margin: 0 }}><UserOutlined /> 我的个人资料</Tag>
+                <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                  个人自建私有学科 · 可自由上传复习讲义、课外教材与重建索引
+                </Text>
+              </Space>
+            }
+            extra={
+              <Button size="small" type="primary" ghost icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
+                新建个人资料库
+              </Button>
+            }
+          >
+            {personalCards.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="还没有个人自学资料库。点击新建即可上传自己的讲义、PDF 或复习笔记进行 AI 伴学。"
+              >
+                <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
+                  新建第一个个人资料库
+                </Button>
+              </Empty>
+            ) : (
+              <div className="material-grid">
+                {personalCards.map(renderSubjectCard)}
+              </div>
+            )}
+          </Card>
+        )}
+      </Space>
 
       {selectedId && selectedCard && (
         <Card
           className="material-detail"
           title={(
             <Space wrap>
-              <DatabaseOutlined style={{ color: 'var(--color-primary)' }} />
+              <DatabaseOutlined style={{ color: selectedCard.source === 'course' ? '#2563eb' : '#059669' }} />
               <Text strong style={{ fontSize: 15 }}>{selectedCard.name}</Text>
+              <Tag color={selectedCard.source === 'course' ? 'blue' : 'green'}>
+                {selectedCard.source === 'course' ? '班级课程资料（教师维护 · 只读）' : '我的个人资料（可上传/编辑）'}
+              </Tag>
             </Space>
           )}
           extra={<Button type="text" icon={<ReloadOutlined />} onClick={() => loadDetail(selectedId)}>刷新</Button>}
@@ -855,39 +964,46 @@ const MaterialsPage: React.FC = () => {
             <KbStatusTag state={selectedState} />
           </Space>
 
-          {!writable && (
-            <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-              课程资料由授课教师维护，你可以阅读并用于伴学，但不能修改。
-            </Text>
-          )}
+          {!writable ? (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={
+                <span>
+                  所属班级：<strong>{selectedCard.className || '在读班级'}</strong>
+                  {selectedCard.teacherName ? ` · 任课教师：${selectedCard.teacherName}` : ''}
+                </span>
+              }
+              description="本区为教师同步的班级课程资料，支持在线预览与勾选范围进入 AI 伴学；如需上传自己的补充复习资料，请在上方「我的个人资料」区创建上传。"
+            />
+          ) : (
+            <>
+              {/* 拖拽导入区仅在个人自建资料库中展示，避免与只读班级资料混淆 */}
+              <UploadDropzone
+                subjectId={selectedId}
+                writable={writable}
+                onFinished={() => {
+                  void loadDetail(selectedId);
+                  void loadMeta(allIds);
+                  setPagePending((prev) => ({ ...prev, '*': Date.now() }));
+                  void loadPageStatus(selectedId);
+                }}
+              />
 
-          {/* 拖拽导入区：始终可见（已有资料时也能继续拖入新增文件） */}
-          <UploadDropzone
-            subjectId={selectedId}
-            writable={writable}
-            onFinished={() => {
-              // 导入结束后：资料明细、学科卡片数量与建库状态都要立刻更新。
-              // 建页是导入后自动开始的，这里要接着轮询，否则进度要手动刷新才出现。
-              void loadDetail(selectedId);
-              void loadMeta(allIds);
-              setPagePending((prev) => ({ ...prev, '*': Date.now() }));
-              void loadPageStatus(selectedId);
-            }}
-          />
-
-          {writable && (
-            <Space style={{ marginBottom: 8 }} wrap>
-              <Button icon={<BuildOutlined />} loading={rebuilding} disabled={docs.length === 0} onClick={handleRebuild}>
-                重建知识库
-              </Button>
-              <Tooltip title="导入完成后会自动建页。这里用来补建或重试。资料入库后即可开始伴学，建页只影响「看原页」。">
-                <Button icon={<FileImageOutlined />}
-                        loading={pageIndexing || subjectBuilding}
-                        disabled={docs.length === 0} onClick={handleBuildPages}>
-                  {subjectBuilding ? '正在建页…' : '建立页面索引'}
+              <Space style={{ marginBottom: 8 }} wrap>
+                <Button icon={<BuildOutlined />} loading={rebuilding} disabled={docs.length === 0} onClick={handleRebuild}>
+                  重建知识库
                 </Button>
-              </Tooltip>
-            </Space>
+                <Tooltip title="导入完成后会自动建页。这里用来补建或重试。资料入库后即可开始伴学，建页只影响「看原页」。">
+                  <Button icon={<FileImageOutlined />}
+                          loading={pageIndexing || subjectBuilding}
+                          disabled={docs.length === 0} onClick={handleBuildPages}>
+                    {subjectBuilding ? '正在建页…' : '建立页面索引'}
+                  </Button>
+                </Tooltip>
+              </Space>
+            </>
           )}
 
           {docs.length > 0 && selectedState !== 'ready' && (

@@ -38,17 +38,36 @@ export interface LegacyClaimItem {
   claimed_by?: string | null;
 }
 
-export const register = async (username: string, password: string,
-                               displayName?: string): Promise<ApiResponse<AuthSession>> => {
+export interface RegisterOptions {
+  role?: 'student' | 'teacher';
+  teacherCode?: string;
+}
+
+export const register = async (
+  username: string,
+  password: string,
+  displayName?: string,
+  options?: RegisterOptions,
+): Promise<ApiResponse<AuthSession>> => {
   return apiClient.post('/auth/register', {
     username,
     password,
     display_name: displayName || undefined,
+    role: options?.role || 'student',
+    teacher_code: options?.teacherCode || undefined,
   });
 };
 
-export const login = async (username: string, password: string): Promise<ApiResponse<AuthSession>> => {
-  return apiClient.post('/auth/login', { username, password });
+export const login = async (
+  username: string,
+  password: string,
+  expectedRole?: 'student' | 'teacher',
+): Promise<ApiResponse<AuthSession>> => {
+  return apiClient.post('/auth/login', {
+    username,
+    password,
+    expected_role: expectedRole || undefined,
+  });
 };
 
 export const logout = async (): Promise<ApiResponse<null>> => {

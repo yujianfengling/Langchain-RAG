@@ -23,7 +23,6 @@ import UserAvatar from '../components/UserAvatar';
 import { EmptyBlock, ErrorAlert, LoadingBlock, formatTime } from '../components/Teacher/common';
 import PersonalizationSettings from '../components/PersonalizationSettings';
 import SystemStatusPanel from '../components/SystemStatusPanel';
-import TeacherActivation from '../components/TeacherActivation';
 import EChart from '../components/EChart';
 
 const KnowledgeGraph = React.lazy(() => import('../components/KnowledgeGraph'));
@@ -506,9 +505,6 @@ const ProfilePage: React.FC = () => {
             <Button type="primary" icon={<RobotOutlined />} onClick={() => navigate('/student')}>
               进入 AI 伴学
             </Button>
-            {isTeacher && (
-              <Button onClick={() => navigate('/teacher')}>教师工作台</Button>
-            )}
             <Tooltip title="刷新数据">
               <Button icon={<ReloadOutlined />} onClick={loadData} loading={dataLoading} />
             </Tooltip>
@@ -1185,23 +1181,17 @@ const ProfilePage: React.FC = () => {
 
                       <Col xs={24} lg={12}>
                         <Space direction="vertical" size={14} style={{ width: '100%' }}>
-                          {isTeacher ? (
-                            <>
-                              <TeacherActivation />
-                              <SystemStatusPanel />
-                            </>
-                          ) : (
-                            <Card size="small" type="inner" title="更多设置">
-                              <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                                <Text type="secondary" style={{ fontSize: 13 }}>
-                                  导航风格（顶栏 / 左轮）、语音输入、教师邀请码开通与系统运行状态集中在「设置」页管理。
-                                </Text>
-                                <Button icon={<SettingOutlined />} onClick={() => navigate('/settings')}>
-                                  打开系统设置
-                                </Button>
-                              </Space>
-                            </Card>
-                          )}
+                          <Card size="small" type="inner" title="更多设置">
+                            <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                              <Text type="secondary" style={{ fontSize: 13 }}>
+                                导航风格（顶栏 / 左轮）、语音输入与系统运行状态集中在「设置」页管理。
+                              </Text>
+                              <Button icon={<SettingOutlined />} onClick={() => navigate('/settings')}>
+                                打开系统设置
+                              </Button>
+                            </Space>
+                          </Card>
+                          <SystemStatusPanel />
                         </Space>
                       </Col>
                     </Row>

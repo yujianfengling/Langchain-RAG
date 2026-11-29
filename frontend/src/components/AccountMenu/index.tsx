@@ -1,6 +1,9 @@
 import React from 'react';
 import { Button, Dropdown, Space, Typography } from 'antd';
-import { UserOutlined, SettingOutlined, BulbOutlined, LogoutOutlined } from '@ant-design/icons';
+import {
+  BulbOutlined, LogoutOutlined, SafetyCertificateOutlined, SettingOutlined,
+  SolutionOutlined, UserOutlined,
+} from '@ant-design/icons';
 import UserAvatar from '../UserAvatar';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
@@ -9,13 +12,10 @@ import UserAuth from '../UserAuth';
 const { Text } = Typography;
 
 /**
- * 账号菜单：设置 / 讲解偏好 / 退出登录收进头像菜单。
- * 登录态来自 AuthProvider（唯一来源），本组件不再自行请求 /auth/me，
- * 避免侧栏、顶栏、抽屉多个实例各发一次请求并各自处理 401。
+ * 师生分端账号菜单：学生只展示学生学习入口，教师只展示教师工作台与邀请码设置。
  */
 const AccountMenu: React.FC<{
   compact?: boolean;
-  /** 顶栏 / 左轮里不要撑满一整行 */
   inline?: boolean;
   placement?: 'topRight' | 'bottomRight' | 'bottomLeft';
   onOpenProfile?: () => void;
@@ -26,7 +26,6 @@ const AccountMenu: React.FC<{
   const { status, user, logout } = useAuth();
 
   if (status !== 'authenticated' || !user) {
-    // 未登录 / 校验中：只给登录入口；校验中不闪烁登录按钮
     if (status === 'initializing') {
       return (
         <Button type="text" block style={{ height: 'auto', padding: '6px 8px' }} loading>
@@ -37,24 +36,38 @@ const AccountMenu: React.FC<{
     return <UserAuth />;
   }
 
-  const roleLabel = user.role === 'teacher' ? '教师' : user.role === 'admin' ? '管理员' : '学生';
-  const items = [
-    { key: 'who', label: (user.display_name || user.username) + ' · ' + roleLabel, disabled: true },
-    { type: 'divider' as const },
-    { key: 'profile', icon: <UserOutlined />, label: '我的主页' },
-    { key: 'settings', icon: <SettingOutlined />, label: '设置与运行状态' },
-    { key: 'preference', icon: <BulbOutlined />, label: '讲解偏好' },
-    { type: 'divider' as const },
-    { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
-  ];
+  const isTeacher = user.role === 'teacher' || user.role === 'admin';
+  const roleLabel = user.role === 'admin' ? '管理员' : isTeacher ? '教师' : '学生';
+
+  const items = isTeacher
+    ? [
+        { key: 'who', label: `${user.display_name || user.username} · ${roleLabel}`, disabled: true },
+        { type: 'divider' as const },
+        { key: 'workbench', icon: <SolutionOutlined />, label: '教师工作台' },
+        { key: 'account', icon: <SafetyCertificateOutlined />, label: '账号与同事认证码' },
+        { key: 'settings', icon: <SettingOutlined />, label: '系统与运行状态' },
+        { type: 'divider' as const },
+        { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
+      ]
+    : [
+        { key: 'who', label: `${user.display_name || user.username} · ${roleLabel}`, disabled: true },
+        { type: 'divider' as const },
+        { key: 'profile', icon: <UserOutlined />, label: '个人学情档案' },
+        { key: 'preference', icon: <BulbOutlined />, label: 'AI 讲解偏好' },
+        { key: 'settings', icon: <SettingOutlined />, label: '系统设置' },
+        { type: 'divider' as const },
+        { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
+      ];
 
   const onClick = async ({ key }: { key: string }) => {
-    if (key === 'profile') { if (onOpenProfile) onOpenProfile(); else navigate('/me'); }
-    else if (key === 'settings') navigate('/settings');
-    else if (key === 'preference') navigate('/settings?tab=preference');
+    if (key === 'workbench') navigate('/teacher');
+    else if (key === 'profile') { if (onOpenProfile) onOpenProfile(); else navigate('/me'); }
+    else if (key === 'account') navigate('/settings?tab=account');
+    else if (key === 'settings') navigate(isTeacher ? '/settings?tab=system' : '/settings');
+    else if (key === 'preference') navigate('/settings?tab=appearance');
     else if (key === 'logout') {
       await logout();
-      navigate('/student');
+      navigate('/');
     }
   };
 

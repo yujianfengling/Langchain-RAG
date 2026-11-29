@@ -1,79 +1,70 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Alert, Button, Card, Form, Input, Menu, Modal, Select, Space, Typography, message,
+  Alert, Badge, Button, Card, Col, Form, Input, Modal, Row, Segmented, Select, Space,
+  Statistic, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import {
-  BarChartOutlined, BookOutlined, PlusOutlined, ReloadOutlined, RobotOutlined,
-  SolutionOutlined, UserOutlined,
+  BarChartOutlined, BookOutlined, FileTextOutlined, FolderOpenOutlined, FormOutlined,
+  PlusOutlined, ReloadOutlined, RobotOutlined, SettingOutlined, SolutionOutlined,
+  TeamOutlined, UserOutlined,
 } from '@ant-design/icons';
 import {
   TeacherCourse, createCourse, describeTeacherError, isForbiddenError, listTeacherCourses,
 } from '../api/teacher';
 import { isLoggedIn } from '../api/auth';
 import { AUTH_CHANGED_EVENT } from '../components/UserAuth';
-import { EmptyBlock, ErrorAlert, LoadingBlock, PermissionAlert } from '../components/Teacher/common';
-import CoursePrepPanel from '../components/Teacher/CoursePrepPanel';
+import { ErrorAlert, LoadingBlock, PermissionAlert } from '../components/Teacher/common';
+import ClassesPanel from '../components/Teacher/ClassesPanel';
+import MaterialsPanel from '../components/Teacher/MaterialsPanel';
+import LessonPlansPanel, { type RemedialLessonPlanDraft } from '../components/Teacher/LessonPlansPanel';
 import AssignmentsPanel, { type RemedialAssignmentDraft } from '../components/Teacher/AssignmentsPanel';
-import { type RemedialLessonPlanDraft } from '../components/Teacher/LessonPlansPanel';
 import AnalyticsPanel from '../components/Teacher/AnalyticsPanel';
 import StudentsPanel from '../components/Teacher/StudentsPanel';
 import TutorAssistantPanel from '../components/Teacher/TutorAssistantPanel';
-import { useIsNarrow } from '../hooks/useIsNarrow';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
 
-/** 教师主导航四个入口（2026-10-07 重构，默认「教学助手」） */
-type SectionKey = 'assistant' | 'prep' | 'assignments' | 'analytics';
-type ViewKey = SectionKey | 'students';
-type PrepTab = 'materials' | 'plans' | 'classes';
+/**
+ * 教师工作台五步清晰主流程：
+ * 1. classes     : ① 班级与邀请码（建班、发 6 位班级邀请码、管理在班学生名单）
+ * 2. prep        : ② 资料与教案备课（上传/发布课程资料、维护课程知识库、编写 AI 教案）
+ * 3. assignments : ③ 作业布置与批改（AI/题库组卷发布作业、查看完成情况与批改）
+ * 4. analytics   : ④ 班级学情与学生画像（班级整体错误率/知识图谱热力 + 学生个体画像/逐题改判）
+ * 5. assistant   : ⑤ AI 备课助教（基于当前课程资料库的对话式备课与命题辅助）
+ */
+type SectionKey = 'classes' | 'prep' | 'assignments' | 'analytics' | 'assistant';
+type PrepSubTab = 'materials' | 'plans';
+type AnalyticsSubTab = 'class' | 'students';
 
-const SECTION_KEYS: SectionKey[] = ['assistant', 'prep', 'assignments', 'analytics'];
-
-/** 旧入口兼容：materials/plans/classes 归到「课程与备课」，students 归到「学情分析」 */
-const LEGACY_SECTION: Record<string, SectionKey> = {
-  assistant: 'assistant',
+const SECTION_MAP: Record<string, SectionKey> = {
+  classes: 'classes',
   prep: 'prep',
   materials: 'prep',
   plans: 'prep',
-  classes: 'prep',
   assignments: 'assignments',
   analytics: 'analytics',
   students: 'analytics',
-};
-const LEGACY_PREP_TAB: Record<string, PrepTab> = {
-  materials: 'materials',
-  plans: 'plans',
-  classes: 'classes',
+  assistant: 'assistant',
 };
 
 export interface TeacherPageProps {
   onNavigate?: (path: string) => void;
 }
 
-/**
- * 教师工作台（2026-10-07 重构）
- *
- * 主导航收敛为四个入口：教学助手 / 课程与备课 / 作业与批改 / 学情分析。
- * 默认「教学助手」；section 可经 URL 查询参数（?section=assistant）深链，
- * 旧的 materials/plans/classes/students 入口兼容映射到对应区域，已有面板全部保留。
- *
- * 权限：全部由后端判定；这里的展示判断不构成安全边界。
- */
 const TeacherPage: React.FC<TeacherPageProps> = () => {
-  const isNarrow = useIsNarrow();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const rawSection = searchParams.get('section') || 'assistant';
+  const rawSection = searchParams.get('section') || 'classes';
   const rawView = searchParams.get('view');
 
-  const navSelected: SectionKey = (SECTION_KEYS as string[]).includes(rawSection)
-    ? (rawSection as SectionKey)
-    : (LEGACY_SECTION[rawSection] || 'assistant');
-
-  const [view, setView] = useState<ViewKey>(navSelected);
-  const [prepTab, setPrepTab] = useState<PrepTab>(LEGACY_PREP_TAB[rawSection] || 'materials');
-  const [prepList, setPrepList] = useState(!LEGACY_PREP_TAB[rawSection]);
+  const activeSection: SectionKey = SECTION_MAP[rawSection] || 'classes';
+  const [section, setSection] = useState<SectionKey>(activeSection);
+  const [prepTab, setPrepTab] = useState<PrepSubTab>(rawSection === 'plans' ? 'plans' : 'materials');
+  const [analyticsTab, setAnalyticsTab] = useState<AnalyticsSubTab>(
+    rawSection === 'students' || rawView === 'students' ? 'students' : 'class',
+  );
   const [loggedIn, setLoggedIn] = useState(isLoggedIn());
 
   const [courses, setCourses] = useState<TeacherCourse[]>([]);
@@ -98,16 +89,11 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     };
   }, []);
 
-  // URL 查询参数 → 视图（含旧入口兼容；浏览器前进/后退也同步）
   useEffect(() => {
-    if (rawView === 'students') { setView('students'); return; }
-    setView(navSelected);
-    if (LEGACY_PREP_TAB[rawSection]) {
-      setPrepTab(LEGACY_PREP_TAB[rawSection]);
-      setPrepList(false);
-    }
-    // navSelected 由 rawSection 派生，依赖 rawSection / rawView 即可
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setSection(SECTION_MAP[rawSection] || 'classes');
+    if (rawSection === 'plans') setPrepTab('plans');
+    else if (rawSection === 'materials') setPrepTab('materials');
+    if (rawSection === 'students' || rawView === 'students') setAnalyticsTab('students');
   }, [rawSection, rawView]);
 
   const loadCourses = useCallback(async () => {
@@ -132,7 +118,18 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     }
   }, []);
 
-  useEffect(() => { loadCourses(); }, [loadCourses, loggedIn]);
+  useEffect(() => { void loadCourses(); }, [loadCourses, loggedIn]);
+
+  const switchSection = useCallback((next: SectionKey, extra?: { prep?: PrepSubTab; analytics?: AnalyticsSubTab }) => {
+    setSection(next);
+    if (extra?.prep) setPrepTab(extra.prep);
+    if (extra?.analytics) setAnalyticsTab(extra.analytics);
+    const params: Record<string, string> = { section: next };
+    if (next === 'analytics' && (extra?.analytics || analyticsTab) === 'students') {
+      params.view = 'students';
+    }
+    setSearchParams(params, { replace: true });
+  }, [analyticsTab, setSearchParams]);
 
   const handleCreateCourse = async (values: {
     title: string; description?: string; subject_name?: string;
@@ -145,14 +142,13 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
         subject_name: values.subject_name?.trim() || undefined,
       });
       const created = res?.data;
-      message.success('课程《' + (created?.title || values.title) + '》已创建，下一步：上传课程资料');
+      message.success(`课程《${created?.title || values.title}》已创建！下一步：新建授课班级获取学生入班邀请码`);
       setCreateOpen(false);
       form.resetFields();
       await loadCourses();
       if (created?.id) {
         setCourseId(created.id);
-        setPrepList(false);
-        selectSection('prep');
+        switchSection('classes');
       }
     } catch (e) {
       message.error(describeTeacherError(e, '创建课程失败').message);
@@ -166,170 +162,89 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     [courses, courseId],
   );
 
-  const MENU_ITEMS = [
-    { key: 'assistant', icon: <RobotOutlined />, label: '教学助手' },
-    { key: 'prep', icon: <BookOutlined />, label: '课程与备课' },
-    { key: 'assignments', icon: <SolutionOutlined />, label: '作业与批改' },
-    { key: 'analytics', icon: <BarChartOutlined />, label: '学情分析' },
-  ];
-
-  const selectSection = useCallback((key: ViewKey) => {
-    setView(key);
-    if (key === 'students') setSearchParams({ section: 'analytics', view: 'students' }, { replace: true });
-    else setSearchParams({ section: key }, { replace: true });
-  }, [setSearchParams]);
-
-  const handleMenuClick = ({ key }: { key: string }) => {
-    const k = key as SectionKey;
-    if (k === 'prep') setPrepList(true);
-    selectSection(k);
-  };
-
-  const goPrep = useCallback(() => {
-    setPrepTab('materials');
-    setPrepList(true);
-    selectSection('prep');
-  }, [selectSection]);
-
-  const goCourseWorkspace = useCallback(() => {
-    setPrepList(false);
-    selectSection('prep');
-  }, [selectSection]);
-
-  const renderPanel = () => {
-    if (view === 'assistant') {
-      return (
-        <TutorAssistantPanel
-          subjectId={currentCourse?.subject_id}
-          courseId={currentCourse?.id}
-          courseTitle={currentCourse?.title}
-          onGoPrep={goPrep}
-        />
-      );
+  // 根据当前课程真实状态给出清晰的一句话下一步操作提示
+  const nextStepBanner = useMemo(() => {
+    if (!currentCourse) return null;
+    if ((currentCourse.class_count ?? 0) === 0) {
+      return {
+        tone: 'warning' as const,
+        text: '第 1 步待完成：当前课程还没有班级。先新建一个班级，把生成的 6 位班级邀请码发给学生入班。',
+        cta: '去新建班级',
+        onClick: () => switchSection('classes'),
+      };
     }
-
-    if (view === 'prep') {
-      return (
-        <CoursePrepPanel
-          courses={courses}
-          loading={coursesLoading}
-          courseId={prepList ? undefined : courseId}
-          courseTitle={currentCourse?.title}
-          initialTab={prepTab}
-          planDraft={planDraft}
-          onSelectCourse={(id) => { setCourseId(id); setPrepList(false); }}
-          onBackToList={() => setPrepList(true)}
-          onCreateCourse={() => setCreateOpen(true)}
-          onChanged={loadCourses}
-        />
-      );
+    if ((currentCourse.material_count ?? 0) === 0) {
+      return {
+        tone: 'info' as const,
+        text: '第 2 步建议：班级已就绪，请上传课程课件（PDF/PPT/Word 等），系统将自动建立课程知识库同步给本班学生。',
+        cta: '去上传课件',
+        onClick: () => switchSection('prep', { prep: 'materials' }),
+      };
     }
-
-    if (!courseId) {
-      return (
-        <Card size="small">
-          <EmptyBlock description="该功能需要先有一门课程。请先在「课程与备课」里选择或创建课程。">
-            <Button type="primary" icon={<BookOutlined />} onClick={goPrep}>去课程与备课</Button>
-          </EmptyBlock>
-        </Card>
-      );
-    }
-
-    switch (view) {
-      case 'assignments':
-        return (
-          <AssignmentsPanel
-            key={'assignments-' + courseId}
-            courseId={courseId}
-            courseTitle={currentCourse?.title}
-            subjectId={currentCourse?.subject_id}
-            prefillDraft={assignDraft}
-            onBack={goCourseWorkspace}
-            onOpenMaterials={() => { setPrepTab('materials'); setPrepList(false); selectSection('prep'); }}
-          />
-        );
-      case 'analytics':
-        return (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Button icon={<UserOutlined />} onClick={() => selectSection('students')}>学生明细</Button>
-            <AnalyticsPanel
-              key={'analytics-' + courseId}
-              courseId={courseId}
-              courseTitle={currentCourse?.title}
-              subjectId={currentCourse?.subject_id}
-              onBack={goCourseWorkspace}
-              onCreateRemedialAssignment={(draft) => {
-                setAssignDraft({ ...draft, nonce: Date.now() });
-                selectSection('assignments');
-              }}
-              onCreateRemedialLessonPlan={(draft) => {
-                setPlanDraft({ ...draft, nonce: Date.now() });
-                setPrepTab('plans');
-                setPrepList(false);
-                selectSection('prep');
-              }}
-            />
-          </Space>
-        );
-      case 'students':
-        return <StudentsPanel onBack={() => selectSection('analytics')} />;
-      default:
-        return null;
-    }
-  };
+    return null;
+  }, [currentCourse, switchSection]);
 
   if (!loggedIn) {
     return (
-      <div style={{ padding: 24, maxWidth: 900, margin: '0 auto' }}>
-        <Title level={4}>教师工作台</Title>
+      <div className="app-page app-page-wide">
         <Card>
-          <Alert
-            type="info"
-            showIcon
-            message="请先登录"
-            description="课程、班级、资料、教案、作业与学情都归属到具体账号，请先在「登录 / 注册」中登录教师账号。"
-          />
+          <Alert type="info" showIcon message="请先登录教师账号" />
         </Card>
       </div>
     );
   }
 
-  const sectionTitle = view === 'students' ? '学生明细' : {
-    assistant: '教学助手',
-    prep: '课程与备课',
-    assignments: '作业与批改',
-    analytics: '学情分析',
-  }[view];
-  const sectionSubtitle = view === 'students' ? '查看课程中的学生与学习表现。' : {
-    assistant: '围绕当前课程整理思路、准备教学内容。',
-    prep: '维护课程资料、教案与班级，让教学内容有序沉淀。',
-    assignments: '布置作业、跟进提交并完成批改。',
-    analytics: '基于真实学习数据发现共性问题和个体需求。',
-  }[view];
-
   return (
     <div className="app-page app-page-wide">
-      <header className="page-header">
-        <div className="page-heading">
-          <div className="page-eyebrow">教师工作台</div>
-          <Title level={1} className="page-title">{sectionTitle}</Title>
-          <Text className="page-subtitle">{sectionSubtitle}</Text>
+      {/* 1) 顶部紧凑全局课程控制条 */}
+      <Card size="small" styles={{ body: { padding: '12px 18px' } }} style={{ marginBottom: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+          <Space size={10} align="center" wrap>
+            <div style={{
+              width: 36, height: 36, borderRadius: 10, background: '#eff6ff', color: '#2563eb',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18,
+            }}>
+              <SolutionOutlined />
+            </div>
+            <div>
+              <Space size={8} align="center">
+                <Title level={4} style={{ margin: 0, fontSize: 17 }}>教师授课工作台</Title>
+                <Tag color="blue" style={{ margin: 0 }}>教师端</Tag>
+              </Space>
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  按「建课建班 → 上传课件备课 → 布置作业 → 查看班级与学生学情」全流程管理教学
+                </Text>
+              </div>
+            </div>
+          </Space>
+
+          <Space size={8} wrap>
+            <Select
+              aria-label="当前课程"
+              style={{ width: 250 }}
+              placeholder={courses.length ? '切换授课课程' : '暂无课程，请先新建'}
+              value={courseId}
+              onChange={(v) => setCourseId(v)}
+              loading={coursesLoading}
+              options={courses.map((c) => ({
+                value: c.id,
+                label: `${c.title}（${c.class_count ?? 0}班 · ${c.student_count ?? 0}人）`,
+              }))}
+              notFoundContent="还没有课程，请点击右侧新建课程"
+            />
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              新建课程
+            </Button>
+            <Tooltip title="刷新课程数据">
+              <Button icon={<ReloadOutlined />} onClick={loadCourses} loading={coursesLoading} />
+            </Tooltip>
+            <Tooltip title="教师资料与同事注册码">
+              <Button icon={<SettingOutlined />} onClick={() => navigate('/settings')} />
+            </Tooltip>
+          </Space>
         </div>
-        <Space className="page-actions" wrap>
-          <Select
-            aria-label="当前课程"
-            style={{ width: 220 }}
-            placeholder={courses.length ? '选择课程' : '还没有课程'}
-            value={courseId}
-            onChange={(v) => { setCourseId(v); setPrepList(false); }}
-            loading={coursesLoading}
-            options={courses.map((c) => ({ value: c.id, label: c.title }))}
-            notFoundContent="还没有课程，请先新建"
-          />
-          <Button type="text" icon={<ReloadOutlined />} aria-label="刷新课程" onClick={loadCourses} loading={coursesLoading} />
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>新建课程</Button>
-        </Space>
-      </header>
+      </Card>
 
       {coursesForbidden && (
         <div style={{ marginBottom: 12 }}>
@@ -342,38 +257,355 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-        {/* 主导航在全局侧边栏（教学助手 / 课程与备课 / 作业与批改 / 学情分析），
-            这里不再重复第二套导航；窄屏时全局导航在抽屉里，所以保留顶部横向切换。 */}
-        <div style={{ flex: 1, minWidth: isNarrow ? 0 : 480 }}>
-          {isNarrow && (
-            <Menu
-              mode="horizontal"
-              selectedKeys={[view === 'students' ? 'analytics' : view]}
-              items={MENU_ITEMS}
-              onClick={handleMenuClick}
-              style={{ marginBottom: 12 }}
+      {/* 2) 无课程时的清晰三步开课向导；有课程时展示 4 格快捷数据卡 + 5 步工作流主工作区 */}
+      {coursesLoading && courses.length === 0 ? (
+        <Card><LoadingBlock tip="正在加载授课课程…" /></Card>
+      ) : !currentCourse ? (
+        <Card styles={{ body: { padding: '32px 28px' } }}>
+          <div style={{ maxWidth: 720, margin: '0 auto', textAlign: 'center' }}>
+            <Title level={4} style={{ marginTop: 0 }}>欢迎进入教师工作台，3 步开启智慧授课</Title>
+            <Text type="secondary" style={{ display: 'block', marginBottom: 24 }}>
+              每门课程拥有独立的课程知识库、班级入班码、作业题库与班级学情看板
+            </Text>
+            <Row gutter={[16, 16]} style={{ textAlign: 'left', marginBottom: 24 }}>
+              <Col xs={24} md={8}>
+                <Card size="small" type="inner" title="① 新建课程与班级" style={{ height: '100%' }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    创建课程并建立授课班级，系统自动生成 6 位班级邀请码，发给学生即可一键入班。
+                  </Text>
+                </Card>
+              </Col>
+              <Col xs={24} md={8}>
+                <Card size="small" type="inner" title="② 上传课件与备课" style={{ height: '100%' }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    上传教材与课件自动构建 RAG 知识库与知识图谱，支持草稿/发布权限控制与 AI 教案生成。
+                  </Text>
+                </Card>
+              </Col>
+              <Col xs={24} md={8}>
+                <Card size="small" type="inner" title="③ 布置作业与看学情" style={{ height: '100%' }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    AI 组卷下发班级作业，实时查看全班高频错题、图谱薄弱溯因与每位学生的掌握画像。
+                  </Text>
+                </Card>
+              </Col>
+            </Row>
+            <Button type="primary" size="large" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              立即新建第一门课程
+            </Button>
+          </div>
+        </Card>
+      ) : (
+        <>
+          {/* 当前课程 4 项核心指标快捷卡（点击直接跳对应模块） */}
+          <Row gutter={[12, 12]} style={{ marginBottom: 14 }}>
+            <Col xs={12} md={6}>
+              <Card
+                size="small"
+                hoverable
+                onClick={() => switchSection('classes')}
+                style={{
+                  borderColor: section === 'classes' ? '#3b82f6' : undefined,
+                  background: section === 'classes' ? '#f8faff' : undefined,
+                }}
+                styles={{ body: { padding: '12px 16px' } }}
+              >
+                <Statistic
+                  title="① 授课班级"
+                  value={currentCourse.class_count ?? 0}
+                  suffix="个班"
+                  prefix={<TeamOutlined style={{ color: '#2563eb' }} />}
+                />
+                <Text type={(currentCourse.class_count ?? 0) === 0 ? 'warning' : 'secondary'} style={{ fontSize: 11 }}>
+                  {(currentCourse.class_count ?? 0) === 0 ? '点击新建班级获取入班码 →' : '管理班级邀请码与成员名单'}
+                </Text>
+              </Card>
+            </Col>
+
+            <Col xs={12} md={6}>
+              <Card
+                size="small"
+                hoverable
+                onClick={() => switchSection('prep', { prep: 'materials' })}
+                style={{
+                  borderColor: section === 'prep' ? '#3b82f6' : undefined,
+                  background: section === 'prep' ? '#f8faff' : undefined,
+                }}
+                styles={{ body: { padding: '12px 16px' } }}
+              >
+                <Statistic
+                  title="② 课程课件与教案"
+                  value={currentCourse.material_count ?? 0}
+                  suffix="份课件"
+                  prefix={<BookOutlined style={{ color: '#059669' }} />}
+                />
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  教案草稿 {currentCourse.draft_plan_count ?? 0} 份 · 上传与备课
+                </Text>
+              </Card>
+            </Col>
+
+            <Col xs={12} md={6}>
+              <Card
+                size="small"
+                hoverable
+                onClick={() => switchSection('assignments')}
+                style={{
+                  borderColor: section === 'assignments' ? '#3b82f6' : undefined,
+                  background: section === 'assignments' ? '#f8faff' : undefined,
+                }}
+                styles={{ body: { padding: '12px 16px' } }}
+              >
+                <Statistic
+                  title="③ 作业与练习"
+                  value="组卷与批改"
+                  valueStyle={{ fontSize: 18, fontWeight: 600 }}
+                  prefix={<FormOutlined style={{ color: '#d97706' }} />}
+                />
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  AI 定向出题、发布截止与简答批改
+                </Text>
+              </Card>
+            </Col>
+
+            <Col xs={12} md={6}>
+              <Card
+                size="small"
+                hoverable
+                onClick={() => switchSection('analytics', { analytics: 'class' })}
+                style={{
+                  borderColor: section === 'analytics' ? '#3b82f6' : undefined,
+                  background: section === 'analytics' ? '#f8faff' : undefined,
+                }}
+                styles={{ body: { padding: '12px 16px' } }}
+              >
+                <Statistic
+                  title="④ 在班学生与学情"
+                  value={currentCourse.student_count ?? 0}
+                  suffix="名学生"
+                  prefix={<BarChartOutlined style={{ color: '#7c3aed' }} />}
+                />
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  查看班级热力、薄弱点与单个学生情况
+                </Text>
+              </Card>
+            </Col>
+          </Row>
+
+          {nextStepBanner && (
+            <Alert
+              type={nextStepBanner.tone}
+              showIcon
+              style={{ marginBottom: 14 }}
+              message={nextStepBanner.text}
+              action={
+                <Button size="small" type="primary" onClick={nextStepBanner.onClick}>
+                  {nextStepBanner.cta}
+                </Button>
+              }
             />
           )}
-          {coursesLoading && courses.length === 0
-            ? <LoadingBlock tip="正在加载课程…" />
-            : renderPanel()}
-        </div>
-      </div>
 
-      <details style={{ marginTop: 20, color: 'var(--color-text-muted)', fontSize: 12 }}>
-        <summary style={{ cursor: 'pointer' }}>关于教师权限</summary>
-        <p style={{ margin: '8px 0 0' }}>
-          所有权限判断以后端为准；界面中按钮的隐藏或显示只影响展示，不构成安全边界。
-        </p>
-      </details>
+          {/* 主模块工作区：五步横向清晰标签，不套娃、不迷路 */}
+          <Card size="small" styles={{ body: { padding: '8px 18px 18px' } }}>
+            <Tabs
+              activeKey={section}
+              onChange={(k) => switchSection(k as SectionKey)}
+              items={[
+                {
+                  key: 'classes',
+                  label: (
+                    <Space size={6}>
+                      <TeamOutlined />
+                      <span>① 班级与邀请码</span>
+                      {(currentCourse.class_count ?? 0) === 0 && <Badge dot />}
+                    </Space>
+                  ),
+                  children: (
+                    <ClassesPanel
+                      key={'classes-' + currentCourse.id}
+                      courseId={currentCourse.id}
+                      courseTitle={currentCourse.title}
+                      onChanged={loadCourses}
+                    />
+                  ),
+                },
+                {
+                  key: 'prep',
+                  label: (
+                    <Space size={6}>
+                      <BookOutlined />
+                      <span>② 资料与教案备课</span>
+                    </Space>
+                  ),
+                  children: (
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                        <Segmented
+                          value={prepTab}
+                          onChange={(v) => setPrepTab(v as PrepSubTab)}
+                          options={[
+                            {
+                              value: 'materials',
+                              label: (
+                                <Space size={6}>
+                                  <FolderOpenOutlined />
+                                  <span>课程资料与知识库（{currentCourse.material_count ?? 0}）</span>
+                                </Space>
+                              ),
+                            },
+                            {
+                              value: 'plans',
+                              label: (
+                                <Space size={6}>
+                                  <FileTextOutlined />
+                                  <span>AI 教案编写与发布</span>
+                                </Space>
+                              ),
+                            },
+                          ]}
+                        />
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          上传并设为「已发布」的课程资料将自动同步到本课程所有班级的学生资料库
+                        </Text>
+                      </div>
+
+                      {prepTab === 'materials' ? (
+                        <MaterialsPanel
+                          key={'materials-' + currentCourse.id}
+                          courseId={currentCourse.id}
+                          courseTitle={currentCourse.title}
+                          onChanged={loadCourses}
+                        />
+                      ) : (
+                        <LessonPlansPanel
+                          key={'plans-' + currentCourse.id}
+                          courseId={currentCourse.id}
+                          courseTitle={currentCourse.title}
+                          prefillDraft={planDraft}
+                        />
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  key: 'assignments',
+                  label: (
+                    <Space size={6}>
+                      <FormOutlined />
+                      <span>③ 作业布置与批改</span>
+                    </Space>
+                  ),
+                  children: (
+                    <AssignmentsPanel
+                      key={'assignments-' + currentCourse.id}
+                      courseId={currentCourse.id}
+                      courseTitle={currentCourse.title}
+                      subjectId={currentCourse.subject_id}
+                      prefillDraft={assignDraft}
+                      onOpenMaterials={() => switchSection('prep', { prep: 'materials' })}
+                    />
+                  ),
+                },
+                {
+                  key: 'analytics',
+                  label: (
+                    <Space size={6}>
+                      <BarChartOutlined />
+                      <span>④ 班级学情与学生情况</span>
+                    </Space>
+                  ),
+                  children: (
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                        <Segmented
+                          value={analyticsTab}
+                          onChange={(v) => {
+                            const next = v as AnalyticsSubTab;
+                            setAnalyticsTab(next);
+                            setSearchParams(
+                              next === 'students' ? { section: 'analytics', view: 'students' } : { section: 'analytics' },
+                              { replace: true },
+                            );
+                          }}
+                          options={[
+                            {
+                              value: 'class',
+                              label: (
+                                <Space size={6}>
+                                  <BarChartOutlined />
+                                  <span>班级整体学情与图谱溯因</span>
+                                </Space>
+                              ),
+                            },
+                            {
+                              value: 'students',
+                              label: (
+                                <Space size={6}>
+                                  <UserOutlined />
+                                  <span>学生个体画像与逐题改判（{currentCourse.student_count ?? 0}人）</span>
+                                </Space>
+                              ),
+                            },
+                          ]}
+                        />
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {analyticsTab === 'class'
+                            ? '定位全班共性高频薄弱点与前置缺口，可一键转成补练作业或专题教案'
+                            : '按个体查看每位在班学生的掌握度、强弱项，支持点开逐题作答改判并回流评语'}
+                        </Text>
+                      </div>
+
+                      {analyticsTab === 'class' ? (
+                        <AnalyticsPanel
+                          key={'analytics-' + currentCourse.id}
+                          courseId={currentCourse.id}
+                          courseTitle={currentCourse.title}
+                          subjectId={currentCourse.subject_id}
+                          onCreateRemedialAssignment={(draft) => {
+                            setAssignDraft({ ...draft, nonce: Date.now() });
+                            switchSection('assignments');
+                          }}
+                          onCreateRemedialLessonPlan={(draft) => {
+                            setPlanDraft({ ...draft, nonce: Date.now() });
+                            switchSection('prep', { prep: 'plans' });
+                          }}
+                        />
+                      ) : (
+                        <StudentsPanel />
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  key: 'assistant',
+                  label: (
+                    <Space size={6}>
+                      <RobotOutlined />
+                      <span>⑤ AI 备课助教</span>
+                    </Space>
+                  ),
+                  children: (
+                    <TutorAssistantPanel
+                      subjectId={currentCourse.subject_id}
+                      courseId={currentCourse.id}
+                      courseTitle={currentCourse.title}
+                      onGoPrep={() => switchSection('prep', { prep: 'materials' })}
+                    />
+                  ),
+                },
+              ]}
+            />
+          </Card>
+        </>
+      )}
 
       <Modal
-        title="新建课程"
+        title="新建授课课程"
         open={createOpen}
         onCancel={() => { setCreateOpen(false); form.resetFields(); }}
         onOk={() => form.submit()}
-        okText="创建"
+        okText="创建课程"
         cancelText="取消"
         confirmLoading={creating}
         destroyOnHidden
@@ -382,7 +614,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="创建课程会同时为该课程创建一个独立知识库（学科），用于存放课程资料与检索依据。"
+          message="创建课程会同步建立该课程专属知识库；创建完成后即可新建班级并把 6 位班级邀请码发给学生。"
         />
         <Form form={form} layout="vertical" onFinish={handleCreateCourse}>
           <Form.Item
@@ -390,23 +622,19 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
             name="title"
             rules={[{ required: true, message: '请输入课程名称' }]}
           >
-            <Input placeholder="例如：数据结构与算法" maxLength={80} />
+            <Input placeholder="例如：岩石力学（2026秋）" maxLength={80} autoFocus />
           </Form.Item>
           <Form.Item label="课程简介（可选）" name="description">
-            <TextArea rows={3} placeholder="简要说明课程内容与适用对象" maxLength={500} />
+            <TextArea rows={3} placeholder="简要说明课程教学目标与适用班级" maxLength={500} />
           </Form.Item>
           <Form.Item
-            label="知识库显示名（可选）"
+            label="关联知识库名称（可选）"
             name="subject_name"
-            extra="不填则使用课程名称作为知识库（学科）名称。"
+            extra="不填则默认与课程名称一致。"
           >
-            <Input placeholder="例如：数据结构" maxLength={60} />
+            <Input placeholder="例如：岩石力学" maxLength={60} />
           </Form.Item>
         </Form>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          创建课程需要教师身份，但创建课程本身不会授予身份；教师身份只能由管理员开通，
-          或凭教师邀请码在「设置 → 教师身份」自助开通。课程会记录创建者，可审计、可追溯。
-        </Text>
       </Modal>
     </div>
   );

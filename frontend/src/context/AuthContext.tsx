@@ -36,8 +36,13 @@ interface AuthContextValue {
   /** 已登录且用户信息就绪 */
   ready: boolean;
   bootstrapError: string | null;
-  login: (username: string, password: string) => Promise<AuthUser>;
-  register: (username: string, password: string, displayName?: string) => Promise<AuthUser>;
+  login: (username: string, password: string, expectedRole?: 'student' | 'teacher') => Promise<AuthUser>;
+  register: (
+    username: string,
+    password: string,
+    displayName?: string,
+    options?: { role?: 'student' | 'teacher'; teacherCode?: string },
+  ) => Promise<AuthUser>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -105,8 +110,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (takeExpiredNotice()) { /* 已被上面的监听消费 */ }
   }, [snap.status]);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const res: any = await loginApi(username, password);
+  const login = useCallback(async (
+    username: string,
+    password: string,
+    expectedRole?: 'student' | 'teacher',
+  ) => {
+    const res: any = await loginApi(username, password, expectedRole);
     const data = res?.data;
     if (!data?.token) {
       throw new Error(res?.message || '登录失败，请核对账号与密码');
@@ -119,8 +128,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return user;
   }, []);
 
-  const register = useCallback(async (username: string, password: string, displayName?: string) => {
-    const res: any = await registerApi(username, password, displayName);
+  const register = useCallback(async (
+    username: string,
+    password: string,
+    displayName?: string,
+    options?: { role?: 'student' | 'teacher'; teacherCode?: string },
+  ) => {
+    const res: any = await registerApi(username, password, displayName, options);
     const data = res?.data;
     if (!data?.token) {
       throw new Error(res?.message || '注册失败，请稍后重试');

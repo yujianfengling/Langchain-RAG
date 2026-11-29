@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useReducedMotion } from 'framer-motion';
 import {
   BarChartOutlined, CheckSquareOutlined, DatabaseOutlined, EditOutlined,
-  FormOutlined, RobotOutlined, SettingOutlined, UserOutlined,
+  FormOutlined, RobotOutlined, SettingOutlined, TeamOutlined,
 } from '@ant-design/icons';
 import AccountMenu from '../AccountMenu';
 import { useAuth } from '../../context/AuthContext';
@@ -35,17 +35,17 @@ const STUDENT_ITEMS: ShellItem[] = [
 ];
 
 const TEACHER_ITEMS: ShellItem[] = [
-  { key: '/teacher?section=assistant', label: '教学助手', icon: <RobotOutlined />, pathname: '/teacher', search: 'section=assistant' },
-  { key: '/teacher?section=prep', label: '课程与备课', icon: <EditOutlined />, pathname: '/teacher', search: 'section=prep' },
+  { key: '/teacher?section=classes', label: '班级与成员', icon: <TeamOutlined />, pathname: '/teacher', search: 'section=classes' },
+  { key: '/teacher?section=prep', label: '资料与备课', icon: <EditOutlined />, pathname: '/teacher', search: 'section=prep' },
   { key: '/teacher?section=assignments', label: '作业与批改', icon: <FormOutlined />, pathname: '/teacher', search: 'section=assignments' },
-  { key: '/teacher?section=analytics', label: '学情分析', icon: <BarChartOutlined />, pathname: '/teacher', search: 'section=analytics' },
+  { key: '/teacher?section=analytics', label: '学情与学生', icon: <BarChartOutlined />, pathname: '/teacher', search: 'section=analytics' },
+  { key: '/teacher?section=assistant', label: 'AI 助教', icon: <RobotOutlined />, pathname: '/teacher', search: 'section=assistant' },
 ];
 
-const ME_ITEM: ShellItem = { key: '/me', label: '我的', icon: <UserOutlined />, pathname: '/me' };
 const SETTINGS_ITEM: ShellItem = { key: '/settings', label: '设置', icon: <SettingOutlined />, pathname: '/settings' };
 
 const OPEN_H = 56;
-/** 栏已经展开之后，再往下拉这么多就进入个人页 */
+/** 栏已经展开之后，再往下拉这么多就进入角色主页 */
 const PROFILE_PULL = 72;
 /** 弹夹在鼠标左边所占宽度（窗口 196 + 与点击点的间隙） */
 const CYL_SPAN_L = 208;
@@ -55,7 +55,8 @@ type Spin = 'idle' | 'next' | 'prev';
 
 function selectedKey(pathname: string, search: string): string {
   if (pathname.startsWith('/teacher')) {
-    const section = new URLSearchParams(search).get('section') || 'assistant';
+    const raw = new URLSearchParams(search).get('section') || 'classes';
+    const section = raw === 'materials' || raw === 'plans' ? 'prep' : (raw === 'students' ? 'analytics' : raw);
     return '/teacher?section=' + section;
   }
   if (pathname.startsWith('/me')) return '/me';
@@ -88,9 +89,10 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const isTeacher = user?.role === 'teacher' || user?.role === 'admin';
   const roleItems = isTeacher ? TEACHER_ITEMS : STUDENT_ITEMS;
   const wheelItems = useMemo(
-    () => (isTeacher ? [...roleItems, ME_ITEM, SETTINGS_ITEM] : [...roleItems, SETTINGS_ITEM]),
-    [isTeacher, roleItems],
+    () => [...roleItems, SETTINGS_ITEM],
+    [roleItems],
   );
+  const homePath = isTeacher ? '/teacher' : '/me';
 
   const [mode, setMode] = useState<NavMode>(readNavMode);
   const [open, setOpen] = useState(false);
@@ -105,9 +107,9 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [phase, setPhase] = useState<Spin>('idle');
 
   const currentKey = selectedKey(location.pathname, location.search);
-  const onMe = location.pathname.startsWith('/me');
+  const onHome = location.pathname.startsWith(homePath);
   const extra = open ? pull : Math.max(0, pull - OPEN_H);
-  const ready = !onMe && extra >= PROFILE_PULL && !diving;
+  const ready = !onHome && extra >= PROFILE_PULL && !diving;
   const railH = diving ? Math.max(pull, OPEN_H) : (open ? OPEN_H + pull : pull);
   const navH = mode === 'cylinder' || diving ? 0 : railH;
 
@@ -194,7 +196,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   };
 
   const startDive = () => {
-    if (divingRef.current || onMe) {
+    if (divingRef.current || onHome) {
       setPull(0);
       setDragging(false);
       return;
@@ -203,13 +205,13 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       setPull(0);
       setOpen(false);
       setDragging(false);
-      navigate('/me');
+      navigate(homePath);
       return;
     }
     divingRef.current = true;
     setDragging(false);
     setDiving(true);
-    navigate('/me');
+    navigate(homePath);
     timers.current.push(window.setTimeout(() => setDiveFade(true), 300));
     timers.current.push(window.setTimeout(finishDive, 580));
   };
@@ -242,7 +244,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       return;
     }
     const past = wasOpen ? dy : Math.max(0, dy - OPEN_H);
-    if (past >= PROFILE_PULL && !location.pathname.startsWith('/me')) {
+    if (past >= PROFILE_PULL && !location.pathname.startsWith(homePath)) {
       startDive();
       return;
     }
@@ -384,12 +386,13 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     };
   }, [cyl]);
 
+  const homeLabel = isTeacher ? '教师工作台' : '个人学情';
   const hint = diving
-    ? '我的主页'
-    : onMe && extra > 36
-      ? '已经在我的主页'
+    ? homeLabel
+    : onHome && extra > 36
+      ? `已经在${homeLabel}`
       : ready
-        ? '松开，进入我的主页'
+        ? `松开，进入${homeLabel}`
         : '再往下拉一点';
   const hintOpacity = diving ? 1 : Math.max(0, Math.min(1, (extra - 16) / 40));
 
@@ -446,7 +449,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                   </button>
                 ))}
               </nav>
-              <AccountMenu inline placement="bottomRight" onOpenProfile={() => navigate('/me')} />
+              <AccountMenu inline placement="bottomRight" onOpenProfile={() => navigate(homePath)} />
             </div>
             <div className="app-rail-hint" style={{ opacity: hintOpacity }}>{hint}</div>
           </div>
@@ -455,7 +458,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
             className="app-pull-tab"
             data-testid="nav-tab"
             aria-expanded={open}
-            aria-label={open ? '收起导航，继续下拉进入我的主页' : '展开导航，按住下拉进入我的主页'}
+            aria-label={open ? `收起导航，继续下拉进入${homeLabel}` : `展开导航，按住下拉进入${homeLabel}`}
             onPointerDown={onTabDown}
             onPointerMove={onTabMove}
             onPointerUp={onTabUp}

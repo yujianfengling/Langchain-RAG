@@ -19,11 +19,14 @@ class RegisterRequest(BaseModel):
     username: str
     password: str
     display_name: Optional[str] = None
+    role: Optional[str] = "student"
+    teacher_code: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
     username: str
     password: str
+    expected_role: Optional[str] = None
 
 
 class ProfileUpdate(BaseModel):
@@ -33,6 +36,9 @@ class ProfileUpdate(BaseModel):
 def _auth_error(e: AuthError):
     status = {
         "invalid_request": 400,
+        "invalid_role": 400,
+        "invalid_invite": 400,
+        "forbidden": 403,
         "conflict": 409,
         "not_found": 404,
     }.get(e.error_type, 400)
@@ -45,10 +51,17 @@ def _auth_error(e: AuthError):
 
 @router.post("/auth/register")
 async def register(request: RegisterRequest):
-    """注册新用户"""
+    """注册新用户（支持学生注册或凭教师邀请码/认证码直接注册教师账号）"""
     try:
         user = await run_in_threadpool(
-            auth_service.register_user, request.username, request.password, request.display_name)
+            lambda: auth_service.register_user(
+                request.username,
+                request.password,
+                request.display_name,
+                role=request.role or "student",
+                teacher_code=request.teacher_code,
+            )
+        )
         session = await run_in_threadpool(auth_service.create_session, user["id"])
         effective_role = await run_in_threadpool(auth_service.get_role, user["id"])
         return SuccessResponse(
@@ -59,7 +72,7 @@ async def register(request: RegisterRequest):
 
 @router.post("/auth/login")
 async def login(request: LoginRequest):
-    """登录并颁发会话令牌"""
+    """登录并颁发会话令牌（可选校验登录端入口角色，防止师生端误登混淆）"""
     try:
         user = await run_in_threadpool(
             auth_service.authenticate, request.username, request.password)
@@ -69,10 +82,31 @@ async def login(request: LoginRequest):
                 content={"success": False, "data": None,
                          "message": "用户名或口令不正确", "error_type": "invalid_credentials"},
             )
-        session = await run_in_threadpool(auth_service.create_session, user["id"])
-        # 返回**生效角色**（环境白名单 > 库内角色），与 /auth/me 和权限判定一致：
-        # 只回库内 role 会出现"登录显示学生、请求却按教师放行"，导致教师入口不显示。
         effective_role = await run_in_threadpool(auth_service.get_role, user["id"])
+        expected = (request.expected_role or "").strip().lower()
+        if expected in ("student", "teacher"):
+            is_teacher_acct = effective_role in (auth_service.ROLE_TEACHER, auth_service.ROLE_ADMIN)
+            if expected == "teacher" and not is_teacher_acct:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "success": False,
+                        "data": None,
+                        "message": "该账号为学生身份，请切换到「我是学生」入口登录",
+                        "error_type": "role_mismatch",
+                    },
+                )
+            if expected == "student" and is_teacher_acct:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "success": False,
+                        "data": None,
+                        "message": "该账号为教师身份，请切换到「我是教师」入口登录",
+                        "error_type": "role_mismatch",
+                    },
+                )
+        session = await run_in_threadpool(auth_service.create_session, user["id"])
         return SuccessResponse(
             data={**user, "role": effective_role, **session}, message="登录成功")
     except AuthError as e:

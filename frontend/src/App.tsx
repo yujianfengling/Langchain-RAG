@@ -55,6 +55,31 @@ const Protected: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return <LoginRequired reason={status === 'expired' ? 'expired' : 'anonymous'} />;
 };
 
+/**
+ * 角色隔离守卫：学生账号只看学生空间，教师/管理员账号只看教师工作台，互不混杂。
+ */
+const StudentOnly: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user } = useAuth();
+  const isTeacher = user?.role === 'teacher' || user?.role === 'admin';
+  if (isTeacher) return <Navigate to="/teacher" replace />;
+  return <>{children}</>;
+};
+
+const TeacherOnly: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user } = useAuth();
+  const isTeacher = user?.role === 'teacher' || user?.role === 'admin';
+  if (!isTeacher) return <Navigate to="/me" replace />;
+  return <>{children}</>;
+};
+
+const RoleHomeRedirect: React.FC = () => {
+  const location = useLocation();
+  const { user } = useAuth();
+  const isTeacher = user?.role === 'teacher' || user?.role === 'admin';
+  const target = isTeacher ? '/teacher' : '/me';
+  return <Navigate to={{ pathname: target, search: location.search }} replace />;
+};
+
 const AppRoutes: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
@@ -74,21 +99,21 @@ const AppRoutes: React.FC = () => {
         >
           <Suspense fallback={<PageFallback />}>
             <Routes location={location}>
-              <Route path="/" element={<Navigate to={{ pathname: '/me', search: location.search }} replace />} />
-              <Route path="/student" element={<Protected><StudentLearningPage /></Protected>} />
-              <Route path="/student/materials" element={<Protected><MaterialsPage /></Protected>} />
-              <Route path="/student/tasks" element={<Protected><TasksPage /></Protected>} />
-              <Route path="/me" element={<Protected><ProfilePage /></Protected>} />
-              <Route path="/teacher" element={<Protected><TeacherPage onNavigate={navigate} /></Protected>} />
+              <Route path="/" element={<Protected><RoleHomeRedirect /></Protected>} />
+              <Route path="/student" element={<Protected><StudentOnly><StudentLearningPage /></StudentOnly></Protected>} />
+              <Route path="/student/materials" element={<Protected><StudentOnly><MaterialsPage /></StudentOnly></Protected>} />
+              <Route path="/student/tasks" element={<Protected><StudentOnly><TasksPage /></StudentOnly></Protected>} />
+              <Route path="/me" element={<Protected><StudentOnly><ProfilePage /></StudentOnly></Protected>} />
+              <Route path="/teacher" element={<Protected><TeacherOnly><TeacherPage onNavigate={navigate} /></TeacherOnly></Protected>} />
               <Route path="/settings" element={<Protected><SettingsPage /></Protected>} />
-              {/* 旧网址兼容：功能都有明确的新入口，不留下找不到的功能 */}
+              {/* 旧网址兼容 */}
               <Route path="/chat" element={<Navigate to="/student" replace />} />
               <Route path="/knowledge" element={<Navigate to="/student/materials" replace />} />
               <Route path="/student/courses" element={<Navigate to="/student/materials" replace />} />
               <Route path="/student/todo" element={<Navigate to="/student/tasks" replace />} />
-              <Route path="/student/assignments" element={<Protected><AssignmentsPage /></Protected>} />
+              <Route path="/student/assignments" element={<Protected><StudentOnly><AssignmentsPage /></StudentOnly></Protected>} />
               <Route path="/learning" element={<Navigate to="/student/tasks" replace />} />
-              <Route path="*" element={<Navigate to="/me" replace />} />
+              <Route path="*" element={<Protected><RoleHomeRedirect /></Protected>} />
             </Routes>
           </Suspense>
         </motion.div>

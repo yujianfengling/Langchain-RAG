@@ -982,11 +982,26 @@ const includeNodeSources = useCallback(() => {
   }, [subjectId]);
 
   const subjects = useMemo(() => {
-    const list = ctx.courses.map((c) => ({ value: c.subject_id, label: c.title + '（课程）' }));
-    for (const s of ctx.personalSubjects) {
-      list.push({ value: s.subject_id, label: s.name + '（个人资料）' });
+    const groups: any[] = [];
+    if (ctx.courses.length > 0) {
+      groups.push({
+        label: '班级课程资料（教师同步）',
+        options: ctx.courses.map((c) => ({
+          value: c.subject_id,
+          label: `${c.title}${c.class_name ? ` · ${c.class_name}` : ''}`,
+        })),
+      });
     }
-    return list;
+    if (ctx.personalSubjects.length > 0) {
+      groups.push({
+        label: '我的个人资料（自建私有）',
+        options: ctx.personalSubjects.map((s) => ({
+          value: s.subject_id,
+          label: s.name,
+        })),
+      });
+    }
+    return groups;
   }, [ctx.courses, ctx.personalSubjects]);
 
   const selectSubject = (sid: string) => {
@@ -1080,11 +1095,18 @@ const includeNodeSources = useCallback(() => {
       naturalFileKey(b.file_name || ''), 'zh'));
   const allSelected = selectedDocs.length === 0;
 
+  const isCurrentCourseSubj = ctx.isCourseSubject(subjectId);
+
   const leftPanel = (
     <div className="tutor-left">
       <div className="tutor-left-section">
         <div className="tutor-left-title">
-          <span>当前学科</span>
+          <Space size={6}>
+            <span>当前学科</span>
+            <Tag color={isCurrentCourseSubj ? 'blue' : 'green'} style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}>
+              {isCurrentCourseSubj ? '班级资料' : '个人资料'}
+            </Tag>
+          </Space>
           {!isNarrow && (
             <button
               type="button"
@@ -1131,7 +1153,15 @@ const includeNodeSources = useCallback(() => {
                     }}
                   >
                     <Tooltip title={m.file_name}>
-                      <span className="tutor-scope-name">{m.file_name}</span>
+                      <span className="tutor-scope-name">
+                        {m.file_name}
+                        <Tag
+                          color={m.source === 'course' || isCurrentCourseSubj ? 'blue' : 'green'}
+                          style={{ marginLeft: 6, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}
+                        >
+                          {m.source === 'course' || isCurrentCourseSubj ? '班级' : '个人'}
+                        </Tag>
+                      </span>
                     </Tooltip>
                   </Checkbox>
                 ))}

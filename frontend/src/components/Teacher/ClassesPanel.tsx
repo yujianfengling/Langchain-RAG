@@ -24,11 +24,12 @@ export interface ClassesPanelProps {
   /** 从工作台跳转过来时预选的班级 */
   focusClassId?: string;
   onBack?: () => void;
+  onChanged?: () => void;
 }
 
 /** 班级管理：邀请码、成员（含退班/移出记录）、重置邀请码、移除学生 */
 const ClassesPanel: React.FC<ClassesPanelProps> = ({
-  courseId, courseTitle, focusClassId, onBack,
+  courseId, courseTitle, focusClassId, onBack, onChanged,
 }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -101,6 +102,7 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
       form.resetFields();
       if (created?.id) setSelectedId(created.id);
       await loadClasses();
+      onChanged?.();
     } catch (e) {
       message.error(describeTeacherError(e, '创建班级失败').message);
     } finally {
@@ -117,6 +119,7 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
       message.success(`班级邀请码已重置${code ? `：${code}（旧码已立即失效）` : ''}`);
       await loadClasses();
       await loadMembers(selectedId);
+      onChanged?.();
     } catch (e) {
       message.error(describeTeacherError(e, '重置邀请码失败').message);
     } finally {
@@ -134,6 +137,7 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
       setRemoveReason('');
       await loadClasses();
       await loadMembers(selectedId);
+      onChanged?.();
     } catch (e) {
       message.error(describeTeacherError(e, '移出学生失败').message);
     } finally {
@@ -163,9 +167,13 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
       {error && <ErrorAlert message={error} onRetry={loadClasses} />}
 
       {/* 班级列表 */}
-      <Card size="small" title="班级列表" style={{ marginBottom: 16 }}>
+      <Card size="small" title="授课班级与入班邀请码" style={{ marginBottom: 16 }}>
         {classes.length === 0 ? (
-          <EmptyBlock description="该课程还没有班级。新建班级后把班级邀请码发给学生即可。" />
+          <EmptyBlock description="该课程还没有创建班级。创建班级后会自动生成 6 位入班邀请码，发给学生即可入班同步课件与作业。">
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              立即创建第一个班级
+            </Button>
+          </EmptyBlock>
         ) : (
           <List
             size="small"
