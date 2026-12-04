@@ -357,8 +357,13 @@ const MindBoard: React.FC<{
   /** 云端存档键（知识点 node_id 或名称），与 persistKey 末段一致。 */
   boardKey: string;
   subjectId: string;
-  /** 右栏当前展示的课件页：AI 起稿就按这一页来。 */
-  pageContext: { file_name?: string; page?: number | null; label?: string } | null;
+  /** 右栏当前展示的课件页：AI 起稿优先按这一页来，没有课件页时按当前主题检索资料生成。 */
+  pageContext: {
+    file_name?: string;
+    page?: number | null;
+    displayPage?: number | string | null;
+    label?: string;
+  } | null;
 }> = ({ defaultRootText, persistKey, boardKey, subjectId, pageContext }) => {
   const [map, setMap] = useState<MapNode>(() => makeRoot(defaultRootText));
   /** 拖拽偏移：相对自动布局的位移；拖父带子靠累积祖先偏移实现。 */
@@ -807,23 +812,39 @@ const MindBoard: React.FC<{
     return node;
   };
 
+  const effectiveTopic = (
+    pageContext?.label
+    || (map.text && map.text.trim() !== '中心主题' ? map.text.trim() : '')
+    || (defaultRootText && defaultRootText.trim() !== '中心主题' ? defaultRootText.trim() : '')
+  ).trim();
+
   const aiGenerate = async () => {
-    if (!subjectId || !pageContext?.file_name) return;
+    if (!subjectId || aiLoading) return;
     setAiLoading(true);
     try {
       const data = await generateMindMap({
         subject_id: subjectId,
-        file_name: pageContext.file_name,
-        page: pageContext.page ?? null,
-        topic: pageContext.label || null,
+        file_name: pageContext?.file_name || null,
+        page: pageContext?.page ?? null,
+        topic: effectiveTopic || null,
       });
+      if (!data?.root?.text) {
+        antdMessage.error('AI 返回的导图为空，请稍后重试');
+        return;
+      }
       pushHistory({ map, deltas });
-      setMap(aiTreeToMap(data?.root));
+      setMap(aiTreeToMap(data.root));
       setDeltas({});
       setEditingId(null);
-      antdMessage.success('已按这页课件生成导图，可以直接改');
+      setMode('map');
+      antdMessage.success(
+        pageContext?.file_name
+          ? '已按当前课件页生成导图，可以直接改'
+          : '已结合课程资料生成导图，可以直接改',
+      );
     } catch (e: any) {
-      antdMessage.error(e?.response?.data?.detail || '思维导图生成失败，请稍后重试');
+      const detail = e?.response?.data?.detail || e?.response?.data?.message || e?.message;
+      antdMessage.error(detail || '思维导图生成失败，请稍后重试');
     } finally {
       setAiLoading(false);
     }
@@ -1023,13 +1044,28 @@ const MindBoard: React.FC<{
 
   const markActive = mode === 'mark';
   const hasMapContent = map.children.length > 0 || Object.keys(deltas).length > 0;
-  const canAiGenerate = Boolean(subjectId && pageContext?.file_name);
+  const canAiGenerate = Boolean(subjectId);
 
-  const aiButton = (
-    // 注意：onClick 由外层 Popconfirm 的 onConfirm 统一触发；
-    // antd 会保留子按钮自身的 onClick，这里再绑会绕过确认框直接生成
-    <Button size="small" icon={<PartitionOutlined />} loading={aiLoading}
-            disabled={!canAiGenerate}>
+  const aiTooltip = !subjectId
+    ? '请先选择学科后再生成导图'
+    : pageContext?.file_name
+      ? `按「${pageContext.file_name}${
+        pageContext.displayPage != null
+          ? ` 第 ${pageContext.displayPage} 页`
+          : (pageContext.page != null ? ` 第 ${pageContext.page + 1} 页` : '')
+      }」让 AI 先生成一版导图，再自己改`
+      : effectiveTopic
+        ? `按主题「${effectiveTopic}」结合课程资料让 AI 生成一版导图`
+        : '结合当前学科资料让 AI 生成一版导图';
+
+  const renderAiButton = (withClick: boolean) => (
+    <Button
+      size="small"
+      icon={<PartitionOutlined />}
+      loading={aiLoading}
+      disabled={!canAiGenerate}
+      onClick={withClick ? () => void aiGenerate() : undefined}
+    >
       AI 生成导图
     </Button>
   );
@@ -1096,15 +1132,18 @@ const MindBoard: React.FC<{
           </div>
         )}
         <span className="mindboard-spacer" />
-        <Tooltip title={canAiGenerate
-          ? `按「${pageContext?.file_name}${pageContext?.page != null ? ` 第 ${pageContext.page + 1} 页` : ''}」让 AI 先生成一版导图，再自己改`
-          : '右栏还没有展示课件页，先点开一轮回答的引用'}>
+        <Tooltip title={aiTooltip}>
           {hasMapContent ? (
-            <Popconfirm title="AI 会替换当前导图（可撤销；标注保留）？" okText="生成" cancelText="算了"
-                        onConfirm={() => void aiGenerate()}>
-              {aiButton}
+            <Popconfirm
+              title="AI 会替换当前导图（可撤销；标注保留）？"
+              okText="生成"
+              cancelText="算了"
+              disabled={!canAiGenerate || aiLoading}
+              onConfirm={() => void aiGenerate()}
+            >
+              {renderAiButton(false)}
             </Popconfirm>
-          ) : aiButton}
+          ) : renderAiButton(true)}
         </Tooltip>
         <Dropdown trigger={['click']}
                   menu={{

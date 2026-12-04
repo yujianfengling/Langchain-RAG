@@ -39,7 +39,7 @@ const WhiteboardModal: React.FC<{
     url: string; bbox?: number[]; width?: number; height?: number;
   } | null>(null);
   const [pageImages, setPageImages] = useState<Array<{
-    id: number; url: string; file_name: string; page?: number | null;
+    id: number; url: string; file_name: string; page?: number | string | null;
     bbox?: number[]; width?: number; height?: number; cited: boolean;
     isPdf: boolean;
   }>>([]);
@@ -282,11 +282,14 @@ const WhiteboardModal: React.FC<{
   const activeSource = (activeImage && sources.find((s) => s.id === activeImage.id))
     || sources[0]
     || null;
+  const parsedPage1 = activeSource?.page != null ? firstPageNumber(activeSource.page) : null;
   const pageContext = activeSource ? {
     file_name: activeSource.file_name,
-    page: activeSource.page ?? null,
+    // 后端 /tutor/mindmap 约定 0 基页码；TutorSource.page 为 1 基展示页码（可能是 "1-2" 范围）
+    page: parsedPage1 != null && parsedPage1 >= 1 ? parsedPage1 - 1 : null,
+    displayPage: activeSource.page ?? null,
     label: defaultTopic,
-  } : null;
+  } : (defaultTopic ? { label: defaultTopic } : null);
 
   return (
     <>

@@ -88,7 +88,7 @@ const StudentLearningPage: React.FC = () => {
     }
     if (action === 'explain') {
       return {
-        prompt: topic ? `请结合课程资料和知识图谱关系，分步讲解「${topic}」的核心概念、公式与易错点。` : '请讲解当前知识点的核心概念与易错点。',
+        prompt: topic ? `请结合课程资料和知识图谱关系，系统讲解「${topic}」的核心概念、公式与易错点。` : '请讲解当前知识点的核心概念与易错点。',
         ability: 'explain',
       };
     }

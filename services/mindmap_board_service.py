@@ -95,18 +95,49 @@ def _extract_json(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _load_page_text(subject_id: str, file_name: str, page: int) -> str:
-    """从页面索引按页取文本（page 为 0 基页码，与 metadata 口径一致）。"""
+    """按 0 基页码读取该页课件文本。
+
+    1. 优先读页面索引（`page_index.pages.page_no` 为 1 基，因此用 `page + 1` 匹配）；
+    2. 未建页面索引时，若磁盘存在对应 PDF 则直接抽取该页文本（含 OCR 缓存回退）。
+    """
+    page_1based = int(page) + 1
+    if page_1based < 1:
+        return ""
     from services import page_index
     rows = page_index.list_page_texts(subject_id, file_name)
-    target = next((r for r in rows if int(r.get("page", -1)) == int(page)), None)
-    return (target.get("text") or "").strip() if target else ""
+    target = next((r for r in rows if int(r.get("page", -1)) == page_1based), None)
+    text = (target.get("text") or "").strip() if target else ""
+    if text:
+        return text
+
+    # 未建页面索引时兜底直接读取本地 PDF 对应页
+    name = str(file_name or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name or not name.lower().endswith(".pdf"):
+        return ""
+    try:
+        from pathlib import Path
+        from config.path_config import get_subjects_dir
+        from rag.loaders import pdf_ocr
+
+        subject_dir = Path(get_subjects_dir()) / str(subject_id)
+        pdf_path = subject_dir / name
+        if not pdf_path.resolve().is_relative_to(subject_dir.resolve()) or not pdf_path.is_file():
+            return ""
+        total = pdf_ocr.page_count(pdf_path)
+        if total <= 0 or page_1based > total:
+            return ""
+        extracted, _ = pdf_ocr.extract_page_text(pdf_path, page_1based)
+        return (extracted or "").strip()
+    except Exception as e:
+        logger.debug(f"PDF 单页直读失败（交由检索兜底）: {e}")
+        return ""
 
 
 def generate_mindmap(subject_id: Optional[str], user_id: Optional[str] = None,
                      file_name: Optional[str] = None, page: Optional[int] = None,
                      topic: Optional[str] = None, model: Optional[str] = None,
                      scope=None) -> Dict[str, Any]:
-    """把"这一页课件"整理成思维导图树；页面文本缺失时退回 scoped 检索。"""
+    """把"这一页课件"整理成思维导图树；页面文本缺失或未指定页面时退回 scoped 检索。"""
     page_text = ""
     page_ref = ""
     if subject_id and file_name and page is not None:
@@ -118,16 +149,18 @@ def generate_mindmap(subject_id: Optional[str], user_id: Optional[str] = None,
             logger.warning(f"页面文本读取失败（改用检索兜底）: {e}")
     if not page_text and subject_id:
         try:
+            from pathlib import Path
             from services import ai_service
+            fallback_query = (topic or "").strip() or (Path(file_name).stem if file_name else "") or "核心概念 知识点 总结"
             ctx = ai_service.retrieve_and_build_context_scoped(
-                question=topic or file_name or "这一页课件",
+                question=fallback_query,
                 subject_id=subject_id, viewer_user_id=user_id, scope=scope)
             page_text = (ctx.get("context") or "").strip()
             page_ref = "课件检索片段"
         except Exception as e:
             logger.warning(f"导图课件依据检索失败: {e}")
     if not page_text:
-        raise MindmapError("这页课件没有可提取的文字（未建页面索引或扫描件未 OCR）", "no_content")
+        raise MindmapError("未检索到可用于生成导图的课件文字（请先上传并构建该学科资料）", "no_content")
 
     prompt = _PROMPT.format(max_depth=MAX_DEPTH + 1, max_children=MAX_CHILDREN)
     prompt += f"\n\n## 课件内容（{page_ref}）\n" + page_text[:6000]

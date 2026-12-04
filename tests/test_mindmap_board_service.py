@@ -104,3 +104,50 @@ def test_generate_mindmap_model_error_wrapped(monkeypatch):
     with pytest.raises(mm.MindmapError) as exc:
         mm.generate_mindmap("s1", "u1", "课件.pdf", 0)
     assert exc.value.error_type == "model_error"
+
+
+def test_load_page_text_maps_zero_based_to_one_based_page_index(monkeypatch):
+    from services import page_index
+
+    monkeypatch.setattr(
+        page_index,
+        "list_page_texts",
+        lambda subject_id, file_name: [
+            {"page": 1, "file_name": file_name, "text": "第一页正文"},
+            {"page": 2, "file_name": file_name, "text": "第二页正文"},
+        ],
+    )
+    assert mm._load_page_text("s1", "课件.pdf", 0) == "第一页正文"
+    assert mm._load_page_text("s1", "课件.pdf", 1) == "第二页正文"
+
+
+def test_mindmap_request_coerces_page_range_string():
+    from api.schemas.tutor_schema import MindmapRequest
+
+    req = MindmapRequest(subject_id="s1", file_name="课件.pdf", page="1-2")
+    assert req.page == 0
+    req_int = MindmapRequest(subject_id="s1", file_name="课件.pdf", page=2)
+    assert req_int.page == 2
+
+
+def test_generate_mindmap_without_file_name_uses_topic_retrieval(monkeypatch):
+    monkeypatch.setattr(
+        mm,
+        "call_llm",
+        lambda prompt, **kwargs: json.dumps(
+            {"root": {"text": "岩石力学", "children": [{"text": "基本概念"}]}},
+            ensure_ascii=False,
+        ),
+    )
+    from services import ai_service
+
+    captured = {}
+
+    def fake_retrieve(**kwargs):
+        captured.update(kwargs)
+        return {"context": "岩石力学研究岩石的力学性质。"}
+
+    monkeypatch.setattr(ai_service, "retrieve_and_build_context_scoped", fake_retrieve)
+    data = mm.generate_mindmap("s1", "u1", file_name=None, page=None, topic="岩石力学")
+    assert data["root"]["text"] == "岩石力学"
+    assert captured["question"] == "岩石力学"

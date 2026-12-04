@@ -47,7 +47,7 @@ export interface TutorSessionData {
 export interface TutorSource {
   id: number;
   file_name: string;
-  page?: number | null;
+  page?: number | string | null;
   type?: string;
   snippet?: string;
   section?: string | null;

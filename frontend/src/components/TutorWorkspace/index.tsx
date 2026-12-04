@@ -947,7 +947,7 @@ const includeNodeSources = useCallback(() => {
       void send(`知识图谱显示我的前置概念「${action.label}」薄弱，请先帮我通俗讲清「${action.label}」，再给 1 道检查题。`, 'explain');
     } else {
       setAbility('explain');
-      void send(`请结合课程资料和知识图谱关系，分步讲解「${action.label}」的核心概念、公式与易错点。`, 'explain');
+      void send(`请结合课程资料和知识图谱关系，系统讲解「${action.label}」的核心概念、公式与易错点。`, 'explain');
     }
   }, [send, subjectId]);
 

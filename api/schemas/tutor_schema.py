@@ -1,8 +1,9 @@
 """统一伴学接口数据模型（2026-10-07）。"""
 
+import re
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # 引导方式：direct=直接回答（默认，保持既有行为）；socratic=先问再提示，不直接给答案。
 GuidanceMode = Literal["direct", "socratic"]
@@ -50,6 +51,22 @@ class MindmapRequest(BaseModel):
     page: Optional[int] = None
     topic: Optional[str] = None
     model: Optional[str] = None
+
+    @field_validator("page", mode="before")
+    @classmethod
+    def _coerce_page(cls, value: Any) -> Optional[int]:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if value >= 0 else None
+        # 兼容意外传入的 "1-2" 这类页码范围字符串（提取首页并转 0 基）
+        matched = re.search(r"\d+", str(value))
+        if not matched:
+            return None
+        num = int(matched.group(0))
+        return max(0, num - 1) if "-" in str(value) or "~" in str(value) else max(0, num)
 
 
 class MindboardSaveRequest(BaseModel):
