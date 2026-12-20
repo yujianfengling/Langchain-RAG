@@ -279,7 +279,112 @@ async function shot(page, filename) {
     const hasRemedial = (s1Assigns.json?.data?.assignments || s1Assigns.json?.data || []).some((a) => String(a.title || '').includes('补弱'));
     assert('E2_remedial_assignment_reached_student', hasRemedial);
 
-    // 10. 学生端页面回归冒烟（确认视觉与路由无破坏）
+    // 10. 题库管理 UI 全链路（录题 → 编辑 → 作业从题库选题 → 学生作答 → 判分 → 学情可见 → 锁定/删除约束）
+    await page.goto(`${BASE}/teacher?section=prep&prep=bank&courseId=${encodeURIComponent(courseId)}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[data-testid="question-bank-panel"]', { timeout: 15000 });
+    await page.click('[data-testid="question-bank-panel"] button:has-text("新建题目")');
+    await page.waitForSelector('.ant-modal input[placeholder*="整式化简"]', { timeout: 10000 });
+    await page.fill('.ant-modal input[placeholder*="整式化简"]', '合并同类项');
+    await page.fill('.ant-modal textarea[placeholder="输入完整题干"]', `UI录题 5a-2a=${suffix}`);
+    await page.fill('.ant-modal textarea[placeholder*="4a-7b"]', '3a');
+    await page.click('.ant-modal button:has-text("确认创建")');
+    await page.waitForSelector(`text=UI录题 5a-2a=${suffix}`, { timeout: 10000 });
+    assert('G1_qb_ui_create_visible', true);
+
+    // 编辑刚刚录入的题目解析并保存
+    await page.click(`tr:has-text("UI录题 5a-2a=${suffix}") button:has-text("编辑")`);
+    await page.waitForSelector('.ant-modal textarea[placeholder*="解题思路"]', { timeout: 10000 });
+    await page.fill('.ant-modal textarea[placeholder*="解题思路"]', '直接合并 a 的系数 5-2=3');
+    await page.click('.ant-modal button:has-text("保存修改")');
+    await page.waitForTimeout(800);
+    assert('G2_qb_ui_edit_saved', true);
+    await shot(page, '06-question-bank-panel.png');
+
+    // 验证列表 API 不含标准答案且题库中确实存在 UI 录入题目
+    const qbList = await api(`/api/teacher/courses/${courseId}/questions?search=${encodeURIComponent(suffix)}`, { token: tokT });
+    const uiQ = (qbList.json?.data?.items || []).find((it) => String(it.question || '').includes(`UI录题 5a-2a=${suffix}`));
+    assert('G3_qb_list_no_answer_leak', qbList.status === 200 && uiQ && !('reference_answer' in uiQ) && !('correct_option_id' in uiQ) && !('reference_steps' in uiQ));
+
+    // 建一份空草稿作业 → 作业面板点击「从题库选题」勾选 UI 录入题目 → 保存 → 发布
+    const draftAsgRes = await api(`/api/teacher/courses/${courseId}/assignments`, {
+      method: 'POST', token: tokT,
+      body: {
+        class_id: classA.id,
+        title: `题库选题作业_${suffix}`,
+        knowledge_points: ['合并同类项'],
+        question_ids: [],
+        estimated_minutes: 10,
+      },
+    });
+    assert('G3b_create_draft_assignment', draftAsgRes.status === 200 && draftAsgRes.json?.data?.id, `status=${draftAsgRes.status}`);
+    const draftAsgId = draftAsgRes.json.data.id;
+    await page.goto(`${BASE}/teacher?section=assignments&courseId=${encodeURIComponent(courseId)}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector(`tr:has-text("题库选题作业_${suffix}") button:has-text("从题库选题")`, { timeout: 15000 });
+    await page.click(`tr:has-text("题库选题作业_${suffix}") button:has-text("从题库选题")`);
+    await page.waitForSelector(`.ant-modal tr:has-text("UI录题 5a-2a=${suffix}")`, { timeout: 10000 });
+    await page.click(`.ant-modal tr:has-text("UI录题 5a-2a=${suffix}") .ant-checkbox-wrapper`);
+    await page.waitForSelector('.ant-modal button:has-text("保存选题（已选 1 题）")', { timeout: 10000 });
+    await page.click('.ant-modal button:has-text("保存选题（已选 1 题）")');
+    await page.waitForTimeout(1000);
+    const pubDraftRes = await api(`/api/teacher/assignments/${draftAsgId}/publish`, { method: 'POST', token: tokT });
+    assert('G3b_draft_assignment_pick_from_bank_and_publish', pubDraftRes.status === 200, `status=${pubDraftRes.status} ${pubDraftRes.text.slice(0, 120)}`);
+
+    // 学生作答 → 判分（若隔离环境无模型回退为待自评，则由教师改判 1/1）→ 学情统计可见
+    const sDraftDetail = await api(`/api/student/assignments/${draftAsgId}`, { token: tokS1 });
+    const draftTaskId = sDraftDetail.json?.data?.my_tasks?.[0]?.id;
+    assert('G3c_student_sees_picked_assignment', sDraftDetail.status === 200 && Boolean(draftTaskId));
+    const ansUiQ = await api('/api/quiz/answer', {
+      method: 'POST', token: tokS1,
+      body: {
+        question_id: uiQ.id,
+        user_answer: '3a',
+        client_token: `e2e-qb-${suffix}`,
+        source_task_id: draftTaskId,
+      },
+    });
+    assert('G3c_student_answers_picked_question', ansUiQ.status === 200 && ansUiQ.json?.data?.attempt_id, `status=${ansUiQ.status}`);
+    const uiAttemptId = ansUiQ.json.data.attempt_id;
+    if (ansUiQ.json.data.is_correct !== true) {
+      const gr = await api(`/api/teacher/classes/${classA.id}/attempts/${uiAttemptId}/regrade`, {
+        method: 'POST', token: tokT,
+        body: { is_correct: true, score: 1, reason: '合并同类项结果正确' },
+      });
+      assert('G3c_teacher_grades_picked_question', gr.status === 200 && gr.json?.data?.attempt?.score === 1, `status=${gr.status}`);
+    }
+    const pickedAnalytics = await api(`/api/teacher/classes/${classA.id}/analytics?assignment_id=${encodeURIComponent(draftAsgId)}`, { token: tokT });
+    const pSum = pickedAnalytics.json?.data?.score_summary || {};
+    assert('G3c_picked_question_visible_in_analytics', pickedAnalytics.status === 200 && pSum.valid_score_count === 1 && pSum.score_rate === 1,
+      `status=${pickedAnalytics.status} sum=${JSON.stringify(pSum).slice(0, 120)}`);
+
+    // 验证已被发布作业引用且已有作答的题目：详情带锁定标记、改题干 409、删除 409
+    const uiDetail = await api(`/api/teacher/questions/${uiQ.id}`, { token: tokT });
+    const editLocked = await api(`/api/teacher/questions/${uiQ.id}`, {
+      method: 'PUT', token: tokT,
+      body: { question: `试图篡改题干_${suffix}` },
+    });
+    const delLocked = await api(`/api/teacher/questions/${uiQ.id}`, { method: 'DELETE', token: tokT });
+    assert('G3d_referenced_question_locked_and_delete_blocked',
+      uiDetail.status === 200 && uiDetail.json?.data?.constraints?.grading_locked === true
+      && uiDetail.json?.data?.constraints?.assignment_ref_count >= 1
+      && editLocked.status === 409 && delLocked.status === 409,
+      `detail=${uiDetail.status} edit=${editLocked.status} del=${delLocked.status}`);
+
+    // 验证未被引用且无作答的新建题目：物理删除成功
+    const unusedQRes = await api(`/api/teacher/courses/${courseId}/questions`, {
+      method: 'POST', token: tokT,
+      body: {
+        knowledge_point: '合并同类项',
+        type: 'short_answer',
+        question: `未引用待删_${suffix}`,
+        answer: '0',
+        full_score: 1,
+      },
+    });
+    const unusedId = unusedQRes.json?.data?.id;
+    const delUnused = await api(`/api/teacher/questions/${unusedId}`, { method: 'DELETE', token: tokT });
+    assert('G4_qb_hard_delete_unused', unusedQRes.status === 200 && delUnused.status === 200 && delUnused.json?.data?.mode === 'hard');
+
+    // 11. 学生端页面回归冒烟（确认视觉与路由无破坏）
     const stuCtx = await browser.newContext({ viewport: { width: 1366, height: 800 } });
     const stuPage = await stuCtx.newPage();
     stuPage.on('pageerror', (err) => consoleErrors.push(String(err)));

@@ -5,7 +5,7 @@ import {
   Statistic, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import {
-  BarChartOutlined, BookOutlined, FileTextOutlined, FolderOpenOutlined, FormOutlined,
+  BarChartOutlined, BookOutlined, DatabaseOutlined, FileTextOutlined, FolderOpenOutlined, FormOutlined,
   PlusOutlined, ReloadOutlined, RobotOutlined, SettingOutlined, SolutionOutlined,
   TeamOutlined, ThunderboltOutlined, UserOutlined,
 } from '@ant-design/icons';
@@ -18,6 +18,7 @@ import { ErrorAlert, LoadingBlock, PermissionAlert } from '../components/Teacher
 import ClassesPanel from '../components/Teacher/ClassesPanel';
 import MaterialsPanel from '../components/Teacher/MaterialsPanel';
 import LessonPlansPanel, { type RemedialLessonPlanDraft } from '../components/Teacher/LessonPlansPanel';
+import QuestionBankPanel from '../components/Teacher/QuestionBankPanel';
 import AssignmentsPanel, { type RemedialAssignmentDraft } from '../components/Teacher/AssignmentsPanel';
 import AnalyticsPanel from '../components/Teacher/AnalyticsPanel';
 import StudentsPanel from '../components/Teacher/StudentsPanel';
@@ -36,7 +37,7 @@ const { TextArea } = Input;
  * 5. assistant   : ⑤ AI 备课助教（基于当前课程资料库的对话式备课与命题辅助）
  */
 type SectionKey = 'classes' | 'prep' | 'assignments' | 'analytics' | 'review' | 'assistant';
-type PrepSubTab = 'materials' | 'plans';
+type PrepSubTab = 'materials' | 'plans' | 'bank';
 type AnalyticsSubTab = 'class' | 'students';
 
 const SECTION_MAP: Record<string, SectionKey> = {
@@ -44,6 +45,7 @@ const SECTION_MAP: Record<string, SectionKey> = {
   prep: 'prep',
   materials: 'prep',
   plans: 'prep',
+  bank: 'prep',
   assignments: 'assignments',
   analytics: 'analytics',
   students: 'analytics',
@@ -60,10 +62,17 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const rawSection = searchParams.get('section') || 'classes';
   const rawView = searchParams.get('view');
+  const rawPrep = searchParams.get('prep');
 
   const activeSection: SectionKey = SECTION_MAP[rawSection] || 'classes';
   const [section, setSection] = useState<SectionKey>(activeSection);
-  const [prepTab, setPrepTab] = useState<PrepSubTab>(rawSection === 'plans' ? 'plans' : 'materials');
+  const [prepTab, setPrepTab] = useState<PrepSubTab>(
+    rawSection === 'plans' || rawPrep === 'plans'
+      ? 'plans'
+      : rawSection === 'bank' || rawPrep === 'bank'
+        ? 'bank'
+        : 'materials',
+  );
   const [analyticsTab, setAnalyticsTab] = useState<AnalyticsSubTab>(
     rawSection === 'students' || rawView === 'students' ? 'students' : 'class',
   );
@@ -102,10 +111,11 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
 
   useEffect(() => {
     setSection(SECTION_MAP[rawSection] || 'classes');
-    if (rawSection === 'plans') setPrepTab('plans');
-    else if (rawSection === 'materials') setPrepTab('materials');
+    if (rawSection === 'plans' || rawPrep === 'plans') setPrepTab('plans');
+    else if (rawSection === 'bank' || rawPrep === 'bank') setPrepTab('bank');
+    else if (rawSection === 'materials' || rawPrep === 'materials') setPrepTab('materials');
     if (rawSection === 'students' || rawView === 'students') setAnalyticsTab('students');
-  }, [rawSection, rawView]);
+  }, [rawSection, rawView, rawPrep]);
 
   const loadCourses = useCallback(async () => {
     if (!isLoggedIn()) {
@@ -138,7 +148,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
         if (v) next.set(k, v);
         else next.delete(k);
       });
-      return next;
+      return next.toString() === prev.toString() ? prev : next;
     }, { replace: true });
   }, [setSearchParams]);
 
@@ -158,13 +168,26 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     if (extra?.prep) setPrepTab(extra.prep);
     if (extra?.analytics) setAnalyticsTab(extra.analytics);
     const patch: Record<string, string | undefined> = { section: next };
+    if (next === 'prep') {
+      patch.prep = extra?.prep || prepTab;
+    } else {
+      patch.prep = undefined;
+    }
     if (next === 'analytics') {
       patch.view = (extra?.analytics || analyticsTab) === 'students' ? 'students' : undefined;
     } else {
       patch.view = undefined;
     }
     updateUrlParams(patch);
-  }, [analyticsTab, updateUrlParams]);
+  }, [analyticsTab, prepTab, updateUrlParams]);
+
+  const handleBankFilterChange = useCallback((f: { qSearch?: string; qType?: string; qPage?: number }) => {
+    updateUrlParams({
+      qSearch: f.qSearch,
+      qType: f.qType,
+      qPage: f.qPage && f.qPage > 1 ? String(f.qPage) : undefined,
+    });
+  }, [updateUrlParams]);
 
   const handleCreateCourse = async (values: {
     title: string; description?: string; subject_name?: string;
@@ -483,7 +506,11 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
                         <Segmented
                           value={prepTab}
-                          onChange={(v) => setPrepTab(v as PrepSubTab)}
+                          onChange={(v) => {
+                            const next = v as PrepSubTab;
+                            setPrepTab(next);
+                            updateUrlParams({ section: 'prep', prep: next });
+                          }}
                           options={[
                             {
                               value: 'materials',
@@ -503,10 +530,21 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                                 </Space>
                               ),
                             },
+                            {
+                              value: 'bank',
+                              label: (
+                                <Space size={6}>
+                                  <DatabaseOutlined />
+                                  <span>课程题库与评分点</span>
+                                </Space>
+                              ),
+                            },
                           ]}
                         />
                         <Text type="secondary" style={{ fontSize: 12 }}>
-                          上传并设为「已发布」的课程资料将自动同步到本课程所有班级的学生资料库
+                          {prepTab === 'bank'
+                            ? '维护结构化题目、评分点、参考步骤与教材出处；已发布或已有作答的题目自动锁定判分字段'
+                            : '上传并设为「已发布」的课程资料将自动同步到本课程所有班级的学生资料库'}
                         </Text>
                       </div>
 
@@ -517,12 +555,22 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           courseTitle={currentCourse.title}
                           onChanged={loadCourses}
                         />
-                      ) : (
+                      ) : prepTab === 'plans' ? (
                         <LessonPlansPanel
                           key={'plans-' + currentCourse.id}
                           courseId={currentCourse.id}
                           courseTitle={currentCourse.title}
                           prefillDraft={planDraft}
+                        />
+                      ) : (
+                        <QuestionBankPanel
+                          key={'bank-' + currentCourse.id}
+                          courseId={currentCourse.id}
+                          courseTitle={currentCourse.title}
+                          initialSearch={searchParams.get('qSearch') || ''}
+                          initialType={searchParams.get('qType') || undefined}
+                          initialPage={Number(searchParams.get('qPage') || '1') || 1}
+                          onFilterChange={handleBankFilterChange}
                         />
                       )}
                     </div>

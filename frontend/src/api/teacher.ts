@@ -1106,6 +1106,135 @@ export const listLivePretests = async (
     },
   });
 
+/** ==================== 结构化题库管理（2026-12-20） ==================== */
+
+export interface ScoringPointDef {
+  id: string;
+  label: string;
+  full_score: number;
+}
+
+export interface TextbookSourceMeta {
+  doc_id?: string;
+  file_name?: string;
+  page?: number;
+  display_page?: number;
+  printed_page?: string;
+  snippet?: string;
+}
+
+export interface QuestionBankListItem {
+  id: string;
+  question: string;
+  type: 'single_choice' | 'judgement' | 'short_answer' | string;
+  options: { id: string; text: string }[];
+  knowledge_point_id?: string | null;
+  knowledge_point: string;
+  full_score: number;
+  scoring_point_count: number;
+  has_reference_steps: boolean;
+  hint_count: number;
+  textbook_source?: TextbookSourceMeta | null;
+  source?: string | null;
+  version: number;
+  created_at: string;
+  attempt_count: number;
+  assignment_ref_count: number;
+  has_published_ref: boolean;
+  grading_locked: boolean;
+}
+
+export interface QuestionConstraints {
+  attempt_count: number;
+  has_attempts: boolean;
+  referenced_assignments: { id: string; title: string; status: string; class_id: string }[];
+  assignment_ref_count: number;
+  has_published_ref: boolean;
+  grading_locked: boolean;
+  lock_reason: string | null;
+  locked_fields: string[];
+}
+
+export interface QuestionTeacherDetail {
+  id: string;
+  course_id: string;
+  subject_id: string;
+  question: string;
+  type: 'single_choice' | 'judgement' | 'short_answer' | string;
+  options: { id: string; text: string }[];
+  knowledge_point_id?: string | null;
+  knowledge_point: string;
+  correct_option_id?: string | null;
+  reference_answer: string;
+  explanation: string;
+  full_score: number;
+  scoring_points: ScoringPointDef[];
+  reference_steps: string[];
+  hints: string[];
+  textbook_source?: TextbookSourceMeta | null;
+  source?: string | null;
+  version: number;
+  created_at?: string;
+  constraints: QuestionConstraints;
+}
+
+export interface QuestionWritePayload {
+  knowledge_point?: string;
+  type?: string;
+  question?: string;
+  options?: string[];
+  answer?: string;
+  explanation?: string;
+  full_score?: number;
+  scoring_points?: ScoringPointDef[];
+  reference_steps?: string[];
+  hints?: string[];
+  textbook_source?: TextbookSourceMeta | null;
+}
+
+export interface PageIndexDocOption {
+  doc_id: string;
+  file_name: string;
+  total_pages: number;
+  pages: { page: number; display_page: number; snippet: string }[];
+}
+
+export const listCourseQuestions = async (
+  courseId: string,
+  params: { search?: string; type?: string; knowledge_point?: string; page?: number; page_size?: number } = {},
+): Promise<ApiResponse<{
+  course_id: string; subject_id: string; items: QuestionBankListItem[];
+  total: number; page: number; page_size: number;
+}>> =>
+  apiClient.get(`/teacher/courses/${encodeURIComponent(courseId)}/questions`, { params });
+
+export const getTeacherQuestionDetail = async (
+  questionId: string,
+): Promise<ApiResponse<QuestionTeacherDetail>> =>
+  apiClient.get(`/teacher/questions/${encodeURIComponent(questionId)}`);
+
+export const createCourseQuestion = async (
+  courseId: string,
+  payload: QuestionWritePayload,
+): Promise<ApiResponse<AssignmentQuestion>> =>
+  apiClient.post(`/teacher/courses/${encodeURIComponent(courseId)}/questions`, payload);
+
+export const updateCourseQuestion = async (
+  questionId: string,
+  payload: QuestionWritePayload,
+): Promise<ApiResponse<QuestionTeacherDetail>> =>
+  apiClient.put(`/teacher/questions/${encodeURIComponent(questionId)}`, payload);
+
+export const deleteCourseQuestion = async (
+  questionId: string,
+): Promise<ApiResponse<{ question_id: string; deleted: boolean; mode: 'soft' | 'hard'; attempt_count: number; message: string }>> =>
+  apiClient.delete(`/teacher/questions/${encodeURIComponent(questionId)}`);
+
+export const listCoursePageIndexPages = async (
+  courseId: string,
+): Promise<ApiResponse<{ course_id: string; subject_id: string; documents: PageIndexDocOption[] }>> =>
+  apiClient.get(`/teacher/courses/${encodeURIComponent(courseId)}/page-index-pages`);
+
 export interface ClassGraphOverlay {
   exists: boolean;
   class_id: string;

@@ -14,4 +14,11 @@
 - [x] 定向回归 123/123 PASS；新增融合回归 5/5 PASS；全量 `pytest tests -n 4` = **1230 项（1223 PASS / 0 FAIL / 7 环境跳过）**
 - [x] Playwright + Edge 融合闭环 E2E = **25 PASS / 0 FAIL**（并修复 `compareClasses` 403、补弱标题题数不一致、抽屉弹窗 `zIndex` 三个问题）
 - [x] 全部 7 份 `docs/integration/` 文档及 `AGENTS.md` §13 已落盘
-- [x] 最终 polish 构建（`lint` 0 错 0 警 + `tsc && vite build` 20.57s）通过，并在 `feature/teacher-student-integration` 完成本地提交（暂缓合并/推送 `master`，待负责人审阅）
+- [x] 最终 polish 构建（`lint` 0 错 0 警 + `tsc && vite build` 20.57s）通过，并在 `feature/teacher-student-integration` 完成本地提交（第 1 轮已合入 `master @ f9d544a` 并清理分支与 worktree）
+
+## 第 2 轮：结构化题目管理与收尾清理（2026-12-20，未提交待用户审阅）
+- [x] 补全后端结构化题目 CRUD API 与严格校验（`services/question_bank_service.py`、`api/routes/teacher.py`：列表/详情/新建/编辑锁定/删除约束/`page-index-pages`）
+- [x] 接入教师端 `QuestionBankPanel`（`TeacherPage` `prep=bank`）与草稿作业「从题库选题」（`AssignmentsPanel`），修复 CSS 路径与 ESLint 警告
+- [x] 收尾清理：删除 `DashboardPanel.tsx`，移除 `highlight.js`（含 `package-lock.json` 与 `.hljs`）；核实保留 `/api/education/*`、`/api/learning/*`（有测试/脚本依赖）
+- [x] 本轮验证：`ruff` 0；`test_question_bank.py` 4/4；全量 `pytest tests -n 4` = **1238 项（1232 PASS / 0 FAIL / 0 ERROR / 6 环境跳过，235.17s）**；`npm run lint` 0 错 0 警；`npm run build` 23.54s PASS；Playwright E2E = **35 PASS / 0 FAIL**
+- [x] 新增验收文档 `docs/integration/08_QUESTION_BANK.md`（未自动提交/推送，保留在 `master` 工作区）

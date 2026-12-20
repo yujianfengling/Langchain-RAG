@@ -9,9 +9,9 @@ import {
 } from '@ant-design/icons';
 import dayjs, { Dayjs } from 'dayjs';
 import {
-  Assignment, AssignmentQuestion, AssignmentType, PublishAssignmentResult, TeacherClass,
+  Assignment, AssignmentQuestion, AssignmentType, PublishAssignmentResult, QuestionBankListItem, TeacherClass,
   closeAssignment, createAssignment, describeTeacherError, generateAssignmentQuestions,
-  isForbiddenError, listAssignments, listClasses, publishAssignment, updateAssignment,
+  isForbiddenError, listAssignments, listClasses, listCourseQuestions, publishAssignment, updateAssignment,
 } from '../../api/teacher';
 import {
   EmptyBlock, ErrorAlert, LoadingBlock, PermissionAlert, assignmentStatusMeta, formatTime,
@@ -107,6 +107,40 @@ const AssignmentsPanel: React.FC<AssignmentsPanelProps> = ({
   }>();
 
   const [publishResult, setPublishResult] = useState<PublishAssignmentResult | null>(null);
+  const [pickFor, setPickFor] = useState<Assignment | null>(null);
+  const [bankItems, setBankItems] = useState<QuestionBankListItem[]>([]);
+  const [bankLoading, setBankLoading] = useState(false);
+  const [pickedIds, setPickedIds] = useState<string[]>([]);
+  const [pickSaving, setPickSaving] = useState(false);
+
+  const openBankPicker = async (a: Assignment) => {
+    setPickFor(a);
+    setPickedIds((a.questions || []).map((q) => q.id));
+    setBankLoading(true);
+    try {
+      const res = await listCourseQuestions(courseId, { page: 1, page_size: 100 });
+      setBankItems(res?.data?.items || []);
+    } catch (e) {
+      message.error(describeTeacherError(e, '加载课程题库失败').message);
+    } finally {
+      setBankLoading(false);
+    }
+  };
+
+  const saveBankPick = async () => {
+    if (!pickFor) return;
+    setPickSaving(true);
+    try {
+      await updateAssignment(pickFor.id, { question_ids: pickedIds });
+      message.success(`已为作业《${pickFor.title}》选定 ${pickedIds.length} 道题目`);
+      setPickFor(null);
+      await load(classFilter);
+    } catch (e) {
+      message.error(describeTeacherError(e, '更新作业题目失败').message);
+    } finally {
+      setPickSaving(false);
+    }
+  };
 
   const load = useCallback(async (cid?: string) => {
     if (!courseId) return;
@@ -449,7 +483,10 @@ assignmentId: values.assignment_id,
                       预览题目
                     </Button>
                     {a.status === 'draft' ? (
-                      <Button size="small" type="link" onClick={() => openEdit(a)}>编辑</Button>
+                      <>
+                        <Button size="small" type="link" onClick={() => openEdit(a)}>编辑</Button>
+                        <Button size="small" type="link" onClick={() => void openBankPicker(a)}>从题库选题</Button>
+                      </>
                     ) : (
                       <Tooltip title="已发布作业不能修改，如需更改请新建一次作业">
                         <Button size="small" type="link" disabled>编辑</Button>
@@ -752,6 +789,61 @@ assignmentId: values.assignment_id,
             />
           </>
         )}
+      </Modal>
+
+      <Modal
+        open={!!pickFor}
+        title={`从课程题库选题 · ${pickFor?.title || ''}`}
+        width={820}
+        onCancel={() => setPickFor(null)}
+        onOk={() => void saveBankPick()}
+        okText={`保存选题（已选 ${pickedIds.length} 题）`}
+        cancelText="取消"
+        confirmLoading={pickSaving}
+        destroyOnHidden
+      >
+        <Table<QuestionBankListItem>
+          rowKey="id"
+          size="small"
+          loading={bankLoading}
+          dataSource={bankItems}
+          pagination={{ pageSize: 8, showSizeChanger: false }}
+          rowSelection={{
+            selectedRowKeys: pickedIds,
+            onChange: (keys) => setPickedIds(keys.map(String)),
+          }}
+          columns={[
+            {
+              title: '题干',
+              dataIndex: 'question',
+              ellipsis: true,
+            },
+            {
+              title: '知识点',
+              dataIndex: 'knowledge_point',
+              width: 130,
+              render: (v: string) => <Tag color="blue">{v}</Tag>,
+            },
+            {
+              title: '题型',
+              dataIndex: 'type',
+              width: 85,
+              render: (t: string) => <Tag color={questionTypeColor(t)}>{questionTypeLabel(t)}</Tag>,
+            },
+            {
+              title: '满分',
+              dataIndex: 'full_score',
+              width: 70,
+              render: (v: number) => `${v}分`,
+            },
+            {
+              title: '评分点',
+              dataIndex: 'scoring_point_count',
+              width: 75,
+              render: (v: number) => (v > 0 ? <Tag color="purple">{v}</Tag> : '—'),
+            },
+          ]}
+        />
       </Modal>
 
       {subjectId && (

@@ -397,5 +397,6 @@ curl -s http://localhost:8000/health/ready
 - **讲评方案闭环**：`services/review_plan_service.py` 生成并落库三段论方案，发布为补弱作业后置 `assignments.source_review_plan_id` 与 `purpose='remedial'`，经 `assignment_service.publish` 物化至学生 `learning_tasks`。
 - **答案隔离**：`quiz_service.to_public()` 绝不下发 `reference_answer`/`explanation`/`correct_option_id`/`reference_steps`（仅返回 `has_reference_steps`、`scoring_point_labels`、`hints`、`full_score`）。
 - **受限算法与样式隔离**：`frontend/src/components/Teacher/fusion/expr.ts` 仅支持线性整式，超出范围诚实返回 `manual`（待人工核对）；样式统一以 `.tf-` 前缀作用域隔离于 `teacherFusion.css`，不影响学生端。
-- **已清理死代码**：`ChatBox/`（3 文件）、`CoursePrepPanel.tsx`、`CollapsiblePanel/`、`UserProfileDashboard/`、`POST /api/models/switch`。
+- **已清理死代码**：`ChatBox/`（3 文件）、`CoursePrepPanel.tsx`、`CollapsiblePanel/`、`UserProfileDashboard/`、`POST /api/models/switch`、`DashboardPanel.tsx`、`highlight.js`（含 `.hljs`）；`/api/education/*` 与 `/api/learning/*` 仍有测试覆盖，按依赖保留。
+- **结构化题库管理**：统一在 `services/question_bank_service.py`，评分点校验（`id` 唯一非空、`label` 非空、`full_score > 0`、合计 == `full_score`）；有作答或被已发布作业引用时锁定判分字段（409），被任意作业引用禁删（409），仅作答记录走软删除（`deleted_at`），未用则物理删除。
 

@@ -424,6 +424,20 @@ class StructuredQuestionCreateRequest(BaseModel):
     textbook_source: Optional[dict] = None
 
 
+class StructuredQuestionUpdateRequest(BaseModel):
+    knowledge_point: Optional[str] = None
+    type: Optional[str] = None
+    question: Optional[str] = None
+    options: Optional[List[str]] = None
+    answer: Optional[str] = None
+    explanation: Optional[str] = None
+    full_score: Optional[float] = None
+    scoring_points: Optional[List[dict]] = None
+    reference_steps: Optional[List[str]] = None
+    hints: Optional[List[str]] = None
+    textbook_source: Optional[dict] = None
+
+
 class ReviewPlanGenerateRequest(BaseModel):
     assignment_id: Optional[str] = None
     knowledge_points: Optional[List[str]] = None
@@ -927,22 +941,88 @@ async def class_student_profile(class_id: str, student_id: str,
         return _err(e)
 
 
+@router.get("/teacher/courses/{course_id}/questions")
+async def list_course_questions(course_id: str,
+                                search: Optional[str] = Query(default=None),
+                                type: Optional[str] = Query(default=None),
+                                knowledge_point: Optional[str] = Query(default=None),
+                                page: int = Query(default=1),
+                                page_size: int = Query(default=20),
+                                user_id: str = Depends(require_current_user)):
+    """分页列出课程题库（不含标准答案/参考步骤/解析）"""
+    from services import question_bank_service
+    try:
+        return SuccessResponse(
+            data=question_bank_service.list_course_questions(
+                user_id, course_id,
+                search=search, qtype=type, knowledge_point=knowledge_point,
+                page=page, page_size=page_size),
+            message="获取题库列表成功")
+    except TeachingError as e:
+        return _err(e)
+
+
 @router.post("/teacher/courses/{course_id}/questions")
 async def create_structured_question(course_id: str, request: StructuredQuestionCreateRequest,
                                      user_id: str = Depends(require_current_user)):
-    """教师录入结构化题目（可选满分/评分点/参考解题步骤/分步提示/教材出处）"""
-    from services import quiz_service, teaching_access as access
+    """教师录入结构化题目（严格评分点校验 + 重复题干检测）"""
+    from services import question_bank_service
     try:
-        course = access.require_course_teacher(user_id, course_id)
-        created = quiz_service.persist_questions(
-            subject_id=course["subject_id"],
-            knowledge_point_name=request.knowledge_point.strip() or None,
-            questions=[request.model_dump()],
-            source="knowledge_base",
-        )
-        if not created:
-            raise TeachingError("题干不能为空", "invalid_request")
-        return SuccessResponse(data=created[0], message="题目已创建")
+        data = question_bank_service.create_course_question(
+            user_id, course_id, request.model_dump())
+        return SuccessResponse(data=data, message="题目已创建")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/questions/{question_id}")
+async def get_teacher_question_detail(question_id: str,
+                                      user_id: str = Depends(require_current_user)):
+    """教师视角题目详情（含标准答案/评分点/参考步骤/修改约束）"""
+    from services import question_bank_service
+    try:
+        return SuccessResponse(
+            data=question_bank_service.get_question_teacher_detail(user_id, question_id),
+            message="获取题目详情成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.put("/teacher/questions/{question_id}")
+async def update_teacher_question(question_id: str, request: StructuredQuestionUpdateRequest,
+                                  user_id: str = Depends(require_current_user)):
+    """编辑结构化题目（有作答或被已发布作业引用时锁定判分相关字段）"""
+    from services import question_bank_service
+    try:
+        payload = request.model_dump(exclude_unset=True)
+        return SuccessResponse(
+            data=question_bank_service.update_course_question(user_id, question_id, payload),
+            message="题目已更新")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.delete("/teacher/questions/{question_id}")
+async def delete_teacher_question(question_id: str,
+                                  user_id: str = Depends(require_current_user)):
+    """删除题目（被作业引用返回 409；有历史作答软删除；未用物理删除）"""
+    from services import question_bank_service
+    try:
+        data = question_bank_service.delete_course_question(user_id, question_id)
+        return SuccessResponse(data=data, message=data["message"])
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/courses/{course_id}/page-index-pages")
+async def list_course_page_index_pages(course_id: str,
+                                       user_id: str = Depends(require_current_user)):
+    """获取课程资料已建页面索引的文档与页码清单（供题目教材出处选择）"""
+    from services import question_bank_service
+    try:
+        return SuccessResponse(
+            data=question_bank_service.list_course_page_index_pages(user_id, course_id),
+            message="获取页面索引列表成功")
     except TeachingError as e:
         return _err(e)
 
