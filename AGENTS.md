@@ -73,7 +73,7 @@ pytest tests/test_<改动模块>.py -k "两三个用例"
 ## 1. 先把反馈回路跑快
 
 这个项目最容易浪费时间的不是写代码，是**等测试**。
-完整测试套件 629 项、串行约 260 秒。请按下面顺序用工具，不要每改一行就跑全量。
+完整测试套件 1225 项（2026-12-20 实测，`-n 4` 约 208 秒）。请按下面顺序用工具，不要每改一行就跑全量。
 
 | 目的 | 命令 | 耗时 |
 |---|---|---|
@@ -148,7 +148,10 @@ python -m pip install -r requirements.txt
   并推到远端，清理时需重写历史（详见 `docs/CREDENTIALS.md`）。
 - 密钥只有两个来源：`.env`（已 gitignore）或 `config/local_secrets.json`（已 gitignore）。
 - 新增可配项时，**必须同时确认读取路径真的生效**。本项目有过多次"配置项存在但从未被读取"：
-  `CHUNK_SIZE`/`RAG_TOP_K`/`EMBEDDING_DEVICE` 都曾长期无效（`rag/embedding.py` 里硬编码了 `device="cpu"`）。
+  `CHUNK_SIZE`/`RAG_TOP_K`/`EMBEDDING_DEVICE` 都曾长期无效（均已修复：前两者读 settings.rag，
+  `EMBEDDING_DEVICE` 由 `_detect_device()` 生效，auto 探测 cuda/mps，2026-12-20 核实）。
+  遗留坑：`RAG_USE_RERANK` 不控制真实 Cross-Encoder 精排（真实开关是 `RERANK_ENABLED`，默认关），
+  状态页已改为如实报告 `reranker.enabled()`。
   **验证方法**：改完 `.env` 后打印实际生效值，别只看配置定义。
 
 ---
@@ -193,6 +196,10 @@ python -m pip install -r requirements.txt
   否则进程不重启就会继续返回已删内容。
 - FAISS 与 BM25 的条目数**必须一致**。BM25 会丢弃分词为空的文档，
   因此占位保留是有意设计（见 `bm25_retriever.add_documents`），不要"优化"掉。
+- **增量入库同步 BM25（2026-12-20）**：`add_documents_to_store` 追加 FAISS 后向 BM25
+  同步追加并持久化（缺失/版本不符/条目不一致时按 FAISS 全量语料自愈重建），
+  返回 `bm25_synced`。此前用 `clear_index` 删 BM25 磁盘索引"保持一致"，实际让混合检索
+  静默退化为纯向量——不要改回删除语义。
 
 ---
 
@@ -246,9 +253,11 @@ python -m pip install -r requirements.txt
 - 环境耦合的测试已改为**显式跳过**（2026-10-02）：依赖 `DASHSCOPE_API_KEY` 的
   `test_explicit_model_overrides_default` 现在是 `skipUnless`，只配 DeepSeek 时会
   **SKIP 而不是假失败**。看到 SKIP 是正常的，别当成问题。
-- `frontend/src/components/ModelSelector` 是**死组件**（没有任何页面引用），
-  而后端 `/api/models/switch` 也**不改动任何状态**（只校验提供方配置、返回"已选择"）。
-  即"模型切换"这个功能从未真正接通。接线还是删除，待决策。
+- ~~`frontend/src/components/ModelSelector` 是死组件~~ **已过时（2026-12-20 核实）**：
+  ModelSelector 早在 3fdfd19 删除；"回答模型"切换自 76218dd 起已真实接通
+  （TutorWorkspace 走 `/models/status` 拉列表 + localStorage 持久化 + 每请求 `model` 参数，
+  后端 tutor 路由消费）。后端 `/api/models/switch` 仍是只校验不改状态的空操作，
+  但前端已不再调用它（api/models.ts 对应死导出已清理）；该端点是否下线待产品决策。
 - **掌握度对自评采取"单向从严"，已接线**（2026-10-02 晚）：
   `mastery_service.rebuild_point_from_attempts` 按作答记录重放，
   `quiz_service.self_evaluate` 在学生改判"答错"后调用它。
