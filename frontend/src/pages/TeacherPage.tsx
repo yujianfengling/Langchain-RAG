@@ -7,7 +7,7 @@ import {
 import {
   BarChartOutlined, BookOutlined, FileTextOutlined, FolderOpenOutlined, FormOutlined,
   PlusOutlined, ReloadOutlined, RobotOutlined, SettingOutlined, SolutionOutlined,
-  TeamOutlined, UserOutlined,
+  TeamOutlined, ThunderboltOutlined, UserOutlined,
 } from '@ant-design/icons';
 import {
   TeacherCourse, createCourse, describeTeacherError, isForbiddenError, listTeacherCourses,
@@ -22,6 +22,7 @@ import AssignmentsPanel, { type RemedialAssignmentDraft } from '../components/Te
 import AnalyticsPanel from '../components/Teacher/AnalyticsPanel';
 import StudentsPanel from '../components/Teacher/StudentsPanel';
 import TutorAssistantPanel from '../components/Teacher/TutorAssistantPanel';
+import ReviewPlanPanel from '../components/Teacher/fusion/ReviewPlanPanel';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -34,7 +35,7 @@ const { TextArea } = Input;
  * 4. analytics   : ④ 班级学情与学生画像（班级整体错误率/知识图谱热力 + 学生个体画像/逐题改判）
  * 5. assistant   : ⑤ AI 备课助教（基于当前课程资料库的对话式备课与命题辅助）
  */
-type SectionKey = 'classes' | 'prep' | 'assignments' | 'analytics' | 'assistant';
+type SectionKey = 'classes' | 'prep' | 'assignments' | 'analytics' | 'review' | 'assistant';
 type PrepSubTab = 'materials' | 'plans';
 type AnalyticsSubTab = 'class' | 'students';
 
@@ -46,6 +47,7 @@ const SECTION_MAP: Record<string, SectionKey> = {
   assignments: 'assignments',
   analytics: 'analytics',
   students: 'analytics',
+  review: 'review',
   assistant: 'assistant',
 };
 
@@ -71,7 +73,16 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
   const [coursesLoading, setCoursesLoading] = useState(false);
   const [coursesError, setCoursesError] = useState<string | null>(null);
   const [coursesForbidden, setCoursesForbidden] = useState<string | null>(null);
-  const [courseId, setCourseId] = useState<string | undefined>();
+  const rawCourseId = searchParams.get('courseId') || undefined;
+  const rawClassId = searchParams.get('classId') || undefined;
+  const rawAssignmentId = searchParams.get('assignmentId') || undefined;
+  const rawDays = Number(searchParams.get('days') || '30');
+
+  const [courseId, setCourseId] = useState<string | undefined>(rawCourseId);
+  const [focusClassId, setFocusClassId] = useState<string | undefined>(rawClassId);
+  const [focusAssignmentId, setFocusAssignmentId] = useState<string | undefined>(rawAssignmentId);
+  const [focusDays, setFocusDays] = useState<number>([7, 30, 90].includes(rawDays) ? rawDays : 30);
+  const [reviewKps, setReviewKps] = useState<string[] | undefined>();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -120,16 +131,40 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
 
   useEffect(() => { void loadCourses(); }, [loadCourses, loggedIn]);
 
+  const updateUrlParams = useCallback((patch: Record<string, string | undefined>) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      Object.entries(patch).forEach(([k, v]) => {
+        if (v) next.set(k, v);
+        else next.delete(k);
+      });
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const handleAnalyticsContext = useCallback((ctx: { classId?: string; assignmentId?: string; days?: number }) => {
+    setFocusClassId(ctx.classId);
+    setFocusAssignmentId(ctx.assignmentId);
+    if (ctx.days) setFocusDays(ctx.days);
+    updateUrlParams({
+      classId: ctx.classId,
+      assignmentId: ctx.assignmentId,
+      days: ctx.days ? String(ctx.days) : undefined,
+    });
+  }, [updateUrlParams]);
+
   const switchSection = useCallback((next: SectionKey, extra?: { prep?: PrepSubTab; analytics?: AnalyticsSubTab }) => {
     setSection(next);
     if (extra?.prep) setPrepTab(extra.prep);
     if (extra?.analytics) setAnalyticsTab(extra.analytics);
-    const params: Record<string, string> = { section: next };
-    if (next === 'analytics' && (extra?.analytics || analyticsTab) === 'students') {
-      params.view = 'students';
+    const patch: Record<string, string | undefined> = { section: next };
+    if (next === 'analytics') {
+      patch.view = (extra?.analytics || analyticsTab) === 'students' ? 'students' : undefined;
+    } else {
+      patch.view = undefined;
     }
-    setSearchParams(params, { replace: true });
-  }, [analyticsTab, setSearchParams]);
+    updateUrlParams(patch);
+  }, [analyticsTab, updateUrlParams]);
 
   const handleCreateCourse = async (values: {
     title: string; description?: string; subject_name?: string;
@@ -225,7 +260,12 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
               style={{ width: 250 }}
               placeholder={courses.length ? '切换授课课程' : '暂无课程，请先新建'}
               value={courseId}
-              onChange={(v) => setCourseId(v)}
+              onChange={(v) => {
+                setCourseId(v);
+                setFocusClassId(undefined);
+                setFocusAssignmentId(undefined);
+                updateUrlParams({ courseId: v, classId: undefined, assignmentId: undefined });
+              }}
               loading={coursesLoading}
               options={courses.map((c) => ({
                 value: c.id,
@@ -562,6 +602,16 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           courseId={currentCourse.id}
                           courseTitle={currentCourse.title}
                           subjectId={currentCourse.subject_id}
+                          focusClassId={focusClassId}
+                          focusAssignmentId={focusAssignmentId}
+                          focusDays={focusDays}
+                          onContextChange={handleAnalyticsContext}
+                          onOpenReviewPlan={(draft) => {
+                            if (draft.classId) setFocusClassId(draft.classId);
+                            if (draft.assignmentId !== undefined) setFocusAssignmentId(draft.assignmentId);
+                            setReviewKps(draft.knowledgePoints);
+                            switchSection('review');
+                          }}
                           onCreateRemedialAssignment={(draft) => {
                             setAssignDraft({ ...draft, nonce: Date.now() });
                             switchSection('assignments');
@@ -578,11 +628,38 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   ),
                 },
                 {
+                  key: 'review',
+                  label: (
+                    <Space size={6}>
+                      <ThunderboltOutlined />
+                      <span>⑤ 讲评方案与补测</span>
+                    </Space>
+                  ),
+                  children: (
+                    <ReviewPlanPanel
+                      key={'review-' + currentCourse.id}
+                      courseId={currentCourse.id}
+                      classId={focusClassId}
+                      assignmentId={focusAssignmentId}
+                      days={focusDays}
+                      initialKnowledgePoints={reviewKps}
+                      onClassChange={(cid) => {
+                        setFocusClassId(cid);
+                        updateUrlParams({ classId: cid });
+                      }}
+                      onPublished={() => {
+                        void loadCourses();
+                        switchSection('assignments');
+                      }}
+                    />
+                  ),
+                },
+                {
                   key: 'assistant',
                   label: (
                     <Space size={6}>
                       <RobotOutlined />
-                      <span>⑤ AI 备课助教</span>
+                      <span>⑥ AI 备课助教</span>
                     </Space>
                   ),
                   children: (

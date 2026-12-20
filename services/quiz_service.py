@@ -24,12 +24,17 @@ from services.learning_data import (
     _get_db,
     _now,
     _new_id,
+    ensure_columns,
     ensure_knowledge_point,
+    derive_attempt_score_and_status,
     QUESTION_TYPES,
     ATTEMPT_KINDS,
     GRADE_GRADED,
     GRADE_PENDING_SELF,
     GRADE_AI_GRADED,
+    RESULT_VALID_SCORE,
+    RESULT_VALID_ZERO,
+    RESULT_PENDING_GRADE,
 )
 
 # 选项 ID 序列（单选）
@@ -164,11 +169,26 @@ def to_public(row: Any) -> Dict[str, Any]:
         options = row.get("options") or []
         version = row.get("version") or 1
         source = row.get("source")
+        raw_full = row.get("full_score")
+        raw_sp = row.get("scoring_points")
+        raw_hints = row.get("hints")
+        raw_ref_steps = row.get("reference_steps")
+        raw_tb = row.get("textbook_source")
     else:
+        keys = set(row.keys())
         options = json.loads(row["options_json"] or "[]")
         version = row["version"] or 1
         source = row["source"]
-    return {
+        raw_full = row["full_score"] if "full_score" in keys else None
+        raw_sp = json.loads(row["scoring_points_json"] or "null") if "scoring_points_json" in keys else None
+        raw_hints = json.loads(row["hints_json"] or "null") if "hints_json" in keys else None
+        raw_ref_steps = json.loads(row["reference_steps_json"] or "null") if "reference_steps_json" in keys else None
+        raw_tb = json.loads(row["textbook_source_json"] or "null") if "textbook_source_json" in keys else None
+    try:
+        full_score = float(raw_full) if raw_full is not None and float(raw_full) > 0 else 1.0
+    except (TypeError, ValueError):
+        full_score = 1.0
+    item = {
         "id": row["id"],
         "question": row["stem"],
         "type": row["question_type"],
@@ -181,7 +201,24 @@ def to_public(row: Any) -> Dict[str, Any]:
         # general_knowledge(AI 通用知识) / note / quiz。前端据此标注，避免
         # 把通用知识出的题误当成"我上传的资料里有这道题"。
         "source": source,
+        # 融合扩展（非答案元数据；参考答案/标准步骤仍仅在提交后或教师侧读取）
+        "full_score": round(full_score, 4),
     }
+    if isinstance(raw_sp, list) and raw_sp:
+        # 仅公开评分点 ID/名称/分值，不包含标准答案内容
+        item["scoring_point_labels"] = [
+            {"id": str(sp.get("id") or f"P{i+1}"),
+             "label": str(sp.get("label") or "").strip(),
+             "full_score": float(sp.get("full_score") or sp.get("fullScore") or 1.0)}
+            for i, sp in enumerate(raw_sp) if isinstance(sp, dict) and str(sp.get("label") or "").strip()
+        ]
+    if isinstance(raw_hints, list) and raw_hints:
+        item["hints"] = [str(h).strip() for h in raw_hints if str(h).strip()]
+    if isinstance(raw_ref_steps, list) and raw_ref_steps:
+        item["has_reference_steps"] = True
+    if isinstance(raw_tb, dict) and raw_tb:
+        item["textbook_source"] = raw_tb
+    return item
 
 
 # ==================== 选项与答案构建 ====================
@@ -311,6 +348,7 @@ def persist_questions(
     out: List[Dict[str, Any]] = []
     conn = _get_db()
     try:
+        ensure_columns(conn, "quiz_questions")
         for q in questions:
             if not isinstance(q, dict):
                 continue
@@ -322,6 +360,18 @@ def persist_questions(
                 continue
             options = build_options(qtype, q.get("options"))
             mapping = map_answer_to_option(qtype, options, q.get("answer", ""))
+            # 可选融合字段：满分/评分点/参考步骤/教材出处/分步提示（绝不编造）
+            try:
+                raw_fs = float(q.get("full_score")) if q.get("full_score") is not None else 1.0
+                full_score = raw_fs if raw_fs > 0 else 1.0
+            except (TypeError, ValueError):
+                full_score = 1.0
+            sp_list = _normalize_scoring_points(q.get("scoring_points"))
+            ref_steps = [str(s).strip() for s in (q.get("reference_steps") or []) if str(s).strip()] \
+                if isinstance(q.get("reference_steps"), list) else None
+            hints = [str(h).strip() for h in (q.get("hints") or []) if str(h).strip()] \
+                if isinstance(q.get("hints"), list) else None
+            tb_src = q.get("textbook_source") if isinstance(q.get("textbook_source"), dict) else None
             chash = _content_hash(subject_id, qtype, stem)
             now = _now()
             row = conn.execute(
@@ -333,6 +383,7 @@ def persist_questions(
                 if turn_id:
                     conn.execute("UPDATE quiz_questions SET turn_id=? WHERE id=?", (turn_id, qid))
                     conn.commit()
+                out.append(to_public(row))
             else:
                 qid = _new_id("q")
                 version = 1
@@ -340,23 +391,36 @@ def persist_questions(
                     """INSERT INTO quiz_questions
                        (id, subject_id, knowledge_point_id, knowledge_point_name, question_type,
                         stem, options_json, correct_option_id, reference_answer, explanation,
-                        version, source, content_hash, created_at, turn_id)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        version, source, content_hash, created_at, turn_id,
+                        full_score, scoring_points_json, reference_steps_json,
+                        textbook_source_json, hints_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (qid, subject_id, kp_id, kp_name, qtype, stem,
                      json.dumps(options, ensure_ascii=False),
                      mapping["correct_option_id"], mapping["reference_answer"],
                      str(q.get("explanation", "") or "").strip(),
-                     version, source, chash, now, turn_id))
+                     version, source, chash, now, turn_id,
+                     round(full_score, 4),
+                     json.dumps(sp_list, ensure_ascii=False) if sp_list else None,
+                     json.dumps(ref_steps, ensure_ascii=False) if ref_steps else None,
+                     json.dumps(tb_src, ensure_ascii=False) if tb_src else None,
+                     json.dumps(hints, ensure_ascii=False) if hints else None))
                 conn.commit()
-            out.append(to_public({
-                "id": qid,
-                "question_type": qtype,
-                "stem": stem,
-                "options": options,
-                "knowledge_point_name": kp_name,
-                "knowledge_point_id": kp_id,
-                "version": version,
-            }))
+                out.append(to_public({
+                    "id": qid,
+                    "question_type": qtype,
+                    "stem": stem,
+                    "options": options,
+                    "knowledge_point_name": kp_name,
+                    "knowledge_point_id": kp_id,
+                    "version": version,
+                    "source": source,
+                    "full_score": full_score,
+                    "scoring_points": sp_list,
+                    "reference_steps": ref_steps,
+                    "textbook_source": tb_src,
+                    "hints": hints,
+                }))
         return out
     except sqlite3.Error as e:
         logger.error(f"题库持久化失败: {e}", exc_info=True)
@@ -458,6 +522,30 @@ def has_revealed(user_id: str, question_id: str) -> bool:
 
 # ==================== 作答提交（后端权威判分） ====================
 
+def _normalize_scoring_points(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(raw, list) or not raw:
+        return None
+    out: List[Dict[str, Any]] = []
+    for i, sp in enumerate(raw):
+        if not isinstance(sp, dict):
+            continue
+        label = str(sp.get("label") or "").strip()
+        if not label:
+            continue
+        try:
+            fs = float(sp.get("full_score") if sp.get("full_score") is not None else sp.get("fullScore", 1.0))
+            if fs <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "id": str(sp.get("id") or f"P{i + 1}").strip(),
+            "label": label,
+            "full_score": round(fs, 4),
+        })
+    return out or None
+
+
 def submit_attempt(
     user_id: str,
     question_id: str,
@@ -468,6 +556,7 @@ def submit_attempt(
     conversation_id: Optional[str] = None,
     duration_sec: Optional[int] = None,
     used_hint: bool = False,
+    student_steps: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     提交作答并由服务端判分。
@@ -511,6 +600,8 @@ def submit_attempt(
 
     conn = _get_db()
     try:
+        ensure_columns(conn, "quiz_attempts")
+        ensure_columns(conn, "quiz_questions")
         # 幂等：同一 client_token 直接返回既有结果（不重复计分/不重复建复习任务）
         if client_token:
             dup = conn.execute(
@@ -577,19 +668,42 @@ def submit_attempt(
 
         attempt_id = _new_id("att")
         now = _now()
+        try:
+            q_full_score = float(q.get("full_score")) if q.get("full_score") is not None else 1.0
+            if q_full_score <= 0:
+                q_full_score = 1.0
+        except (TypeError, ValueError):
+            q_full_score = 1.0
+        if is_correct is None:
+            earned_score: Optional[float] = None
+            result_status = RESULT_PENDING_GRADE
+        elif is_correct:
+            earned_score = round(q_full_score, 4)
+            result_status = RESULT_VALID_SCORE
+        else:
+            earned_score = 0.0
+            result_status = RESULT_VALID_ZERO
+        clean_steps = (
+            [str(s).strip() for s in student_steps if str(s).strip()]
+            if isinstance(student_steps, list) else None
+        )
         conn.execute(
             """INSERT INTO quiz_attempts
                (id, user_id, subject_id, question_id, knowledge_point_id, knowledge_point_name,
                 attempt_no, attempt_kind, user_answer, user_answer_text, correct_option_id,
                 is_correct, grade_status, ai_feedback, used_hint, revealed_answer, duration_sec,
-                source_task_id, conversation_id, client_token, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                source_task_id, conversation_id, client_token,
+                score, full_score, student_steps_json, result_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (attempt_id, user_id, subject_id, question_id,
              q["knowledge_point_id"], q["knowledge_point_name"],
              attempt_no, attempt_kind, (user_answer or "").strip() or None, user_answer_text,
              correct_option_id, is_correct, grade_status, ai_feedback,
              1 if used_hint else 0, 1 if revealed else 0,
-             duration_sec, source_task_id, conversation_id, client_token, now))
+             duration_sec, source_task_id, conversation_id, client_token,
+             earned_score, round(q_full_score, 4),
+             json.dumps(clean_steps, ensure_ascii=False) if clean_steps else None,
+             result_status, now))
         conn.commit()
 
         row = conn.execute("SELECT * FROM quiz_attempts WHERE id=?", (attempt_id,)).fetchone()
@@ -726,6 +840,11 @@ def _option_text(options: List[Dict[str, str]], option_id: Optional[str]) -> Opt
 def _attempt_result(row, q) -> Dict[str, Any]:
     """构造作答结果（提交后才返回标准答案与解析）"""
     options = json.loads(q["options_json"] or "[]")
+    keys = set(row.keys())
+    derived = derive_attempt_score_and_status(
+        dict(row), float(q.get("full_score") or 1.0) if q else 1.0)
+    raw_steps = row["student_steps_json"] if "student_steps_json" in keys else None
+    raw_detail = row["scoring_detail_json"] if "scoring_detail_json" in keys else None
     return {
         "attempt_id": row["id"],
         "question_id": row["question_id"],
@@ -733,7 +852,12 @@ def _attempt_result(row, q) -> Dict[str, Any]:
         "knowledge_point_id": row["knowledge_point_id"],
         "is_correct": None if row["is_correct"] is None else bool(row["is_correct"]),
         "grade_status": row["grade_status"],
-        "ai_feedback": row["ai_feedback"] if "ai_feedback" in row.keys() else None,
+        "score": derived["score"],
+        "full_score": derived["full_score"],
+        "result_status": row["result_status"] if ("result_status" in keys and row["result_status"]) else derived["result_status"],
+        "student_steps": json.loads(raw_steps) if raw_steps else None,
+        "scoring_detail": json.loads(raw_detail) if raw_detail else None,
+        "ai_feedback": row["ai_feedback"] if "ai_feedback" in keys else None,
         "user_answer": row["user_answer"],
         "user_answer_text": row["user_answer_text"],
         "correct_option_id": row["correct_option_id"],
@@ -742,10 +866,10 @@ def _attempt_result(row, q) -> Dict[str, Any]:
         "explanation": q["explanation"] if q else None,
         "attempt_no": row["attempt_no"],
         "attempt_kind": row["attempt_kind"],
-        "error_code": row["error_code"] if "error_code" in row.keys() else None,
+        "error_code": row["error_code"] if "error_code" in keys else None,
         "error_label": (ERROR_CAUSES.get(row["error_code"])
-                        if "error_code" in row.keys() else None),
-        "error_note": row["error_note"] if "error_note" in row.keys() else None,
+                        if "error_code" in keys else None),
+        "error_note": row["error_note"] if "error_note" in keys else None,
         "created_at": row["created_at"],
     }
 
@@ -791,9 +915,14 @@ def self_evaluate(attempt_id: str, user_id: str, is_correct: bool) -> Dict[str, 
                 "UPDATE quiz_attempts SET ai_feedback = COALESCE(ai_feedback, '') || ? WHERE id=?",
                 ("；学生自评：答对（不采信，保留 AI 判定）", attempt_id))
         else:
+            q_row = conn.execute("SELECT full_score FROM quiz_questions WHERE id=?",
+                                 (row["question_id"],)).fetchone()
+            full_s = float(q_row["full_score"]) if (q_row and q_row["full_score"]) else 1.0
+            new_score = round(full_s, 4) if is_correct else 0.0
+            new_status = RESULT_VALID_SCORE if is_correct else RESULT_VALID_ZERO
             conn.execute(
-                "UPDATE quiz_attempts SET is_correct=?, grade_status=? WHERE id=?",
-                (1 if is_correct else 0, "self_evaluated", attempt_id))
+                "UPDATE quiz_attempts SET is_correct=?, grade_status=?, score=?, full_score=?, result_status=? WHERE id=?",
+                (1 if is_correct else 0, "self_evaluated", new_score, round(full_s, 4), new_status, attempt_id))
         conn.commit()
         logger.info(f"简答题自评完成: attempt={attempt_id}, is_correct={is_correct}, "
                     f"保留AI判定={protect_ai_verdict}")

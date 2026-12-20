@@ -62,6 +62,72 @@ REVIEW_CANCELLED = "CANCELLED"
 MASTERY_PENDING = "pending"    # 待评估（无独立作答证据）
 MASTERY_ESTIMATED = "estimated"  # 已有证据的暂时判断
 
+# 五状态语义（融合扩展 2026-12-20）：缺记录 ≠ 未掌握，不得按 0 分处理
+RESULT_VALID_SCORE = "valid_score"    # 有效得分（> 0，含部分得分与满分）
+RESULT_VALID_ZERO = "valid_zero"      # 有效零分（确已作答并判为 0 分）
+RESULT_PENDING_GRADE = "pending_grade"  # 待评分 / 待自评（无结论）
+RESULT_UNANSWERED = "unanswered"      # 未作答（在范围内但未提交）
+RESULT_NOT_IN_SCOPE = "not_in_scope"  # 本次未测（不在本次作业/测验范围）
+
+RESULT_STATUS_LABELS = {
+    RESULT_VALID_SCORE: "有效得分",
+    RESULT_VALID_ZERO: "有效零分",
+    RESULT_PENDING_GRADE: "待评分",
+    RESULT_UNANSWERED: "未作答",
+    RESULT_NOT_IN_SCOPE: "本次未测",
+}
+
+# 计入有效统计的判分状态（与 class_analytics / mastery_service 对齐）
+COUNTED_GRADE_STATUSES = ("graded", "ai_graded", "self_evaluated", "teacher_regraded")
+
+
+def derive_attempt_score_and_status(attempt: Optional[Dict[str, Any]],
+                                    full_score_fallback: float = 1.0) -> Dict[str, Any]:
+    """统一推导单条作答的 (result_status, score, full_score)。
+
+    兼容老记录（score/full_score/result_status 为 NULL）：
+    - 未作答（attempt is None）→ unanswered, score=None
+    - 未判分/待自评 → pending_grade, score=None（绝不按 0 分处理）
+    - 有效判分 → 按显式 score 优先，否则按 is_correct 推导为 full_score 或 0.0
+    """
+    full = float(full_score_fallback if full_score_fallback and full_score_fallback > 0 else 1.0)
+    if not attempt:
+        return {"result_status": RESULT_UNANSWERED, "score": None, "full_score": full}
+
+    raw_full = attempt.get("full_score")
+    if raw_full is not None:
+        try:
+            fval = float(raw_full)
+            if fval > 0:
+                full = fval
+        except (TypeError, ValueError):
+            pass
+
+    grade_status = attempt.get("grade_status")
+    raw_score = attempt.get("score")
+    is_correct = attempt.get("is_correct")
+
+    if raw_score is not None:
+        try:
+            sval = max(0.0, min(float(raw_score), full))
+            status = RESULT_VALID_SCORE if sval > 0 else RESULT_VALID_ZERO
+            return {"result_status": status, "score": round(sval, 4), "full_score": round(full, 4)}
+        except (TypeError, ValueError):
+            pass
+
+    if grade_status in COUNTED_GRADE_STATUSES and is_correct is not None and is_correct != "":
+        if isinstance(is_correct, str):
+            ok = is_correct.strip().lower() not in ("0", "false", "no")
+        else:
+            ok = bool(is_correct)
+        return {
+            "result_status": RESULT_VALID_SCORE if ok else RESULT_VALID_ZERO,
+            "score": round(full if ok else 0.0, 4),
+            "full_score": round(full, 4),
+        }
+
+    return {"result_status": RESULT_PENDING_GRADE, "score": None, "full_score": round(full, 4)}
+
 
 def _get_db() -> sqlite3.Connection:
     """获取学习闭环数据库连接"""
@@ -140,6 +206,12 @@ def _init_db() -> None:
             -- 软删除标记：题目"跟着历史消失"，但作答记录保留，
             -- 否则错题本、复习安排与掌握度会被一次界面删除带坏
             deleted_at TEXT,
+            -- 融合扩展（2026-12-20，纯加法兼容旧库）：满分/评分点/参考步骤/教材出处/分步提示
+            full_score REAL DEFAULT 1.0,
+            scoring_points_json TEXT,
+            reference_steps_json TEXT,
+            textbook_source_json TEXT,
+            hints_json TEXT,
             UNIQUE(subject_id, content_hash)
         );
         CREATE TABLE IF NOT EXISTS quiz_attempts (
@@ -171,8 +243,27 @@ def _init_db() -> None:
             teacher_id TEXT,
             teacher_reason TEXT,
             teacher_graded_at TEXT,
+            -- 融合扩展（2026-12-20，纯加法兼容旧库）：分值/部分得分/评分点明细/解题步骤/五状态
+            score REAL,
+            full_score REAL,
+            scoring_detail_json TEXT,
+            student_steps_json TEXT,
+            result_status TEXT,
             created_at TEXT NOT NULL,
             UNIQUE(user_id, client_token)
+        );
+        CREATE TABLE IF NOT EXISTS attempt_scoring_points (
+            id TEXT PRIMARY KEY,
+            attempt_id TEXT NOT NULL,
+            question_id TEXT NOT NULL,
+            point_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            full_score REAL NOT NULL,
+            earned_score REAL NOT NULL,
+            ok INTEGER NOT NULL,
+            evidence TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(attempt_id, point_id)
         );
         CREATE TABLE IF NOT EXISTS review_tasks (
             id TEXT PRIMARY KEY,
@@ -209,6 +300,8 @@ def _init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_attempts_user ON quiz_attempts(user_id, subject_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_attempts_question ON quiz_attempts(user_id, question_id);
         CREATE INDEX IF NOT EXISTS idx_attempts_kp ON quiz_attempts(user_id, subject_id, knowledge_point_id);
+        CREATE INDEX IF NOT EXISTS idx_attempt_sp_attempt ON attempt_scoring_points(attempt_id);
+        CREATE INDEX IF NOT EXISTS idx_attempt_sp_question ON attempt_scoring_points(question_id, point_id);
         CREATE INDEX IF NOT EXISTS idx_review_user ON review_tasks(user_id, subject_id, status, due_date);
         CREATE INDEX IF NOT EXISTS idx_events_status ON learning_events(status, updated_at);
         """)
@@ -514,12 +607,23 @@ _ATTEMPT_COLUMNS = {
     "teacher_id": "TEXT",
     "teacher_reason": "TEXT",
     "teacher_graded_at": "TEXT",
+    # 融合扩展（2026-12-20）：满分/部分得分/评分点明细/解题步骤/五状态
+    "score": "REAL",
+    "full_score": "REAL",
+    "scoring_detail_json": "TEXT",
+    "student_steps_json": "TEXT",
+    "result_status": "TEXT",
 }
 
-# quiz_questions：题目与产生它的那轮对话绑定，并支持软删除
+# quiz_questions：题目与产生它的那轮对话绑定，并支持软删除 + 融合扩展评分结构
 _QUESTION_COLUMNS = {
     "turn_id": "TEXT",
     "deleted_at": "TEXT",
+    "full_score": "REAL DEFAULT 1.0",
+    "scoring_points_json": "TEXT",
+    "reference_steps_json": "TEXT",
+    "textbook_source_json": "TEXT",
+    "hints_json": "TEXT",
 }
 
 _COLUMN_SETS = {
@@ -789,6 +893,14 @@ __all__ = [
     "REVIEW_CANCELLED",
     "MASTERY_PENDING",
     "MASTERY_ESTIMATED",
+    "RESULT_VALID_SCORE",
+    "RESULT_VALID_ZERO",
+    "RESULT_PENDING_GRADE",
+    "RESULT_UNANSWERED",
+    "RESULT_NOT_IN_SCOPE",
+    "RESULT_STATUS_LABELS",
+    "COUNTED_GRADE_STATUSES",
+    "derive_attempt_score_and_status",
     "normalize_kp_name",
     "ensure_knowledge_point",
     "add_knowledge_point_alias",

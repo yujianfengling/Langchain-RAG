@@ -1,0 +1,251 @@
+/* 教师端融合模块作用域样式（所有选择器以 .tf- 前缀隔离，绝不污染学生端） */
+
+.tf-bc-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tf-bc-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.tf-bc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-bc-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.tf-bc-swatch.is-a {
+  background: #2563eb;
+}
+
+.tf-bc-swatch.is-b {
+  background: #0d9488;
+}
+
+.tf-bc-row {
+  display: grid;
+  grid-template-columns: 160px 1fr;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #f1f5f9;
+  background: #fff;
+}
+
+.tf-bc-kp-btn {
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  color: #1e293b;
+  font-weight: 500;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.tf-bc-kp-btn:hover {
+  color: #2563eb;
+}
+
+.tf-bc-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tf-bc-bar-line {
+  display: grid;
+  grid-template-columns: 1fr 120px;
+  align-items: center;
+  gap: 8px;
+}
+
+.tf-bc-track {
+  height: 12px;
+  background: #f1f5f9;
+  border-radius: 4px;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.tf-bc-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 0.25s ease;
+}
+
+.tf-bc-fill.is-a {
+  background: #2563eb;
+}
+
+.tf-bc-fill.is-b {
+  background: #0d9488;
+}
+
+.tf-bc-val {
+  font-size: 12px;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.tf-bc-val.is-muted {
+  color: #94a3b8;
+}
+
+.tf-ranking-bar {
+  height: 10px;
+  background: #f1f5f9;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.tf-ranking-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 5px;
+}
+
+.tf-stepdiff-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.tf-stepdiff-cols {
+  display: grid;
+  grid-template-columns: 36px 1fr 1fr 90px;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  padding: 6px 10px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.tf-stepdiff-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.tf-stepdiff-row {
+  width: 100%;
+  text-align: left;
+  display: grid;
+  grid-template-columns: 36px 1fr 1fr 90px;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  cursor: pointer;
+}
+
+.tf-stepdiff-row.is-match {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.tf-stepdiff-row.is-first,
+.tf-stepdiff-row.is-diverge {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.tf-stepdiff-row.is-missing,
+.tf-stepdiff-row.is-extra {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+.tf-stepdiff-row.is-after {
+  opacity: 0.7;
+  background: #f8fafc;
+}
+
+.tf-stepdiff-row.is-active {
+  box-shadow: 0 0 0 2px #2563eb33;
+}
+
+.tf-stepdiff-idx {
+  font-weight: 600;
+  color: #475569;
+  font-size: 12px;
+}
+
+.tf-stepdiff-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  word-break: break-word;
+  color: #0f172a;
+}
+
+.tf-stepdiff-hint {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.tf-stepdiff-hint-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.tf-stepdiff-result-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin: 10px 0;
+}
+
+.tf-stepdiff-result-grid > div {
+  padding: 10px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.tf-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.tf-practice-hints p {
+  margin: 4px 0;
+  font-size: 13px;
+  color: #334155;
+  padding: 4px 8px;
+  background: #f8fafc;
+  border-left: 3px solid #2563eb;
+  border-radius: 2px;
+}
+
+.tf-profile-section {
+  margin-bottom: 14px;
+}

@@ -220,6 +220,9 @@ def _init_db() -> None:
             due_date TEXT,
             status TEXT NOT NULL DEFAULT 'draft',
             estimated_minutes INTEGER DEFAULT 30,
+            -- 融合扩展（2026-12-20）：讲评方案溯源 + 正式/补弱/补测用途区分
+            source_review_plan_id TEXT,
+            purpose TEXT NOT NULL DEFAULT 'regular',
             created_by TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -228,6 +231,51 @@ def _init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_assign_class ON assignments(class_id, status);
         CREATE INDEX IF NOT EXISTS idx_assign_course ON assignments(course_id, status);
+
+        -- 讲评方案（融合扩展 2026-12-20）：落库持久化，取代比赛版 localStorage
+        CREATE TABLE IF NOT EXISTS review_plans (
+            id TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            class_id TEXT NOT NULL,
+            assignment_id TEXT,
+            knowledge_points_json TEXT DEFAULT '[]',
+            strategy TEXT NOT NULL DEFAULT 'common',
+            budget INTEGER NOT NULL DEFAULT 3,
+            days INTEGER NOT NULL DEFAULT 30,
+            plan_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'draft',
+            published_assignment_id TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_plans_class ON review_plans(class_id, created_at);
+
+        -- 现场补测 / 同类题练习记录（融合扩展 2026-12-20）：
+        -- 独立于正式作业成绩表 quiz_attempts，不修改正式成绩，可供讲评方案重算与学生档案「练习记录」区读取
+        CREATE TABLE IF NOT EXISTS live_pretest_records (
+            id TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            class_id TEXT NOT NULL,
+            teacher_id TEXT NOT NULL,
+            student_id TEXT NOT NULL,
+            assignment_id TEXT,
+            knowledge_point_id TEXT,
+            knowledge_point_name TEXT,
+            question_id TEXT,
+            original_question_id TEXT,
+            original_attempt_id TEXT,
+            intermediate_expr TEXT,
+            combined_expr TEXT,
+            final_expr TEXT,
+            judge_kind TEXT NOT NULL,
+            diffs_json TEXT DEFAULT '[]',
+            supports TEXT,
+            follow_up TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_live_pretest_student ON live_pretest_records(class_id, student_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_live_pretest_kp ON live_pretest_records(class_id, knowledge_point_id, created_at);
 
         -- 作业包含的题目：复用既有 quiz_questions（不另建题库）
         CREATE TABLE IF NOT EXISTS assignment_questions (
@@ -264,8 +312,23 @@ def _init_db() -> None:
         conn.commit()
         # 邀请码生命周期列 + 加入尝试记录（老库幂等升级）
         _ensure_class_columns(conn)
+        _ensure_assignment_columns(conn)
     finally:
         conn.close()
+
+
+def _ensure_assignment_columns(conn: sqlite3.Connection) -> None:
+    """幂等补 assignments 融合扩展列（老库升级用）"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+    if not cols:
+        return
+    for name, ddl in (
+        ("source_review_plan_id", "TEXT"),
+        ("purpose", "TEXT NOT NULL DEFAULT 'regular'"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE assignments ADD COLUMN {name} {ddl}")
+    conn.commit()
 
 
 _init_db()
@@ -1073,12 +1136,16 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
                       knowledge_points: Optional[List[str]] = None,
                       due_date: Optional[str] = None,
                       estimated_minutes: int = 30,
-                      question_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                      question_ids: Optional[List[str]] = None,
+                      source_review_plan_id: Optional[str] = None,
+                      purpose: str = "regular") -> Dict[str, Any]:
     title = (title or "").strip()
     if not title:
         raise TeachingError("作业标题不能为空", "invalid_request")
     if assign_type not in ("quiz", "task"):
         raise TeachingError("作业类型只能是 quiz / task", "invalid_request")
+    if purpose not in ("regular", "remedial", "pretest"):
+        purpose = "regular"
     aid = new_id("asg")
     now = _now()
     conn = _get_db()
@@ -1086,12 +1153,12 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
         conn.execute(
             """INSERT INTO assignments
                (id, course_id, class_id, subject_id, title, description, assign_type,
-                knowledge_points_json, due_date, status, estimated_minutes, created_by,
-                created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?, 'draft', ?, ?, ?, ?)""",
+                knowledge_points_json, due_date, status, estimated_minutes,
+                source_review_plan_id, purpose, created_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'draft', ?, ?, ?, ?, ?, ?)""",
             (aid, course_id, class_id, subject_id, title, description, assign_type,
              _dumps(knowledge_points or []), due_date, int(estimated_minutes or 30),
-             created_by, now, now))
+             source_review_plan_id, purpose, created_by, now, now))
         for seq, qid in enumerate(question_ids or []):
             conn.execute(
                 """INSERT OR IGNORE INTO assignment_questions (id, assignment_id, question_id, seq)
@@ -1246,6 +1313,143 @@ def close_assignment(assignment_id: str) -> Dict[str, Any]:
     finally:
         conn.close()
     return get_assignment(assignment_id) or {}
+
+
+# ==================== 讲评方案 & 现场补测（融合扩展 2026-12-20） ====================
+
+def save_review_plan(course_id: str, class_id: str, created_by: str, *,
+                     assignment_id: Optional[str] = None,
+                     knowledge_points: Optional[List[str]] = None,
+                     strategy: str = "common",
+                     budget: int = 3,
+                     days: int = 30,
+                     plan: Dict[str, Any]) -> Dict[str, Any]:
+    pid = new_id("rpl")
+    now = _now()
+    conn = _get_db()
+    try:
+        conn.execute(
+            """INSERT INTO review_plans
+               (id, course_id, class_id, assignment_id, knowledge_points_json,
+                strategy, budget, days, plan_json, status, created_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'draft', ?, ?, ?)""",
+            (pid, course_id, class_id, assignment_id, _dumps(knowledge_points or []),
+             strategy, int(budget), int(days), _dumps(plan), created_by, now, now))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_review_plan(pid) or {}
+
+
+def get_review_plan(plan_id: str) -> Optional[Dict[str, Any]]:
+    if not plan_id:
+        return None
+    conn = _get_db()
+    try:
+        row = conn.execute("SELECT * FROM review_plans WHERE id=?", (plan_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["knowledge_points"] = _json_load(d.pop("knowledge_points_json", "[]"), [])
+        d["plan"] = _json_load(d.pop("plan_json", "{}"), {})
+        return d
+    finally:
+        conn.close()
+
+
+def list_review_plans(class_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+    conn = _get_db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM review_plans WHERE class_id=? ORDER BY created_at DESC LIMIT ?",
+            (class_id, max(1, min(int(limit or 20), 100)))).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["knowledge_points"] = _json_load(d.pop("knowledge_points_json", "[]"), [])
+            d["plan"] = _json_load(d.pop("plan_json", "{}"), {})
+            out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
+def mark_review_plan_published(plan_id: str, assignment_id: str) -> Dict[str, Any]:
+    conn = _get_db()
+    try:
+        conn.execute(
+            """UPDATE review_plans
+               SET status='published', published_assignment_id=?, updated_at=?
+               WHERE id=?""",
+            (assignment_id, _now(), plan_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_review_plan(plan_id) or {}
+
+
+def create_live_pretest_record(
+    *, course_id: str, class_id: str, teacher_id: str, student_id: str,
+    judge_kind: str, assignment_id: Optional[str] = None,
+    knowledge_point_id: Optional[str] = None,
+    knowledge_point_name: Optional[str] = None,
+    question_id: Optional[str] = None,
+    original_question_id: Optional[str] = None,
+    original_attempt_id: Optional[str] = None,
+    intermediate_expr: str = "",
+    combined_expr: str = "",
+    final_expr: str = "",
+    diffs: Optional[List[str]] = None,
+    supports: str = "",
+    follow_up: str = "",
+) -> Dict[str, Any]:
+    rid = new_id("lpt")
+    now = _now()
+    conn = _get_db()
+    try:
+        conn.execute(
+            """INSERT INTO live_pretest_records
+               (id, course_id, class_id, teacher_id, student_id, assignment_id,
+                knowledge_point_id, knowledge_point_name, question_id,
+                original_question_id, original_attempt_id,
+                intermediate_expr, combined_expr, final_expr,
+                judge_kind, diffs_json, supports, follow_up, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (rid, course_id, class_id, teacher_id, student_id, assignment_id,
+             knowledge_point_id, knowledge_point_name, question_id,
+             original_question_id, original_attempt_id,
+             intermediate_expr, combined_expr, final_expr,
+             judge_kind, _dumps(diffs or []), supports, follow_up, now))
+        conn.commit()
+        row = conn.execute("SELECT * FROM live_pretest_records WHERE id=?", (rid,)).fetchone()
+        d = dict(row)
+        d["diffs"] = _json_load(d.pop("diffs_json", "[]"), [])
+        return d
+    finally:
+        conn.close()
+
+
+def list_live_pretest_records(class_id: str, student_id: Optional[str] = None,
+                              knowledge_point_id: Optional[str] = None,
+                              limit: int = 100) -> List[Dict[str, Any]]:
+    conn = _get_db()
+    try:
+        q = "SELECT * FROM live_pretest_records WHERE class_id=?"
+        params: List[Any] = [class_id]
+        if student_id:
+            q += " AND student_id=?"; params.append(student_id)
+        if knowledge_point_id:
+            q += " AND knowledge_point_id=?"; params.append(knowledge_point_id)
+        q += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 100), 500)))
+        out = []
+        for r in conn.execute(q, params).fetchall():
+            d = dict(r)
+            d["diffs"] = _json_load(d.pop("diffs_json", "[]"), [])
+            out.append(d)
+        return out
+    finally:
+        conn.close()
 
 
 # ==================== 审计 ====================

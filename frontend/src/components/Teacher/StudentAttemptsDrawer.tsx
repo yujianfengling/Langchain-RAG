@@ -1,14 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Col, Empty, Form, Input, message, Modal, Radio, Row, Space,
+  Alert, Button, Card, Col, Empty, Form, Input, InputNumber, message, Modal, Radio, Row, Space,
   Spin, Statistic, Table, Tag, Tooltip, Typography,
 } from 'antd';
-import { CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined } from '@ant-design/icons';
+import { CheckCircleOutlined, CloseCircleOutlined, DiffOutlined, ReloadOutlined } from '@ant-design/icons';
 import {
   StudentAttempt, StudentAttemptsResult, describeTeacherError, listStudentAttempts,
   regradeAttempt,
 } from '../../api/teacher';
 import { ErrorAlert, formatTime } from './common';
+import StepDiffDrawer from './fusion/StepDiffDrawer';
 
 const { Text } = Typography;
 
@@ -52,6 +53,7 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
   const [data, setData] = useState<StudentAttemptsResult | null>(null);
   const [days, setDays] = useState(30);
   const [target, setTarget] = useState<StudentAttempt | null>(null);
+  const [diffTarget, setDiffTarget] = useState<StudentAttempt | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
 
@@ -74,8 +76,10 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
 
   const openRegrade = (row: StudentAttempt) => {
     setTarget(row);
+    const fs = row.full_score ?? 1;
     form.setFieldsValue({
       is_correct: row.effective_is_correct === null ? true : !row.effective_is_correct,
+      score: row.score != null ? row.score : (row.effective_is_correct ? fs : 0),
       reason: '',
     });
   };
@@ -85,7 +89,12 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
     try {
       const values = await form.validateFields();
       setSubmitting(true);
-      const res = await regradeAttempt(target.attempt_id, values.is_correct, values.reason);
+      const res = await regradeAttempt(
+        target.attempt_id,
+        values.is_correct,
+        values.reason,
+        values.score !== undefined && values.score !== null ? Number(values.score) : undefined,
+      );
       const linkage = (res?.data as any)?.linkage || {};
       message.success(
         `改判成功（${values.is_correct ? '正确' : '错误'}）`
@@ -165,9 +174,31 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
       ),
     },
     {
-      title: '操作', width: 92,
+      title: '得分 / 满分', width: 110,
       render: (_: unknown, r: StudentAttempt) => (
-        <Button size="small" type="link" onClick={() => openRegrade(r)}>改判</Button>
+        <Space direction="vertical" size={0}>
+          <Text strong={r.score != null}>
+            {r.score == null ? '待评分' : `${r.score} / ${r.full_score ?? 1}`}
+          </Text>
+          {r.scoring_detail?.length ? (
+            <Tooltip
+              title={r.scoring_detail.map((sp) => `${sp.label}: ${sp.earned_score}/${sp.full_score}`).join('；')}
+            >
+              <Tag color="geekblue" style={{ margin: 0, fontSize: 11 }}>{r.scoring_detail.length} 个评分点</Tag>
+            </Tooltip>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: '操作', width: 140,
+      render: (_: unknown, r: StudentAttempt) => (
+        <Space size={0}>
+          <Button size="small" type="link" icon={<DiffOutlined />} onClick={() => setDiffTarget(r)}>
+            步骤 diff
+          </Button>
+          <Button size="small" type="link" onClick={() => openRegrade(r)}>改判</Button>
+        </Space>
       ),
     },
   ];
@@ -277,6 +308,12 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
             </Radio.Group>
           </Form.Item>
           <Form.Item
+            name="score"
+            label={`得分（0 ~ ${target?.full_score ?? 1}，支持部分得分，留空按对错赋分）`}
+          >
+            <InputNumber min={0} max={target?.full_score ?? 1} step={0.5} style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item
             name="reason"
             label="改判理由（必填，会随记录保留）"
             rules={[{ required: true, message: '请填写改判理由' }, { max: 500, message: '最多 500 字' }]}
@@ -285,6 +322,12 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
           </Form.Item>
         </Form>
       </Modal>
+
+      <StepDiffDrawer
+        open={!!diffTarget}
+        attempt={diffTarget}
+        onClose={() => setDiffTarget(null)}
+      />
     </>
   );
 };

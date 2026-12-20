@@ -55,10 +55,317 @@ def _range(days: Optional[int], start: Optional[str], end: Optional[str]) -> Dic
     return {"start": (today - timedelta(days=d - 1)).isoformat(), "end": today.isoformat()}
 
 
+def _safe_float(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v) if v is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _status_label_for_kp(valid_count: int, score_sum: float, full_sum: float,
+                         in_scope: bool = True) -> str:
+    """知识点五状态/四态中文口径（与比赛版口径一致，绝不把缺记录当 0 分）。"""
+    if not in_scope:
+        return "本次未测"
+    if valid_count <= 0 or full_sum <= 0:
+        return "记录不足"
+    if valid_count < 2:
+        return "记录不足"
+    if score_sum <= 0:
+        return "真实零分"
+    return "正常"
+
+
+def _assignment_scope_context(class_id: str, student_ids: List[str],
+                              assignment_id: str) -> Dict[str, Any]:
+    """严格按 source_task_id 归属获取单次作业的题目与任务映射。"""
+    from services import learning_service
+    assignment = td.get_assignment(assignment_id)
+    if not assignment:
+        raise TeachingError("作业不存在", "not_found")
+    if assignment["class_id"] != class_id:
+        raise TeachingError("该作业不属于当前班级", "forbidden")
+    qids = list(assignment.get("question_ids") or [])
+    tasks_multi = learning_service.find_teacher_tasks_multi(student_ids, [assignment_id]) \
+        if student_ids else {}
+    task_ids = [t["id"] for ts in tasks_multi.values() for t in ts]
+    return {
+        "assignment": assignment,
+        "question_ids": qids,
+        "task_ids": task_ids,
+    }
+
+
+def _load_attempt_rows(student_ids: List[str], subject_id: str,
+                       rng: Optional[Dict[str, str]] = None,
+                       assignment_scope: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """统一读取本班作答行（自动兼容老库缺列并附带题目 full_score）。"""
+    if not student_ids or not subject_id:
+        return []
+    from services import learning_data, quiz_service
+    conn = quiz_service._get_db()
+    try:
+        learning_data.ensure_columns(conn, "quiz_attempts")
+        learning_data.ensure_columns(conn, "quiz_questions")
+        marks = ",".join("?" for _ in student_ids)
+        if assignment_scope is not None:
+            qids = assignment_scope["question_ids"]
+            tids = assignment_scope["task_ids"]
+            if not qids or not tids:
+                return []
+            qmarks = ",".join("?" for _ in qids)
+            tmarks = ",".join("?" for _ in tids)
+            rows = conn.execute(
+                f"""SELECT a.*, COALESCE(q.full_score, 1.0) AS q_full_score,
+                           q.scoring_points_json AS q_scoring_points_json,
+                           q.reference_steps_json AS q_reference_steps_json
+                    FROM quiz_attempts a
+                    LEFT JOIN quiz_questions q ON q.id = a.question_id
+                    WHERE a.user_id IN ({marks}) AND a.subject_id=?
+                      AND a.question_id IN ({qmarks})
+                      AND a.source_task_id IN ({tmarks})""",
+                [*student_ids, subject_id, *qids, *tids]).fetchall()
+        else:
+            rows = conn.execute(
+                f"""SELECT a.*, COALESCE(q.full_score, 1.0) AS q_full_score,
+                           q.scoring_points_json AS q_scoring_points_json,
+                           q.reference_steps_json AS q_reference_steps_json
+                    FROM quiz_attempts a
+                    LEFT JOIN quiz_questions q ON q.id = a.question_id
+                    WHERE a.user_id IN ({marks}) AND a.subject_id=?
+                      AND date(a.created_at) BETWEEN ? AND ?""",
+                [*student_ids, subject_id, rng["start"], rng["end"]]).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _enrich_attempts(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    from services import learning_data
+    out = []
+    for r in rows:
+        d = learning_data.derive_attempt_score_and_status(r, _safe_float(r.get("q_full_score"), 1.0))
+        out.append({
+            **r,
+            "_score": d["score"],
+            "_full_score": d["full_score"],
+            "_result_status": r.get("result_status") or d["result_status"],
+        })
+    return out
+
+
+def _score_summary_and_bands(
+    student_ids: List[str],
+    latest_all: List[Dict[str, Any]],
+    expected_qids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """合并口径得分率（得分和÷满分和）+ 五状态计数 + 学生得分率分段分布。"""
+    from services import learning_data
+    by_pair: Dict[tuple, Dict[str, Any]] = {}
+    for a in latest_all:
+        by_pair[(a["user_id"], a["question_id"])] = a
+
+    valid_score_cnt = 0
+    valid_zero_cnt = 0
+    pending_cnt = 0
+    unanswered_cnt = 0
+    earned_sum = 0.0
+    full_sum = 0.0
+    by_student: Dict[str, Dict[str, float]] = {
+        uid: {"earned": 0.0, "full": 0.0, "valid": 0, "zero": 0, "pending": 0, "unanswered": 0}
+        for uid in student_ids
+    }
+
+    if expected_qids is not None:
+        for uid in student_ids:
+            slot = by_student[uid]
+            for qid in expected_qids:
+                a = by_pair.get((uid, qid))
+                if a is None:
+                    unanswered_cnt += 1
+                    slot["unanswered"] += 1
+                    continue
+                st = a["_result_status"]
+                if st == learning_data.RESULT_VALID_SCORE:
+                    valid_score_cnt += 1
+                    slot["valid"] += 1
+                    earned_sum += a["_score"] or 0.0
+                    full_sum += a["_full_score"]
+                    slot["earned"] += a["_score"] or 0.0
+                    slot["full"] += a["_full_score"]
+                elif st == learning_data.RESULT_VALID_ZERO:
+                    valid_zero_cnt += 1
+                    slot["valid"] += 1
+                    slot["zero"] += 1
+                    full_sum += a["_full_score"]
+                    slot["full"] += a["_full_score"]
+                else:
+                    pending_cnt += 1
+                    slot["pending"] += 1
+    else:
+        for a in latest_all:
+            slot = by_student.setdefault(
+                a["user_id"],
+                {"earned": 0.0, "full": 0.0, "valid": 0, "zero": 0, "pending": 0, "unanswered": 0})
+            st = a["_result_status"]
+            if st == learning_data.RESULT_VALID_SCORE:
+                valid_score_cnt += 1
+                slot["valid"] += 1
+                earned_sum += a["_score"] or 0.0
+                full_sum += a["_full_score"]
+                slot["earned"] += a["_score"] or 0.0
+                slot["full"] += a["_full_score"]
+            elif st == learning_data.RESULT_VALID_ZERO:
+                valid_zero_cnt += 1
+                slot["valid"] += 1
+                slot["zero"] += 1
+                full_sum += a["_full_score"]
+                slot["full"] += a["_full_score"]
+            else:
+                pending_cnt += 1
+                slot["pending"] += 1
+
+    bands = [
+        {"band": "0–24%", "count": 0},
+        {"band": "25–49%", "count": 0},
+        {"band": "50–74%", "count": 0},
+        {"band": "75–100%", "count": 0},
+    ]
+    for s in by_student.values():
+        if s["full"] <= 0:
+            continue
+        pct = (s["earned"] / s["full"]) * 100.0
+        idx = min(3, max(0, int(pct // 25)))
+        bands[idx]["count"] += 1
+
+    return {
+        "score_summary": {
+            "earned_score": round(earned_sum, 4),
+            "full_score": round(full_sum, 4),
+            "score_rate": round(earned_sum / full_sum, 4) if full_sum > 0 else None,
+            "valid_score_count": valid_score_cnt,
+            "valid_zero_count": valid_zero_cnt,
+            "pending_count": pending_cnt,
+            "unanswered_count": unanswered_cnt,
+            "not_in_scope_count": 0,
+            "basis": "得分和 ÷ 满分和（仅有效得分与有效零分计入；待评分/未作答/本次未测绝不按 0 分处理）",
+        },
+        "score_bands": bands,
+        "by_student": by_student,
+    }
+
+
+def _build_ranking(student_ids: List[str], by_student: Dict[str, Dict[str, float]],
+                   latest_all: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按个人得分率从高到低排名（并列同名次；无有效记录者不参与排名）。"""
+    from services import auth_service
+    first_ref: Dict[str, Dict[str, Any]] = {}
+    for a in sorted(latest_all, key=lambda x: str(x.get("created_at") or ""), reverse=True):
+        if a["user_id"] not in first_ref:
+            first_ref[a["user_id"]] = {
+                "attempt_id": a.get("id"),
+                "question_id": a.get("question_id"),
+            }
+    rows: List[Dict[str, Any]] = []
+    for uid in student_ids:
+        slot = by_student.get(uid) or {"earned": 0.0, "full": 0.0, "valid": 0, "zero": 0, "pending": 0, "unanswered": 0}
+        try:
+            u = auth_service.get_user(uid) or {}
+            dname = u.get("display_name") or u.get("username") or uid
+        except Exception:
+            dname = uid
+        rate = round(slot["earned"] / slot["full"], 4) if slot["full"] > 0 else None
+        ref = first_ref.get(uid) or {}
+        if rate is None:
+            status = "待评分" if slot["pending"] > 0 else "无记录"
+        elif slot["earned"] <= 0:
+            status = "真实零分"
+        else:
+            status = "正常"
+        rows.append({
+            "rank": None,
+            "user_id": uid,
+            "display_name": dname,
+            "score": round(slot["earned"], 4),
+            "full_score": round(slot["full"], 4),
+            "score_rate": rate,
+            "valid_count": int(slot["valid"]),
+            "zero_count": int(slot["zero"]),
+            "pending_count": int(slot["pending"]),
+            "unanswered_count": int(slot["unanswered"]),
+            "first_attempt_id": ref.get("attempt_id"),
+            "first_question_id": ref.get("question_id"),
+            "status": status,
+        })
+    rows.sort(key=lambda r: (r["score_rate"] is None, -(r["score_rate"] or 0.0), r["display_name"]))
+    rank = 0
+    prev_rate: Optional[float] = None
+    for i, r in enumerate(rows):
+        if r["score_rate"] is None:
+            r["rank"] = None
+            continue
+        if prev_rate is None or r["score_rate"] < prev_rate:
+            rank = i + 1
+            prev_rate = r["score_rate"]
+        r["rank"] = rank
+    return rows
+
+
+def _class_assignment_list_and_trends(class_id: str, student_ids: List[str],
+                                      subject_id: str) -> tuple:
+    """返回该班已发布/已关闭作业清单 + 历次作业得分率趋势（严格按任务归属）。"""
+    assigns = [a for a in td.list_assignments(class_id=class_id)
+               if a.get("status") in ("published", "closed")]
+    qmap = td.assignment_questions_map([a["id"] for a in assigns]) if assigns else {}
+    assignment_list = [
+        {
+            "id": a["id"],
+            "title": a["title"],
+            "status": a["status"],
+            "purpose": a.get("purpose") or "regular",
+            "due_date": a.get("due_date"),
+            "published_at": a.get("published_at"),
+            "question_count": len(qmap.get(a["id"], [])),
+            "knowledge_points": a.get("knowledge_points") or [],
+        }
+        for a in assigns
+    ]
+    trends: List[Dict[str, Any]] = []
+    if student_ids and subject_id:
+        for a in reversed(assigns[:12]):  # 从旧到新，最多最近 12 次
+            qids = qmap.get(a["id"], [])
+            if not qids:
+                continue
+            from services import learning_service
+            tmap = learning_service.find_teacher_tasks_multi(student_ids, [a["id"]])
+            tids = [t["id"] for ts in tmap.values() for t in ts]
+            raw = _load_attempt_rows(
+                student_ids, subject_id,
+                assignment_scope={"assignment": a, "question_ids": qids, "task_ids": tids})
+            enriched = _enrich_attempts(raw)
+            latest_any = _latest_attempts_per_question(enriched)
+            ss = _score_summary_and_bands(student_ids, latest_any, expected_qids=qids)["score_summary"]
+            trends.append({
+                "assignment_id": a["id"],
+                "title": a["title"],
+                "purpose": a.get("purpose") or "regular",
+                "date": str(a.get("published_at") or a.get("created_at") or "")[:10],
+                "score_rate": ss["score_rate"],
+                "earned_score": ss["earned_score"],
+                "full_score": ss["full_score"],
+                "answered_students": len({r["user_id"] for r in enriched}),
+                "question_count": len(qids),
+            })
+    return assignment_list, trends
+
+
 def class_overview(user_id: str, class_id: str, days: int = 30,
-                   start: Optional[str] = None, end: Optional[str] = None) -> Dict[str, Any]:
+                   start: Optional[str] = None, end: Optional[str] = None,
+                   assignment_id: Optional[str] = None) -> Dict[str, Any]:
     """
     班级学情总览：参与情况、任务完成、知识点作答、常见错题、变化趋势
+    + 融合扩展：合并口径得分率（得分和÷满分和）、五状态统计、分数段分布、
+      并列同名次排名、按单次作业独立统计、历次作业趋势。
 
     全部指标由程序计算；`enough_data` 为 false 时前端应显示"数据不足"。
     """
@@ -75,37 +382,48 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
         "course_id": klass["course_id"],
         "course_title": course.get("title"),
         "subject_id": subject_id,
+        "assignment_id": assignment_id,
         "range": rng,
         "generated_at": _now(),
         "sources": [DATA_SOURCE_QUIZ, DATA_SOURCE_TASK],
     }
 
+    assignment_scope = (
+        _assignment_scope_context(class_id, student_ids, assignment_id)
+        if assignment_id else None
+    )
+    selected_assignment = None
+    if assignment_scope:
+        a = assignment_scope["assignment"]
+        selected_assignment = {
+            "id": a["id"], "title": a["title"], "status": a["status"],
+            "purpose": a.get("purpose") or "regular",
+            "due_date": a.get("due_date"), "published_at": a.get("published_at"),
+            "question_count": len(assignment_scope["question_ids"]),
+            "knowledge_points": a.get("knowledge_points") or [],
+        }
+
+    assignment_list, assignment_trends = _class_assignment_list_and_trends(
+        class_id, student_ids, subject_id or "")
+
     if not student_ids or not subject_id:
         return {**meta, "enough_data": False,
                 "insufficient_reason": "班级还没有学生，或课程还没有知识库",
+                "selected_assignment": selected_assignment,
+                "assignment_list": assignment_list,
+                "assignment_trends": assignment_trends,
+                "score_summary": {"earned_score": 0.0, "full_score": 0.0, "score_rate": None,
+                                  "valid_score_count": 0, "valid_zero_count": 0,
+                                  "pending_count": 0, "unanswered_count": 0, "not_in_scope_count": 0},
+                "score_bands": [], "ranking": [],
                 "participation": {"student_count": len(student_ids),
                                   "answered_student_count": 0,
                                   "attempt_count": 0, "attempt_student_ratio": None},
                 "task_completion": None, "knowledge_points": [],
                 "weak_knowledge_points": [], "trend": []}
 
-    from services import learning_data, quiz_service
-    conn = quiz_service._get_db()
-    try:
-        learning_data.ensure_columns(conn, "quiz_attempts")
-        marks = ",".join("?" for _ in student_ids)
-        attempts = conn.execute(
-            f"""SELECT a.user_id, a.question_id, a.knowledge_point_id, a.knowledge_point_name,
-                       a.user_answer, a.user_answer_text, a.error_code, a.error_note,
-                       a.is_correct, a.grade_status, a.attempt_kind, a.created_at
-                FROM quiz_attempts a
-                WHERE a.user_id IN ({marks}) AND a.subject_id=?
-                  AND date(a.created_at) BETWEEN ? AND ?""",
-            [*student_ids, subject_id, rng["start"], rng["end"]]).fetchall()
-    finally:
-        conn.close()
-
-    attempt_rows = [dict(r) for r in attempts]
+    raw_rows = _load_attempt_rows(student_ids, subject_id, rng=rng, assignment_scope=assignment_scope)
+    attempt_rows = _enrich_attempts(raw_rows)
     # 修复 B1（2026-10-03）：此前只把 `grade_status == "graded"`（客观题自动判分）
     # 计入统计，把**简答题 AI 判分**（ai_graded）与**学生自评**（self_evaluated）
     # 整类排除 → 教师会看到"有作答、但薄弱知识点为空"的自相矛盾页面。
@@ -146,9 +464,14 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
 
     # 去重口径：每个学生每题的最新一次作答（教学上关心"最终答对没有"）
     latest = _latest_attempts_per_question(graded)
-    # 知识点作答情况（最新口径 + 原始计数）
-    kp_stats = _knowledge_point_stats(graded, latest)
-    # 常见错题（最新口径，附客观题选项分布，不含标准答案）
+    latest_all = _latest_attempts_per_question(attempt_rows)
+    expected_qids = assignment_scope["question_ids"] if assignment_scope else None
+    score_pack = _score_summary_and_bands(student_ids, latest_all, expected_qids=expected_qids)
+    ranking = _build_ranking(student_ids, score_pack["by_student"], latest_all)
+
+    # 知识点作答情况（最新口径 + 原始计数 + 合并口径得分率/五状态）
+    kp_stats = _knowledge_point_stats(graded, latest, latest_all=latest_all)
+    # 常见错题（最新口径，附客观题选项分布与得分率，不含标准答案）
     wrong_questions = _wrong_questions(latest, graded)
     # 时间趋势（按天，原始计数）
     trend = _trend(attempt_rows, rng)
@@ -182,6 +505,12 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
         "enough_data": sample_enough,
         "insufficient_reason": "；".join(reasons) if reasons else None,
         "headline": headline,
+        "selected_assignment": selected_assignment,
+        "assignment_list": assignment_list,
+        "assignment_trends": assignment_trends,
+        "score_summary": score_pack["score_summary"],
+        "score_bands": score_pack["score_bands"],
+        "ranking": ranking,
         "participation": participation,
         "task_completion": task_completion,
         "knowledge_points": kp_stats,
@@ -233,14 +562,17 @@ def _latest_attempts_per_question(graded: List[Dict[str, Any]]) -> List[Dict[str
 
 
 def _knowledge_point_stats(graded: List[Dict[str, Any]],
-                           latest: Optional[List[Dict[str, Any]]] = None
+                           latest: Optional[List[Dict[str, Any]]] = None,
+                           latest_all: Optional[List[Dict[str, Any]]] = None
                            ) -> List[Dict[str, Any]]:
     """
     知识点作答情况
 
     - 结论用的数字（attempt_count/wrong_count/wrong_rate）按**每题最新一次**统计
     - 同时给出 raw_attempt_count/raw_wrong_count（原始记录计数），便于与原始数据核对
+    - 融合扩展：补齐 earned_score/full_score/score_rate（合并口径）与 status_label
     """
+    from services import learning_data
     sample = latest if latest is not None else graded
     raw_by_kp: Dict[str, Dict[str, int]] = {}
     for a in graded:
@@ -250,6 +582,12 @@ def _knowledge_point_stats(graded: List[Dict[str, Any]],
         if _is_wrong(a.get("is_correct")):
             slot["wrong"] += 1
 
+    pending_by_kp: Dict[str, int] = {}
+    for a in (latest_all or []):
+        if a.get("_result_status") == learning_data.RESULT_PENDING_GRADE:
+            key = a.get("knowledge_point_id") or a.get("knowledge_point_name") or "未标注知识点"
+            pending_by_kp[key] = pending_by_kp.get(key, 0) + 1
+
     by_kp: Dict[str, Dict[str, Any]] = {}
     for a in sample:
         key = a.get("knowledge_point_id") or a.get("knowledge_point_name") or "未标注知识点"
@@ -257,21 +595,38 @@ def _knowledge_point_stats(graded: List[Dict[str, Any]],
             "knowledge_point_id": a.get("knowledge_point_id"),
             "knowledge_point": a.get("knowledge_point_name") or "未标注知识点",
             "attempt_count": 0, "wrong_count": 0, "students": set(),
+            "earned_score": 0.0, "full_score": 0.0, "valid_zero_count": 0,
         })
         item["attempt_count"] += 1
+        earned = a.get("_score")
+        full = a.get("_full_score") or 1.0
+        if earned is None:
+            earned = 0.0 if _is_wrong(a.get("is_correct")) else full
+        item["earned_score"] += float(earned)
+        item["full_score"] += float(full)
+        if float(earned) <= 0:
+            item["valid_zero_count"] += 1
         if _is_wrong(a.get("is_correct")):
             item["wrong_count"] += 1
         item["students"].add(a["user_id"])
     out = []
     for item in by_kp.values():
+        key = item.get("knowledge_point_id") or item["knowledge_point"]
         students = item.pop("students")
         item["student_count"] = len(students)
         item["wrong_rate"] = round(item["wrong_count"] / item["attempt_count"], 3) \
             if item["attempt_count"] else None
+        item["earned_score"] = round(item["earned_score"], 4)
+        item["full_score"] = round(item["full_score"], 4)
+        item["score_rate"] = round(item["earned_score"] / item["full_score"], 4) \
+            if item["full_score"] > 0 else None
+        item["pending_count"] = pending_by_kp.get(key, 0)
+        item["status_label"] = _status_label_for_kp(
+            item["attempt_count"], item["earned_score"], item["full_score"])
         item["enough_data"] = item["attempt_count"] >= MIN_ATTEMPTS_FOR_CONCLUSION
         item["source"] = DATA_SOURCE_QUIZ
         # 原始计数（含重做），用于与原始记录核对
-        raw = raw_by_kp.get(item.get("knowledge_point_id") or item["knowledge_point"], {})
+        raw = raw_by_kp.get(key, {})
         item["raw_attempt_count"] = raw.get("attempts", item["attempt_count"])
         item["raw_wrong_count"] = raw.get("wrong", item["wrong_count"])
         item["basis"] = "每题最新一次作答"
@@ -298,10 +653,17 @@ def _wrong_questions(latest: List[Dict[str, Any]],
     for a in latest:
         item = by_q.setdefault(a["question_id"], {"question_id": a["question_id"],
                                                   "attempt_count": 0, "wrong_count": 0,
+                                                  "earned_score": 0.0, "full_score": 0.0,
                                                   "students": set(),
                                                   "answer_counts": {},
                                                   "knowledge_point": a.get("knowledge_point_name")})
         item["attempt_count"] += 1
+        full = float(a.get("_full_score") or 1.0)
+        earned = a.get("_score")
+        if earned is None:
+            earned = 0.0 if _is_wrong(a.get("is_correct")) else full
+        item["earned_score"] += float(earned)
+        item["full_score"] += full
         if not a.get("is_correct"):
             item["wrong_count"] += 1
         item["students"].add(a["user_id"])
@@ -310,12 +672,16 @@ def _wrong_questions(latest: List[Dict[str, Any]],
             item["answer_counts"][ans] = item["answer_counts"].get(ans, 0) + 1
     out = []
     for qid, item in by_q.items():
-        if item["wrong_count"] == 0:
+        if item["wrong_count"] == 0 and item["earned_score"] >= item["full_score"]:
             continue
         students = item.pop("students")
         ans_counts = item.pop("answer_counts")
         item["student_count"] = len(students)
         item["wrong_rate"] = round(item["wrong_count"] / item["attempt_count"], 3)
+        item["earned_score"] = round(item["earned_score"], 4)
+        item["full_score"] = round(item["full_score"], 4)
+        item["score_rate"] = round(item["earned_score"] / item["full_score"], 4) \
+            if item["full_score"] > 0 else None
         item["raw_wrong_count"] = raw_by_q.get(qid, item["wrong_count"])
         item["basis"] = "每题最新一次作答"
         q = quiz_service.get_question_public(qid)
@@ -811,4 +1177,355 @@ def teacher_dashboard(user_id: str) -> Dict[str, Any]:
     }
 
 
-__all__ = ["class_overview", "knowledge_point_detail", "explain_with_ai", "teacher_dashboard"]
+def question_wrong_students(user_id: str, class_id: str, question_id: str,
+                            days: int = 30,
+                            assignment_id: Optional[str] = None) -> Dict[str, Any]:
+    """授权教师按题目下钻到本班学生与具体答卷（用于知识点 → 题目 → 学生 → 步骤 diff / 改判）。"""
+    from services import auth_service, learning_data, quiz_service
+    klass = access.require_class_teacher(user_id, class_id)
+    course = td.get_course(klass["course_id"]) or {}
+    subject_id = course.get("subject_id") or ""
+    members = td.list_members(class_id, status="active")
+    student_ids = [m["user_id"] for m in members]
+    rng = _range(days, None, None)
+    assignment_scope = (
+        _assignment_scope_context(class_id, student_ids, assignment_id)
+        if assignment_id else None
+    )
+    rows = _enrich_attempts(_load_attempt_rows(
+        student_ids, subject_id, rng=rng, assignment_scope=assignment_scope))
+    latest = _latest_attempts_per_question([r for r in rows if r["question_id"] == question_id])
+    by_user = {r["user_id"]: r for r in latest}
+    q = quiz_service.get_question_admin(question_id) or {}
+    if q and q.get("subject_id") and subject_id and q["subject_id"] != subject_id:
+        raise TeachingError("该题目不属于当前课程", "forbidden")
+
+    items: List[Dict[str, Any]] = []
+    for uid in student_ids:
+        r = by_user.get(uid)
+        try:
+            u = auth_service.get_user(uid) or {}
+            dname = u.get("display_name") or u.get("username") or uid
+        except Exception:
+            dname = uid
+        if r is None:
+            items.append({
+                "user_id": uid, "display_name": dname,
+                "attempt_id": None, "result_status": learning_data.RESULT_UNANSWERED,
+                "result_status_label": learning_data.RESULT_STATUS_LABELS[learning_data.RESULT_UNANSWERED],
+                "score": None, "full_score": _safe_float(q.get("full_score"), 1.0),
+                "effective_is_correct": None, "user_answer": None,
+                "has_steps": False, "has_scoring_detail": False,
+                "created_at": None,
+            })
+            continue
+        st = r["_result_status"]
+        items.append({
+            "user_id": uid, "display_name": dname,
+            "attempt_id": r["id"],
+            "result_status": st,
+            "result_status_label": learning_data.RESULT_STATUS_LABELS.get(st, st),
+            "score": r["_score"],
+            "full_score": r["_full_score"],
+            "effective_is_correct": None if r.get("is_correct") is None else bool(r["is_correct"]),
+            "grade_status": r.get("grade_status"),
+            "user_answer": r.get("user_answer"),
+            "has_steps": bool(r.get("student_steps_json")),
+            "has_scoring_detail": bool(r.get("scoring_detail_json")),
+            "teacher_regraded": r.get("teacher_is_correct") is not None,
+            "created_at": r.get("created_at"),
+        })
+    order = {
+        learning_data.RESULT_VALID_ZERO: 0,
+        learning_data.RESULT_VALID_SCORE: 1,
+        learning_data.RESULT_PENDING_GRADE: 2,
+        learning_data.RESULT_UNANSWERED: 3,
+    }
+    items.sort(key=lambda x: (order.get(x["result_status"], 9), (x["score"] or 0.0), x["display_name"]))
+    return {
+        "class_id": class_id, "question_id": question_id,
+        "stem": q.get("stem"),
+        "question_type": q.get("question_type"),
+        "knowledge_point_name": q.get("knowledge_point_name"),
+        "full_score": _safe_float(q.get("full_score"), 1.0),
+        "students": items,
+        "sources": [DATA_SOURCE_QUIZ],
+    }
+
+
+def compare_classes(user_id: str, course_id: str, class_a_id: str, class_b_id: str,
+                    scope: str = "all", days: int = 30,
+                    assignment_id: Optional[str] = None) -> Dict[str, Any]:
+    """同课程两班对比（全部有效作答 vs 仅共同题目口径）。
+
+    严格校验：教师拥有课程，且两班均属该课程；无共同题时诚实标 `cannot_compare=True`。
+    """
+    course = access.require_course_teacher(user_id, course_id)
+    ka = access.require_class_teacher(user_id, class_a_id)
+    kb = access.require_class_teacher(user_id, class_b_id)
+    if ka["course_id"] != course_id or kb["course_id"] != course_id:
+        raise TeachingError("只能对比同一课程下的两个班级", "forbidden")
+    subject_id = course.get("subject_id") or ""
+    rng = _range(days, None, None)
+
+    def _class_latest(cid: str):
+        sids = [m["user_id"] for m in td.list_members(cid, status="active")]
+        a_scope = (
+            _assignment_scope_context(cid, sids, assignment_id)
+            if assignment_id else None
+        )
+        raw = _enrich_attempts(_load_attempt_rows(sids, subject_id, rng=rng, assignment_scope=a_scope))
+        counted = [r for r in raw if r.get("grade_status") in ("graded", "ai_graded", "self_evaluated", "teacher_regraded")
+                   and r.get("is_correct") is not None]
+        return _latest_attempts_per_question(counted), len(sids)
+
+    lat_a, size_a = _class_latest(class_a_id)
+    lat_b, size_b = _class_latest(class_b_id)
+    qids_a = {r["question_id"] for r in lat_a}
+    qids_b = {r["question_id"] for r in lat_b}
+    common_qids = qids_a & qids_b
+
+    def _agg_kp(rows: List[Dict[str, Any]], filter_qids: Optional[set] = None) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            if filter_qids is not None and r["question_id"] not in filter_qids:
+                continue
+            kp_key = r.get("knowledge_point_id") or r.get("knowledge_point_name") or "未标注知识点"
+            kp_name = r.get("knowledge_point_name") or "未标注知识点"
+            slot = out.setdefault(kp_key, {
+                "knowledge_point_id": r.get("knowledge_point_id"),
+                "knowledge_point": kp_name,
+                "score": 0.0, "full_score": 0.0, "valid_count": 0, "items": set(),
+            })
+            slot["score"] += float(r["_score"] or 0.0)
+            slot["full_score"] += float(r["_full_score"] or 1.0)
+            slot["valid_count"] += 1
+            slot["items"].add(r["question_id"])
+        return out
+
+    all_a, all_b = _agg_kp(lat_a), _agg_kp(lat_b)
+    com_a, com_b = _agg_kp(lat_a, common_qids), _agg_kp(lat_b, common_qids)
+    all_keys = sorted(set(all_a.keys()) | set(all_b.keys()))
+
+    def _cell(slot_all: Optional[Dict[str, Any]], slot_com: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not slot_all:
+            return {"rate": None, "status": "本次未测", "valid_attempts": 0,
+                    "score": 0.0, "max_score": 0.0, "common": None}
+        st = _status_label_for_kp(slot_all["valid_count"], slot_all["score"], slot_all["full_score"])
+        rate = round(slot_all["score"] / slot_all["full_score"], 4) if slot_all["full_score"] > 0 else None
+        common = None
+        if slot_com and slot_com["full_score"] > 0:
+            common = {
+                "rate": round(slot_com["score"] / slot_com["full_score"], 4),
+                "score": round(slot_com["score"], 4),
+                "full": round(slot_com["full_score"], 4),
+                "events": slot_com["valid_count"],
+                "items": len(slot_com["items"]),
+            }
+        return {
+            "rate": rate,
+            "status": st,
+            "valid_attempts": slot_all["valid_count"],
+            "score": round(slot_all["score"], 4),
+            "max_score": round(slot_all["full_score"], 4),
+            "common": common,
+        }
+
+    rows = []
+    for k in all_keys:
+        name = (all_a.get(k) or all_b.get(k) or {}).get("knowledge_point") or k
+        kp_id = (all_a.get(k) or all_b.get(k) or {}).get("knowledge_point_id")
+        rows.append({
+            "id": kp_id or k,
+            "name": name,
+            "cells": {
+                class_a_id: _cell(all_a.get(k), com_a.get(k)),
+                class_b_id: _cell(all_b.get(k), com_b.get(k)),
+            },
+        })
+
+    return {
+        "course_id": course_id,
+        "scope": "common" if scope == "common" else "all",
+        "range": rng,
+        "class_a": {"id": class_a_id, "name": ka["name"], "student_count": size_a},
+        "class_b": {"id": class_b_id, "name": kb["name"], "student_count": size_b},
+        "common_question_count": len(common_qids),
+        "rows": rows,
+        "sources": [DATA_SOURCE_QUIZ],
+    }
+
+
+def student_profile_detail(user_id: str, class_id: str, student_id: str,
+                           days: int = 30,
+                           assignment_id: Optional[str] = None) -> Dict[str, Any]:
+    """四分区真实数据个人学情档案（严格分离正式作业成绩与现场练习记录）。"""
+    from services import auth_service, learning_data, learning_service, teacher_grading
+    klass = access.require_class_teacher(user_id, class_id)
+    teacher_grading._require_student_in_class(class_id, student_id)
+    course = td.get_course(klass["course_id"]) or {}
+    subject_id = course.get("subject_id") or ""
+    rng = _range(days, None, None)
+
+    try:
+        u = auth_service.get_user(student_id) or {}
+        dname = u.get("display_name") or u.get("username") or student_id
+    except Exception:
+        dname = student_id
+
+    a_scope = (
+        _assignment_scope_context(class_id, [student_id], assignment_id)
+        if assignment_id else None
+    )
+    raw = _enrich_attempts(_load_attempt_rows([student_id], subject_id, rng=rng, assignment_scope=a_scope))
+    latest_all = _latest_attempts_per_question(raw)
+    counted_statuses = set(learning_data.COUNTED_GRADE_STATUSES)
+
+    # 1) 分区一：当前范围知识点表现 + 可直达原答卷的发现列表
+    kp_map: Dict[str, Dict[str, Any]] = {}
+    findings: List[Dict[str, Any]] = []
+    earned_total, full_total, pending_total = 0.0, 0.0, 0
+    for r in latest_all:
+        kp_key = r.get("knowledge_point_id") or r.get("knowledge_point_name") or "未标注知识点"
+        slot = kp_map.setdefault(kp_key, {
+            "knowledge_point_id": r.get("knowledge_point_id"),
+            "knowledge_point": r.get("knowledge_point_name") or "未标注知识点",
+            "earned_score": 0.0, "full_score": 0.0,
+            "valid_count": 0, "zero_count": 0, "pending_count": 0,
+            "attempts": [],
+        })
+        st = r["_result_status"]
+        if st in (learning_data.RESULT_VALID_SCORE, learning_data.RESULT_VALID_ZERO):
+            slot["valid_count"] += 1
+            slot["earned_score"] += float(r["_score"] or 0.0)
+            slot["full_score"] += float(r["_full_score"] or 1.0)
+            earned_total += float(r["_score"] or 0.0)
+            full_total += float(r["_full_score"] or 1.0)
+            if st == learning_data.RESULT_VALID_ZERO:
+                slot["zero_count"] += 1
+            if (r["_score"] or 0.0) < (r["_full_score"] or 1.0):
+                findings.append({
+                    "attempt_id": r["id"],
+                    "question_id": r["question_id"],
+                    "knowledge_point": slot["knowledge_point"],
+                    "score": r["_score"],
+                    "full_score": r["_full_score"],
+                    "result_status": st,
+                    "has_steps": bool(r.get("student_steps_json")),
+                    "created_at": r.get("created_at"),
+                })
+        else:
+            slot["pending_count"] += 1
+            pending_total += 1
+        slot["attempts"].append(r["id"])
+
+    kp_rows = []
+    for slot in kp_map.values():
+        fs = slot["full_score"]
+        es = slot["earned_score"]
+        rate = round(es / fs, 4) if fs > 0 else None
+        if slot["valid_count"] == 0:
+            status = "待评分" if slot["pending_count"] > 0 else "无记录"
+        elif es <= 0:
+            status = "真实零分"
+        elif es < fs:
+            status = "部分失分"
+        else:
+            status = "满分掌握"
+        kp_rows.append({
+            "knowledge_point_id": slot["knowledge_point_id"],
+            "knowledge_point": slot["knowledge_point"],
+            "earned_score": round(es, 4),
+            "full_score": round(fs, 4),
+            "score_rate": rate,
+            "valid_count": slot["valid_count"],
+            "zero_count": slot["zero_count"],
+            "pending_count": slot["pending_count"],
+            "status": status,
+            "first_attempt_id": slot["attempts"][0] if slot["attempts"] else None,
+        })
+    kp_rows.sort(key=lambda x: (x["score_rate"] is None, x["score_rate"] if x["score_rate"] is not None else 9, x["knowledge_point"]))
+
+    # 2) 分区二：历次正式作业成绩（诚实标注不同作业范围不直接宣称进退步）
+    class_members = [m["user_id"] for m in td.list_members(class_id, status="active")]
+    assigns = [a for a in td.list_assignments(class_id=class_id)
+               if a.get("status") in ("published", "closed")]
+    history: List[Dict[str, Any]] = []
+    qmap = td.assignment_questions_map([a["id"] for a in assigns]) if assigns else {}
+    for a in assigns:
+        qids = qmap.get(a["id"], [])
+        if not qids:
+            continue
+        tmap_all = learning_service.find_teacher_tasks_multi(class_members, [a["id"]])
+        all_tids = [t["id"] for ts in tmap_all.values() for t in ts]
+        arows = _enrich_attempts(_load_attempt_rows(
+            class_members, subject_id,
+            assignment_scope={"assignment": a, "question_ids": qids, "task_ids": all_tids}))
+        lat_cls = _latest_attempts_per_question(
+            [r for r in arows if r.get("grade_status") in counted_statuses and r.get("is_correct") is not None])
+        lat_stu = _latest_attempts_per_question([r for r in arows if r["user_id"] == student_id])
+        stu_pack = _score_summary_and_bands([student_id], lat_stu, expected_qids=qids)["score_summary"]
+        cls_pack = _score_summary_and_bands(class_members, lat_cls, expected_qids=qids)["score_summary"]
+        history.append({
+            "assignment_id": a["id"],
+            "title": a["title"],
+            "purpose": a.get("purpose") or "regular",
+            "date": str(a.get("published_at") or a.get("created_at") or "")[:10],
+            "question_count": len(qids),
+            "student_score": stu_pack["earned_score"],
+            "student_full": stu_pack["full_score"],
+            "student_rate": stu_pack["score_rate"],
+            "unanswered_count": stu_pack["unanswered_count"],
+            "pending_count": stu_pack["pending_count"],
+            "class_rate": cls_pack["score_rate"],
+            "knowledge_points": a.get("knowledge_points") or [],
+        })
+
+    # 3) 分区三：下一步建议（基于真实证据，数据不足如实说明）
+    next_actions: List[str] = []
+    weak_names = [k["knowledge_point"] for k in kp_rows if k["status"] in ("真实零分", "部分失分")][:3]
+    if weak_names:
+        next_actions.append(f"优先回看失分知识点：{'、'.join(weak_names)}，点开原答卷核对步骤分歧。")
+    if pending_total > 0:
+        next_actions.append(f"有 {pending_total} 条作答处于「待评分/待自评」，请教师完成复核或改判。")
+    if not kp_rows:
+        next_actions.append("当前范围内暂无有效作答记录，建议先安排一次课堂测验或现场补测（不按 0 分处理）。")
+    elif len({h["assignment_id"] for h in history}) > 1:
+        next_actions.append("不同作业/测验覆盖题目范围可能不同，历次记录仅作各自范围内参考，不直接得出进退步结论。")
+
+    # 4) 分区四：练习记录（现场补测记录，明确与正式成绩分离）
+    practice_records = td.list_live_pretest_records(class_id, student_id=student_id, limit=50)
+
+    return {
+        "class": {"id": class_id, "name": klass["name"]},
+        "course": {"id": course.get("id"), "title": course.get("title"), "subject_id": subject_id},
+        "student": {"user_id": student_id, "display_name": dname},
+        "range": rng,
+        "assignment_id": assignment_id,
+        "summary": {
+            "earned_score": round(earned_total, 4),
+            "full_score": round(full_total, 4),
+            "score_rate": round(earned_total / full_total, 4) if full_total > 0 else None,
+            "pending_count": pending_total,
+            "finding_count": len(findings),
+            "practice_count": len(practice_records),
+            "separation_note": "练习记录（现场补测/同类题）与正式作业成绩严格分离，不写回正式成绩。",
+        },
+        "knowledge_points": kp_rows,
+        "findings": findings[:20],
+        "history": history,
+        "next_actions": next_actions,
+        "practice_records": practice_records,
+        "sources": [DATA_SOURCE_QUIZ, "live_pretest_records（现场补测记录，独立于正式成绩）"],
+    }
+
+
+__all__ = [
+    "class_overview",
+    "knowledge_point_detail",
+    "explain_with_ai",
+    "teacher_dashboard",
+    "question_wrong_students",
+    "compare_classes",
+    "student_profile_detail",
+]

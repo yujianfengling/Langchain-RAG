@@ -9,9 +9,10 @@ import {
 } from '@ant-design/icons';
 import type { EChartsOption } from 'echarts';
 import {
-  ClassAnalytics, ExplainResult, KnowledgePointDetail, KnowledgePointStat, OptionDistributionItem,
-  StudentTierRow, TeacherClass, WrongQuestionStat, describeTeacherError, explainClassAnalytics,
-  getClassAnalytics, getKnowledgePointDetail, isForbiddenError, listClasses,
+  ClassAnalytics, ClassCompareResult, ExplainResult, KnowledgePointDetail, KnowledgePointStat,
+  OptionDistributionItem, QuestionStudentsResult, StudentTierRow, TeacherClass, WrongQuestionStat,
+  compareClasses, describeTeacherError, explainClassAnalytics, getClassAnalytics,
+  getKnowledgePointDetail, getQuestionStudents, isForbiddenError, listClasses,
 } from '../../api/teacher';
 import {
   EmptyBlock, ErrorAlert, LoadingBlock, PermissionAlert, SourceTag, formatTime,
@@ -19,6 +20,9 @@ import {
 } from './common';
 import EChart from '../EChart';
 import StudentAttemptsDrawer from './StudentAttemptsDrawer';
+import BarCompare from './fusion/BarCompare';
+import ClassRanking from './fusion/ClassRanking';
+import StudentProfileDrawer from './fusion/StudentProfileDrawer';
 import type { KnowledgeGraphAction } from '../KnowledgeGraph';
 
 const KnowledgeGraph = React.lazy(() => import('../KnowledgeGraph'));
@@ -30,8 +34,12 @@ export interface AnalyticsPanelProps {
   courseTitle?: string;
   subjectId?: string;
   focusClassId?: string;
+  focusAssignmentId?: string;
+  focusDays?: number;
   focusKnowledgePointId?: string;
   onBack?: () => void;
+  onContextChange?: (ctx: { classId?: string; assignmentId?: string; days?: number }) => void;
+  onOpenReviewPlan?: (draft: { classId?: string; assignmentId?: string; knowledgePoints?: string[] }) => void;
   onCreateRemedialAssignment?: (draft: {
     classId?: string;
     knowledgePoints: string[];
@@ -145,12 +153,13 @@ function buildMarkdownReport(data: ClassAnalytics): string {
 
 /** 班级学情分析：一句话结论 / 班级知识图谱热力 / 风险四象限 / 趋势双轴图 / 错因与选项分布 / 学生分层 / 一键补练与教案 */
 const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
-  courseId, courseTitle, subjectId, focusClassId, focusKnowledgePointId,
-  onBack, onCreateRemedialAssignment, onCreateRemedialLessonPlan,
+  courseId, courseTitle, subjectId, focusClassId, focusAssignmentId, focusDays, focusKnowledgePointId,
+  onBack, onContextChange, onOpenReviewPlan, onCreateRemedialAssignment, onCreateRemedialLessonPlan,
 }) => {
   const [classes, setClasses] = useState<TeacherClass[]>([]);
   const [classId, setClassId] = useState<string | undefined>(focusClassId);
-  const [days, setDays] = useState(30);
+  const [assignmentId, setAssignmentId] = useState<string | undefined>(focusAssignmentId);
+  const [days, setDays] = useState(focusDays && [7, 30, 90].includes(focusDays) ? focusDays : 30);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,6 +171,18 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
 
   const [tierFilter, setTierFilter] = useState<string>('all');
   const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string } | null>(null);
+  const [profileFor, setProfileFor] = useState<{ id: string; name: string } | null>(null);
+
+  // 两班对比（全部有效 vs 仅共同题）
+  const [compareClassBId, setCompareClassBId] = useState<string | undefined>();
+  const [compareScope, setCompareScope] = useState<'all' | 'common'>('all');
+  const [compareData, setCompareData] = useState<ClassCompareResult | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+
+  // 题目 → 学生下钻
+  const [qStudentsOpen, setQStudentsOpen] = useState(false);
+  const [qStudentsLoading, setQStudentsLoading] = useState(false);
+  const [qStudents, setQStudents] = useState<QuestionStudentsResult | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -182,14 +203,14 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
     }
   }, [courseId]);
 
-  const load = useCallback(async (cid?: string, d: number = days) => {
+  const load = useCallback(async (cid?: string, d: number = days, aid?: string) => {
     if (!cid) { setData(null); return; }
     setLoading(true);
     setError(null);
     setForbidden(null);
     setExplain(null);
     try {
-      const res = await getClassAnalytics(cid, d);
+      const res = await getClassAnalytics(cid, d, aid);
       setData(res?.data || null);
     } catch (e) {
       const f = describeTeacherError(e, '加载学情失败');
@@ -200,6 +221,39 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
       setLoading(false);
     }
   }, [days]);
+
+  const loadCompare = useCallback(async () => {
+    if (!classId || !compareClassBId || compareClassBId === classId) {
+      setCompareData(null);
+      return;
+    }
+    setCompareLoading(true);
+    try {
+      // 两班对比按课程时间范围聚合（单次作业仅绑定单个班级，不把 classA 的 assignmentId 传给 classB 引发 403）
+      const res = await compareClasses(courseId, classId, compareClassBId, compareScope, days);
+      setCompareData(res?.data || null);
+    } catch (e) {
+      setCompareData(null);
+      message.error(describeTeacherError(e, '加载两班对比失败').message);
+    } finally {
+      setCompareLoading(false);
+    }
+  }, [courseId, classId, compareClassBId, compareScope, days]);
+
+  const openQuestionStudents = useCallback(async (questionId: string) => {
+    if (!classId) return;
+    setQStudentsOpen(true);
+    setQStudentsLoading(true);
+    setQStudents(null);
+    try {
+      const res = await getQuestionStudents(classId, questionId, days, assignmentId);
+      setQStudents(res?.data || null);
+    } catch (e) {
+      message.error(describeTeacherError(e, '加载题目作答学生失败').message);
+    } finally {
+      setQStudentsLoading(false);
+    }
+  }, [classId, days, assignmentId]);
 
   const openDetail = useCallback(async (kpId: string) => {
     if (!classId) return;
@@ -219,7 +273,19 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   }, [classId, days]);
 
   useEffect(() => { loadClasses(); }, [loadClasses]);
-  useEffect(() => { load(classId, days); }, [classId, days, load]);
+  useEffect(() => { load(classId, days, assignmentId); }, [classId, days, assignmentId, load]);
+  useEffect(() => {
+    if (classes.length >= 2 && classId) {
+      const other = classes.find((c) => c.id !== classId);
+      setCompareClassBId((prev) => (prev && prev !== classId && classes.some((c) => c.id === prev) ? prev : other?.id));
+    } else {
+      setCompareClassBId(undefined);
+    }
+  }, [classes, classId]);
+  useEffect(() => { void loadCompare(); }, [loadCompare]);
+  useEffect(() => {
+    onContextChange?.({ classId, assignmentId, days });
+  }, [classId, assignmentId, days, onContextChange]);
   useEffect(() => {
     if (classId && focusKnowledgePointId) openDetail(focusKnowledgePointId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -388,6 +454,44 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
     };
   }, [data?.error_causes]);
 
+  // ECharts 4：得分率分段人数分布（仅含有效得分/零分记录）
+  const scoreBandOption = useMemo<EChartsOption>(() => {
+    const bands = data?.score_bands || [];
+    return {
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      grid: { left: 40, right: 16, top: 24, bottom: 28 },
+      xAxis: { type: 'category', data: bands.map((b) => b.band) },
+      yAxis: { type: 'value', name: '人数', minInterval: 1 },
+      series: [{
+        type: 'bar',
+        barMaxWidth: 32,
+        data: bands.map((b) => b.count),
+        itemStyle: { color: '#2563eb', borderRadius: [4, 4, 0, 0] },
+        label: { show: true, position: 'top', fontSize: 12 },
+      }],
+    };
+  }, [data?.score_bands]);
+
+  // ECharts 5：历次作业得分率走势
+  const assignmentTrendOption = useMemo<EChartsOption>(() => {
+    const rows = data?.assignment_trends || [];
+    return {
+      tooltip: { trigger: 'axis' },
+      grid: { left: 44, right: 20, top: 24, bottom: 38 },
+      xAxis: { type: 'category', data: rows.map((r) => r.title.slice(0, 8)), axisLabel: { fontSize: 11 } },
+      yAxis: { type: 'value', name: '得分率%', min: 0, max: 100, axisLabel: { formatter: '{value}%' } },
+      series: [{
+        name: '作业得分率%',
+        type: 'line',
+        smooth: true,
+        symbolSize: 8,
+        itemStyle: { color: '#0d9488' },
+        lineStyle: { width: 2.5, color: '#0d9488' },
+        data: rows.map((r) => (r.score_rate == null ? null : Math.round(r.score_rate * 100))),
+      }],
+    };
+  }, [data?.assignment_trends]);
+
   const filteredTierStudents = useMemo<StudentTierRow[]>(() => {
     const list = data?.student_tiers?.students || [];
     if (tierFilter === 'all') return list;
@@ -410,19 +514,32 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         <Space wrap>
           <Select
             size="small"
-            style={{ width: 200 }}
+            style={{ width: 170 }}
             placeholder={classes.length ? '选择班级' : '该课程还没有班级'}
             value={classId}
-            onChange={(v) => setClassId(v)}
+            onChange={(v) => { setClassId(v); setAssignmentId(undefined); }}
             options={classOptions}
             disabled={classes.length === 0}
+          />
+          <Select
+            size="small"
+            allowClear
+            style={{ width: 200 }}
+            placeholder="全部时段（可筛单次作业）"
+            value={assignmentId}
+            onChange={(v) => setAssignmentId(v || undefined)}
+            options={(data?.assignment_list || []).map((a) => ({
+              value: a.id,
+              label: `${a.title}${a.purpose === 'remedial' ? ' [补弱]' : ''}`,
+            }))}
+            disabled={!classId}
           />
           <Radio.Group size="small" value={days} onChange={(e) => setDays(e.target.value as number)}>
             {DAY_OPTIONS.map((o) => (
               <Radio.Button key={o.value} value={o.value}>{o.label}</Radio.Button>
             ))}
           </Radio.Group>
-          <Button size="small" icon={<ReloadOutlined />} onClick={() => load(classId, days)} loading={loading}>
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => load(classId, days, assignmentId)} loading={loading}>
             刷新
           </Button>
           <Button size="small" icon={<DownloadOutlined />} disabled={!data} onClick={handleExportReport}>
@@ -470,6 +587,14 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                 </Space>
                 {enough && weakKpNames.length > 0 && (
                   <Space size={6} wrap>
+                    {onOpenReviewPlan && (
+                      <Button
+                        size="small"
+                        onClick={() => onOpenReviewPlan({ classId, assignmentId, knowledgePoints: weakKpNames })}
+                      >
+                        生成讲评方案
+                      </Button>
+                    )}
                     {onCreateRemedialAssignment && (
                       <Button
                         size="small"
@@ -509,6 +634,104 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
               />
             </Space>
           </Card>
+
+          {/* 五状态汇总与合并口径得分率（缺记录/待评分/未作答绝不按 0 分计） */}
+          {data.score_summary && (
+            <Card
+              size="small"
+              style={{ marginBottom: 12 }}
+              title="合并口径得分率与五状态统计"
+              extra={<Text type="secondary" style={{ fontSize: 12 }}>得分和 ÷ 满分和</Text>}
+            >
+              <div className="tf-status-strip">
+                <Tag color="blue">
+                  得分率：{data.score_summary.score_rate == null
+                    ? '暂无有效得分'
+                    : `${(data.score_summary.score_rate * 100).toFixed(1)}% (${data.score_summary.earned_score}/${data.score_summary.full_score})`}
+                </Tag>
+                <Tag color="success">有效得分：{data.score_summary.valid_score_count}</Tag>
+                <Tag color="error">有效零分：{data.score_summary.valid_zero_count}</Tag>
+                <Tag color="processing">待评分：{data.score_summary.pending_count}</Tag>
+                <Tag>未作答：{data.score_summary.unanswered_count}</Tag>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  待评分/未作答/本次未测绝不按 0 分处理
+                </Text>
+              </div>
+            </Card>
+          )}
+
+          {/* 得分率分布与历次作业走势 */}
+          {((data.score_bands || []).some((b) => b.count > 0) || (data.assignment_trends || []).length > 0) && (
+            <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
+              <Col xs={24} lg={12}>
+                <Card size="small" title="学生得分率分段分布">
+                  {(data.score_bands || []).some((b) => b.count > 0)
+                    ? <EChart option={scoreBandOption} height={220} ariaLabel="学生得分率分段分布柱状图" />
+                    : <EmptyBlock description="暂无有效得分记录" />}
+                </Card>
+              </Col>
+              <Col xs={24} lg={12}>
+                <Card size="small" title="历次作业得分率趋势">
+                  {(data.assignment_trends || []).length > 0
+                    ? <EChart option={assignmentTrendOption} height={220} ariaLabel="历次作业得分率走势图" />
+                    : <EmptyBlock description="发布作业后自动展示跨次走势" />}
+                </Card>
+              </Col>
+            </Row>
+          )}
+
+          {/* 同课程两班对比（全部有效作答 vs 仅共同题口径） */}
+          {classes.length >= 2 && (
+            <Card
+              size="small"
+              style={{ marginBottom: 12 }}
+              title="两班知识点对比"
+              extra={
+                <Space size={8} wrap>
+                  <Select
+                    size="small"
+                    style={{ width: 150 }}
+                    value={compareClassBId}
+                    onChange={(v) => setCompareClassBId(v)}
+                    options={classes.filter((c) => c.id !== classId).map((c) => ({ value: c.id, label: `对照：${c.name}` }))}
+                  />
+                  <Segmented
+                    size="small"
+                    value={compareScope}
+                    onChange={(v) => setCompareScope(v as 'all' | 'common')}
+                    options={[
+                      { label: '全部有效作答', value: 'all' },
+                      { label: '仅共同题', value: 'common' },
+                    ]}
+                  />
+                </Space>
+              }
+            >
+              {compareLoading ? <LoadingBlock tip="正在计算两班对比…" /> : compareData ? (
+                <>
+                  {compareScope === 'common' && (
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 8 }}
+                      message={`当前两班共同有效作答题目：${compareData.common_question_count} 题`}
+                    />
+                  )}
+                  <BarCompare
+                    rows={compareData.rows}
+                    classAId={compareData.class_a.id}
+                    classBId={compareData.class_b.id}
+                    classAName={compareData.class_a.name}
+                    classBName={compareData.class_b.name}
+                    scope={compareScope}
+                    onSelectKp={(kpId) => { if (kpId) void openDetail(kpId); }}
+                  />
+                </>
+              ) : (
+                <EmptyBlock description="请选择对照班级查看横向对比" />
+              )}
+            </Card>
+          )}
 
           {/* 参与与完成：事实性数字 */}
           <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
@@ -706,6 +929,18 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
             </Col>
           </Row>
 
+          {/* 学生得分率排名（并列同名次，无记录不按 0 分） */}
+          {(data.ranking || []).length > 0 && (
+            <div style={{ marginBottom: 12 }}>
+              <ClassRanking
+                rows={data.ranking || []}
+                className={data.class_name}
+                onOpenProfile={(id, name) => setProfileFor({ id, name })}
+                onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+              />
+            </div>
+          )}
+
           {/* 知识点作答明细表 */}
           <Card
             size="small"
@@ -790,7 +1025,13 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                 size="small"
                 dataSource={data.wrong_questions || []}
                 renderItem={(w: WrongQuestionStat) => (
-                  <List.Item>
+                  <List.Item
+                    actions={[
+                      <Button key="students" size="small" type="link" onClick={() => void openQuestionStudents(w.question_id)}>
+                        查看作答学生
+                      </Button>,
+                    ]}
+                  >
                     <div style={{ width: '100%' }}>
                       <Space size={8} wrap style={{ marginBottom: 4 }}>
                         <Tag color={questionTypeColor(w.question_type || w.type)}>
@@ -970,7 +1211,13 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                 size="small"
                 dataSource={detail.questions}
                 renderItem={(q) => (
-                  <List.Item>
+                  <List.Item
+                    actions={[
+                      <Button key="students" size="small" type="link" onClick={() => void openQuestionStudents(q.question_id)}>
+                        查看学生答卷
+                      </Button>,
+                    ]}
+                  >
                     <div style={{ width: '100%' }}>
                       <Text type="secondary" style={{ fontSize: 12 }}>
                         作答 {q.attempt_count} 次 · 错 {q.wrong_count} 次
@@ -1005,12 +1252,83 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         )}
       </Modal>
 
+      <Modal
+        title={`题目作答学生明细${qStudents?.knowledge_point_name ? ` · ${qStudents.knowledge_point_name}` : ''}`}
+        open={qStudentsOpen}
+        onCancel={() => setQStudentsOpen(false)}
+        footer={null}
+        width={820}
+      >
+        {qStudentsLoading ? <LoadingBlock tip="正在加载学生答卷状态…" /> : !qStudents ? (
+          <Empty description="暂无数据" />
+        ) : (
+          <>
+            <Paragraph>{qStudents.stem || qStudents.question_id}</Paragraph>
+            <Table
+              rowKey="user_id"
+              size="small"
+              pagination={false}
+              dataSource={qStudents.students}
+              columns={[
+                { title: '学生', dataIndex: 'display_name', width: 130 },
+                {
+                  title: '状态',
+                  width: 110,
+                  render: (_: unknown, r) => (
+                    <Tag color={
+                      r.result_status === 'valid_zero' ? 'error'
+                        : r.result_status === 'valid_score' ? 'success'
+                          : r.result_status === 'pending_grade' ? 'processing' : 'default'
+                    }>
+                      {r.result_status_label}
+                    </Tag>
+                  ),
+                },
+                {
+                  title: '得分 / 满分',
+                  width: 110,
+                  render: (_: unknown, r) => (r.score == null ? '—' : `${r.score} / ${r.full_score}`),
+                },
+                { title: '学生答案', dataIndex: 'user_answer', render: (v: string | null) => v || '—' },
+                {
+                  title: '操作',
+                  width: 180,
+                  render: (_: unknown, r) => (
+                    <Space size={0}>
+                      <Button size="small" type="link" onClick={() => setProfileFor({ id: r.user_id, name: r.display_name })}>
+                        学情档案
+                      </Button>
+                      {r.attempt_id && (
+                        <Button size="small" type="link" onClick={() => setAttemptsFor({ id: r.user_id, name: r.display_name })}>
+                          步骤 diff / 改判
+                        </Button>
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </>
+        )}
+      </Modal>
+
+      <StudentProfileDrawer
+        open={!!profileFor}
+        classId={classId || ''}
+        studentId={profileFor?.id || ''}
+        studentName={profileFor?.name}
+        days={days}
+        assignmentId={assignmentId}
+        onClose={() => setProfileFor(null)}
+        onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+      />
+
       <StudentAttemptsDrawer
         open={!!attemptsFor}
         studentId={attemptsFor?.id || ''}
         studentName={attemptsFor?.name}
         onClose={() => setAttemptsFor(null)}
-        onRegraded={() => load(classId, days)}
+        onRegraded={() => load(classId, days, assignmentId)}
       />
     </div>
   );

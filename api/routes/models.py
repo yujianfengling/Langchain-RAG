@@ -2,7 +2,6 @@
 # 模型管理接口路由
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
 
 from api.schemas.response_schema import SuccessResponse
 from services.model_service import (
@@ -99,53 +98,3 @@ async def get_available_models_info():
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取可用模型信息失败: {str(e)}")
-
-
-class SwitchModelRequest(BaseModel):
-    model: str
-
-
-@router.post("/models/switch")
-async def switch_model_provider(request: SwitchModelRequest):
-    """
-    切换模型提供商
-    
-    请求体:
-        {"model": "deepseek"}
-
-    说明：仅影响本次调用方的后续请求（由各请求的 model 参数决定），
-    不改动后端默认文本模型（默认 DeepSeek，见 config/models.DEFAULT_MODEL）
-    
-    返回:
-        {"success": true, "message": "模型切换成功"}
-    """
-    try:
-        # 验证模型是否支持
-        if request.model not in MODEL_PROVIDERS:
-            raise HTTPException(
-                status_code=400, 
-                detail=f"不支持的模型: {request.model}，支持的模型: {list(MODEL_PROVIDERS.keys())}"
-            )
-        
-        # 获取模型配置
-        config = get_model_config(request.model)
-        api_key = get_model_api_key(request.model)
-
-        display = config.get("name", request.model)
-        # 文案诚实化（2026-10-02）：本接口**不改动后端默认模型**，只校验该提供方
-        # 是否已配置可用。此前返回"模型切换成功"，而实际上什么都没切
-        # （前端选择器刷新后仍显示旧模型），属于会误导人的说法。
-        return SuccessResponse(
-            data={
-                "model": request.model,
-                "display_name": display,
-                "has_api_key": bool(api_key),
-                "applied_to_default": False,
-                "message": f"已选择 {display}（不改动后端默认模型）",
-            },
-            message=f"已选择 {display}（不改动后端默认模型）",
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"切换模型失败: {str(e)}")

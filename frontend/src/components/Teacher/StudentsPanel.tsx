@@ -13,6 +13,7 @@ import {
 } from '../../api/teacher';
 import { ErrorAlert, formatTime } from './common';
 import StudentAttemptsDrawer from './StudentAttemptsDrawer';
+import StudentProfileDrawer from './fusion/StudentProfileDrawer';
 
 const { Text, Title } = Typography;
 
@@ -53,8 +54,9 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
   const [detail, setDetail] = useState<StudentOverview | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  // 作答明细 / 教师改判（2026-10-04）：教师此前看不到单个学生的逐题作答，也无法改判
+  // 作答明细 / 教师改判（2026-10-04）+ 四分区个人档案（融合扩展 2026-12-20）
   const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string } | null>(null);
+  const [profileFor, setProfileFor] = useState<{ id: string; name: string; classId: string } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -141,6 +143,19 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
           >
             查看画像
           </Button>
+          {r.class_id && (
+            <Button
+              type="link"
+              size="small"
+              onClick={() => setProfileFor({
+                id: r.user_id,
+                name: r.display_name || r.username || r.user_id,
+                classId: r.class_id!,
+              })}
+            >
+              学情档案
+            </Button>
+          )}
           <Button
             type="link"
             size="small"
@@ -313,6 +328,15 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
         studentName={attemptsFor?.name}
         onClose={() => setAttemptsFor(null)}
         onRegraded={load}
+      />
+
+      <StudentProfileDrawer
+        open={!!profileFor}
+        classId={profileFor?.classId || ''}
+        studentId={profileFor?.id || ''}
+        studentName={profileFor?.name}
+        onClose={() => setProfileFor(null)}
+        onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
       />
     </div>
   );

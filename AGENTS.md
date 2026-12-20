@@ -385,3 +385,17 @@ curl -s http://localhost:8000/health/ready
 ### 索引兼容
 - 本轮不重建旧索引：只影响新导入；旧 chunk 的 `contextual_version=1` 照常检索，
   查询侧按 `meta.json` 选编码器的逻辑不变。
+
+---
+
+## 13. 教师端 × 学生端融合约定（2026-12-20）
+
+- **单一口径**：班级/作业/排名/两班共同题对比/四分区学生档案全部统一在 `services/class_analytics.py`，严格沿用 `source_task_id` 归属（`learning_tasks.assignment_id`）。
+- **加法扩展**：`quiz_questions` 新增 `full_score`/`scoring_points_json`/`reference_steps_json`/`textbook_source_json`/`hints_json`；`quiz_attempts` 新增 `score`/`full_score`/`scoring_detail_json`/`student_steps_json`/`result_status`；新增 `attempt_scoring_points`、`review_plans`、`live_pretest_records`。旧库经 `ensure_columns` / `_ensure_assignment_columns` 幂等升级，不删改旧列语义。
+- **五状态与诚实口径**：`valid_score`/`valid_zero`/`pending_grade`/`unanswered`/`not_in_scope` 严格区分；待评分/未作答/本次未测绝不按 0 分处理；合并得分率 = 得分和 ÷ 满分和。
+- **正式成绩与练习记录分离**：现场补测记录写入 `teaching.db: live_pretest_records`，绝不写回 `quiz_attempts`，也不依赖浏览器 `localStorage`。
+- **讲评方案闭环**：`services/review_plan_service.py` 生成并落库三段论方案，发布为补弱作业后置 `assignments.source_review_plan_id` 与 `purpose='remedial'`，经 `assignment_service.publish` 物化至学生 `learning_tasks`。
+- **答案隔离**：`quiz_service.to_public()` 绝不下发 `reference_answer`/`explanation`/`correct_option_id`/`reference_steps`（仅返回 `has_reference_steps`、`scoring_point_labels`、`hints`、`full_score`）。
+- **受限算法与样式隔离**：`frontend/src/components/Teacher/fusion/expr.ts` 仅支持线性整式，超出范围诚实返回 `manual`（待人工核对）；样式统一以 `.tf-` 前缀作用域隔离于 `teacherFusion.css`，不影响学生端。
+- **已清理死代码**：`ChatBox/`（3 文件）、`CoursePrepPanel.tsx`、`CollapsiblePanel/`、`UserProfileDashboard/`、`POST /api/models/switch`。
+

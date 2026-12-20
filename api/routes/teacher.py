@@ -405,6 +405,57 @@ async def student_attempts(class_id: str, student_id: str,
 class RegradeRequest(BaseModel):
     is_correct: bool
     reason: str = Field(..., description="改判理由（必填，会随记录保留）")
+    # 融合扩展（可选，向后兼容）：部分得分与评分点明细
+    score: Optional[float] = None
+    scoring_detail: Optional[List[dict]] = None
+
+
+class StructuredQuestionCreateRequest(BaseModel):
+    knowledge_point: str
+    type: str = "short_answer"
+    question: str
+    options: Optional[List[str]] = None
+    answer: str = ""
+    explanation: str = ""
+    full_score: float = 1.0
+    scoring_points: Optional[List[dict]] = None
+    reference_steps: Optional[List[str]] = None
+    hints: Optional[List[str]] = None
+    textbook_source: Optional[dict] = None
+
+
+class ReviewPlanGenerateRequest(BaseModel):
+    assignment_id: Optional[str] = None
+    knowledge_points: Optional[List[str]] = None
+    strategy: str = "common"
+    budget: int = 3
+    days: int = 30
+    include_live_evidence: bool = True
+    persist: bool = True
+
+
+class ReviewPlanPublishRequest(BaseModel):
+    title: Optional[str] = None
+    due_date: Optional[str] = None
+    estimated_minutes: int = 20
+    include_deferred: bool = False
+
+
+class LivePretestCreateRequest(BaseModel):
+    student_id: str
+    judge_kind: str
+    assignment_id: Optional[str] = None
+    knowledge_point_id: Optional[str] = None
+    knowledge_point_name: Optional[str] = None
+    question_id: Optional[str] = None
+    original_question_id: Optional[str] = None
+    original_attempt_id: Optional[str] = None
+    intermediate_expr: str = ""
+    combined_expr: str = ""
+    final_expr: str = ""
+    diffs: Optional[List[str]] = None
+    supports: str = ""
+    follow_up: str = ""
 
 
 @router.post("/teacher/classes/{class_id}/attempts/{attempt_id}/regrade")
@@ -420,7 +471,8 @@ async def regrade_attempt(class_id: str, attempt_id: str, request: RegradeReques
     try:
         return SuccessResponse(
             data=teacher_grading.regrade_attempt(
-                user_id, class_id, attempt_id, request.is_correct, request.reason),
+                user_id, class_id, attempt_id, request.is_correct, request.reason,
+                score=request.score, scoring_detail=request.scoring_detail),
             message="改判成功")
     except TeachingError as e:
         return _err(e)
@@ -452,7 +504,8 @@ async def regrade_attempt_for_teacher(attempt_id: str, request: RegradeRequest,
     try:
         return SuccessResponse(
             data=teacher_grading.regrade_attempt_for_teacher(
-                user_id, attempt_id, request.is_correct, request.reason),
+                user_id, attempt_id, request.is_correct, request.reason,
+                score=request.score, scoring_detail=request.scoring_detail),
             message="改判成功")
     except TeachingError as e:
         return _err(e)
@@ -808,14 +861,185 @@ async def close_assignment(assignment_id: str, user_id: str = Depends(require_cu
 async def class_analytics_overview(class_id: str, days: int = Query(default=30),
                                    start: Optional[str] = Query(default=None),
                                    end: Optional[str] = Query(default=None),
+                                   assignment_id: Optional[str] = Query(default=None),
                                    user_id: str = Depends(require_current_user)):
-    """班级学情（程序统计；样本不足时 enough_data=false）"""
+    """班级学情（程序统计；样本不足时 enough_data=false；支持按作业独立统计）"""
     from services import class_analytics
     try:
         return SuccessResponse(
-            data=class_analytics.class_overview(user_id, class_id, days=days,
-                                                start=start, end=end),
+            data=class_analytics.class_overview(
+                user_id, class_id, days=days,
+                start=start, end=end, assignment_id=assignment_id),
             message="获取学情成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/analytics/questions/{question_id}/students")
+async def analytics_question_students(class_id: str, question_id: str,
+                                      days: int = Query(default=30),
+                                      assignment_id: Optional[str] = Query(default=None),
+                                      user_id: str = Depends(require_current_user)):
+    """授权教师下钻：题目 → 本班学生与具体答卷（五状态区分，无记录不按 0 分）"""
+    from services import class_analytics
+    try:
+        return SuccessResponse(
+            data=class_analytics.question_wrong_students(
+                user_id, class_id, question_id, days=days, assignment_id=assignment_id),
+            message="获取题目作答学生列表成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/courses/{course_id}/analytics/compare")
+async def analytics_compare_classes(course_id: str,
+                                    class_a_id: str = Query(...),
+                                    class_b_id: str = Query(...),
+                                    scope: str = Query(default="all"),
+                                    days: int = Query(default=30),
+                                    assignment_id: Optional[str] = Query(default=None),
+                                    user_id: str = Depends(require_current_user)):
+    """同课程两班对比（全部有效作答 vs 仅共同题口径）"""
+    from services import class_analytics
+    try:
+        return SuccessResponse(
+            data=class_analytics.compare_classes(
+                user_id, course_id, class_a_id, class_b_id,
+                scope=scope, days=days, assignment_id=assignment_id),
+            message="获取两班对比成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/students/{student_id}/profile")
+async def class_student_profile(class_id: str, student_id: str,
+                                days: int = Query(default=30),
+                                assignment_id: Optional[str] = Query(default=None),
+                                user_id: str = Depends(require_current_user)):
+    """四分区个人学情档案（正式作业成绩与现场练习记录严格分离）"""
+    from services import class_analytics
+    try:
+        return SuccessResponse(
+            data=class_analytics.student_profile_detail(
+                user_id, class_id, student_id, days=days, assignment_id=assignment_id),
+            message="获取学生学情档案成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.post("/teacher/courses/{course_id}/questions")
+async def create_structured_question(course_id: str, request: StructuredQuestionCreateRequest,
+                                     user_id: str = Depends(require_current_user)):
+    """教师录入结构化题目（可选满分/评分点/参考解题步骤/分步提示/教材出处）"""
+    from services import quiz_service, teaching_access as access
+    try:
+        course = access.require_course_teacher(user_id, course_id)
+        created = quiz_service.persist_questions(
+            subject_id=course["subject_id"],
+            knowledge_point_name=request.knowledge_point.strip() or None,
+            questions=[request.model_dump()],
+            source="knowledge_base",
+        )
+        if not created:
+            raise TeachingError("题干不能为空", "invalid_request")
+        return SuccessResponse(data=created[0], message="题目已创建")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.post("/teacher/classes/{class_id}/review-plans")
+async def generate_review_plan(class_id: str, request: ReviewPlanGenerateRequest,
+                               user_id: str = Depends(require_current_user)):
+    """生成并落库三段论讲评方案（优先讲评 / 暂缓 / 补测观察）"""
+    from services import review_plan_service
+    try:
+        data = review_plan_service.generate_review_plan(
+            user_id, class_id,
+            assignment_id=request.assignment_id,
+            knowledge_points=request.knowledge_points,
+            strategy=request.strategy,
+            budget=request.budget,
+            days=request.days,
+            include_live_evidence=request.include_live_evidence,
+            persist=request.persist,
+        )
+        return SuccessResponse(data=data, message="讲评方案已生成")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/review-plans")
+async def list_review_plans(class_id: str, limit: int = Query(default=20),
+                            user_id: str = Depends(require_current_user)):
+    """获取班级已保存的讲评方案列表"""
+    from services import review_plan_service
+    try:
+        return SuccessResponse(
+            data={"plans": review_plan_service.list_review_plans(user_id, class_id, limit=limit)},
+            message="获取讲评方案列表成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.post("/teacher/review-plans/{plan_id}/publish")
+async def publish_review_plan(plan_id: str, request: ReviewPlanPublishRequest,
+                              user_id: str = Depends(require_current_user)):
+    """将讲评方案一键发布为补弱作业，回流学生端 learning_tasks"""
+    from services import review_plan_service
+    try:
+        data = review_plan_service.publish_review_plan_as_assignment(
+            user_id, plan_id,
+            title=request.title,
+            due_date=request.due_date,
+            estimated_minutes=request.estimated_minutes,
+            include_deferred=request.include_deferred,
+        )
+        return SuccessResponse(data=data, message="补弱任务已发布给本班学生")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.post("/teacher/classes/{class_id}/live-pretests")
+async def record_live_pretest(class_id: str, request: LivePretestCreateRequest,
+                              user_id: str = Depends(require_current_user)):
+    """保存一条现场补测记录（独立于正式成绩，不影响 quiz_attempts）"""
+    from services import review_plan_service
+    try:
+        data = review_plan_service.record_live_pretest(
+            user_id, class_id,
+            student_id=request.student_id,
+            judge_kind=request.judge_kind,
+            assignment_id=request.assignment_id,
+            knowledge_point_id=request.knowledge_point_id,
+            knowledge_point_name=request.knowledge_point_name,
+            question_id=request.question_id,
+            original_question_id=request.original_question_id,
+            original_attempt_id=request.original_attempt_id,
+            intermediate_expr=request.intermediate_expr,
+            combined_expr=request.combined_expr,
+            final_expr=request.final_expr,
+            diffs=request.diffs,
+            supports=request.supports,
+            follow_up=request.follow_up,
+        )
+        return SuccessResponse(data=data, message="现场补测记录已保存（不计入正式成绩）")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/live-pretests")
+async def list_live_pretests(class_id: str,
+                             student_id: Optional[str] = Query(default=None),
+                             knowledge_point_id: Optional[str] = Query(default=None),
+                             user_id: str = Depends(require_current_user)):
+    """查看班级现场补测记录（与正式成绩分离）"""
+    from services import review_plan_service
+    try:
+        return SuccessResponse(
+            data={"records": review_plan_service.list_live_pretests(
+                user_id, class_id, student_id=student_id,
+                knowledge_point_id=knowledge_point_id)},
+            message="获取现场补测记录成功")
     except TeachingError as e:
         return _err(e)
 
@@ -902,7 +1126,9 @@ def _student_row(user_id: str, profile: dict, ctx: dict) -> dict:
         "user_id": user_id,
         "display_name": u.get("display_name") or u.get("username") or user_id,
         "username": u.get("username"),
+        "class_id": ctx.get("class_id"),
         "class_name": ctx.get("class_name"),
+        "course_id": ctx.get("course_id"),
         "course_title": ctx.get("course_title"),
         "learning_style": (profile or {}).get("learning_style") or "",
         "interaction_count": int((profile or {}).get("interaction_count") or 0),

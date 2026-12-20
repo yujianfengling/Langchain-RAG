@@ -28,6 +28,7 @@ class SubmitAnswerRequest(BaseModel):
     conversation_id: Optional[str] = None
     duration_sec: Optional[int] = None
     used_hint: bool = False
+    student_steps: Optional[List[str]] = None
 
 
 class SelfEvaluateRequest(BaseModel):
@@ -90,6 +91,7 @@ async def submit_answer(request: SubmitAnswerRequest,
             request.conversation_id,
             request.duration_sec,
             request.used_hint,
+            request.student_steps,
         )
         return SuccessResponse(data=result, message="作答已保存")
     except QuizServiceError as e:

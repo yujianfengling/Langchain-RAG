@@ -621,6 +621,12 @@ export interface KnowledgePointStat {
   wrong_count: number;
   student_count: number;
   wrong_rate: number | null;
+  earned_score?: number;
+  full_score?: number;
+  score_rate?: number | null;
+  valid_zero_count?: number;
+  pending_count?: number;
+  status_label?: string;
   enough_data: boolean;
   source?: string;
 }
@@ -693,7 +699,66 @@ export interface WrongQuestionStat {
   wrong_count: number;
   student_count?: number;
   wrong_rate: number | null;
+  earned_score?: number;
+  full_score?: number;
+  score_rate?: number | null;
   knowledge_point?: string | null;
+}
+
+export interface ScoreSummary {
+  earned_score: number;
+  full_score: number;
+  score_rate: number | null;
+  valid_score_count: number;
+  valid_zero_count: number;
+  pending_count: number;
+  unanswered_count: number;
+  not_in_scope_count: number;
+  basis?: string;
+}
+
+export interface ScoreBandItem {
+  band: string;
+  count: number;
+}
+
+export interface RankingRow {
+  rank: number | null;
+  user_id: string;
+  display_name: string;
+  score: number;
+  full_score: number;
+  score_rate: number | null;
+  valid_count: number;
+  zero_count: number;
+  pending_count: number;
+  unanswered_count: number;
+  first_attempt_id?: string | null;
+  first_question_id?: string | null;
+  status: string;
+}
+
+export interface AssignmentBrief {
+  id: string;
+  title: string;
+  status: string;
+  purpose?: string;
+  due_date?: string | null;
+  published_at?: string | null;
+  question_count: number;
+  knowledge_points?: string[];
+}
+
+export interface AssignmentTrendItem {
+  assignment_id: string;
+  title: string;
+  purpose?: string;
+  date: string;
+  score_rate: number | null;
+  earned_score: number;
+  full_score: number;
+  answered_students: number;
+  question_count: number;
 }
 
 export interface TrendPoint {
@@ -710,6 +775,13 @@ export interface ClassAnalytics {
   course_id?: string;
   course_title: string;
   subject_id?: string;
+  assignment_id?: string | null;
+  selected_assignment?: AssignmentBrief | null;
+  assignment_list?: AssignmentBrief[];
+  assignment_trends?: AssignmentTrendItem[];
+  score_summary?: ScoreSummary;
+  score_bands?: ScoreBandItem[];
+  ranking?: RankingRow[];
   range: AnalyticsRange;
   generated_at: string;
   sources?: string[];
@@ -731,8 +803,308 @@ export interface ClassAnalytics {
 export const getClassAnalytics = async (
   classId: string,
   days: number,
+  assignmentId?: string,
 ): Promise<ApiResponse<ClassAnalytics>> =>
-  apiClient.get(`/teacher/classes/${classId}/analytics`, { params: { days } });
+  apiClient.get(`/teacher/classes/${classId}/analytics`, {
+    params: assignmentId ? { days, assignment_id: assignmentId } : { days },
+  });
+
+export interface QuestionStudentRow {
+  user_id: string;
+  display_name: string;
+  attempt_id: string | null;
+  result_status: string;
+  result_status_label: string;
+  score: number | null;
+  full_score: number;
+  effective_is_correct: boolean | null;
+  grade_status?: string | null;
+  user_answer?: string | null;
+  has_steps: boolean;
+  has_scoring_detail: boolean;
+  teacher_regraded?: boolean;
+  created_at?: string | null;
+}
+
+export interface QuestionStudentsResult {
+  class_id: string;
+  question_id: string;
+  stem?: string | null;
+  question_type?: string | null;
+  knowledge_point_name?: string | null;
+  full_score: number;
+  students: QuestionStudentRow[];
+  sources?: string[];
+}
+
+export const getQuestionStudents = async (
+  classId: string,
+  questionId: string,
+  days = 30,
+  assignmentId?: string,
+): Promise<ApiResponse<QuestionStudentsResult>> =>
+  apiClient.get(
+    `/teacher/classes/${encodeURIComponent(classId)}/analytics/questions/${encodeURIComponent(questionId)}/students`,
+    { params: assignmentId ? { days, assignment_id: assignmentId } : { days } },
+  );
+
+export interface ClassCompareCell {
+  rate: number | null;
+  status: string;
+  valid_attempts: number;
+  score: number;
+  max_score: number;
+  common: { rate: number; score: number; full: number; events: number; items: number } | null;
+}
+
+export interface ClassCompareRow {
+  id: string;
+  name: string;
+  cells: Record<string, ClassCompareCell | undefined>;
+}
+
+export interface ClassCompareResult {
+  course_id: string;
+  scope: 'all' | 'common';
+  range: AnalyticsRange;
+  class_a: { id: string; name: string; student_count: number };
+  class_b: { id: string; name: string; student_count: number };
+  common_question_count: number;
+  rows: ClassCompareRow[];
+  sources?: string[];
+}
+
+export const compareClasses = async (
+  courseId: string,
+  classAId: string,
+  classBId: string,
+  scope: 'all' | 'common' = 'all',
+  days = 30,
+  assignmentId?: string,
+): Promise<ApiResponse<ClassCompareResult>> =>
+  apiClient.get(`/teacher/courses/${encodeURIComponent(courseId)}/analytics/compare`, {
+    params: {
+      class_a_id: classAId,
+      class_b_id: classBId,
+      scope,
+      days,
+      ...(assignmentId ? { assignment_id: assignmentId } : {}),
+    },
+  });
+
+export interface LivePretestRecord {
+  id: string;
+  course_id: string;
+  class_id: string;
+  teacher_id: string;
+  student_id: string;
+  assignment_id?: string | null;
+  knowledge_point_id?: string | null;
+  knowledge_point_name?: string | null;
+  question_id?: string | null;
+  original_question_id?: string | null;
+  original_attempt_id?: string | null;
+  intermediate_expr?: string | null;
+  combined_expr?: string | null;
+  final_expr?: string | null;
+  judge_kind: string;
+  diffs: string[];
+  supports?: string | null;
+  follow_up?: string | null;
+  created_at: string;
+}
+
+export interface StudentProfileDetail {
+  class: { id: string; name: string };
+  course: { id: string; title: string; subject_id: string };
+  student: { user_id: string; display_name: string };
+  range: AnalyticsRange;
+  assignment_id?: string | null;
+  summary: {
+    earned_score: number;
+    full_score: number;
+    score_rate: number | null;
+    pending_count: number;
+    finding_count: number;
+    practice_count: number;
+    separation_note: string;
+  };
+  knowledge_points: {
+    knowledge_point_id: string | null;
+    knowledge_point: string;
+    earned_score: number;
+    full_score: number;
+    score_rate: number | null;
+    valid_count: number;
+    zero_count: number;
+    pending_count: number;
+    status: string;
+    first_attempt_id?: string | null;
+  }[];
+  findings: {
+    attempt_id: string;
+    question_id: string;
+    knowledge_point: string;
+    score: number | null;
+    full_score: number;
+    result_status: string;
+    has_steps: boolean;
+    created_at?: string | null;
+  }[];
+  history: {
+    assignment_id: string;
+    title: string;
+    purpose: string;
+    date: string;
+    question_count: number;
+    student_score: number;
+    student_full: number;
+    student_rate: number | null;
+    unanswered_count: number;
+    pending_count: number;
+    class_rate: number | null;
+    knowledge_points: string[];
+  }[];
+  next_actions: string[];
+  practice_records: LivePretestRecord[];
+  sources?: string[];
+}
+
+export const getStudentProfile = async (
+  classId: string,
+  studentId: string,
+  days = 30,
+  assignmentId?: string,
+): Promise<ApiResponse<StudentProfileDetail>> =>
+  apiClient.get(
+    `/teacher/classes/${encodeURIComponent(classId)}/students/${encodeURIComponent(studentId)}/profile`,
+    { params: assignmentId ? { days, assignment_id: assignmentId } : { days } },
+  );
+
+export interface ReviewPlanItem {
+  question_id: string;
+  stem: string;
+  question_type?: string | null;
+  knowledge_point_id?: string | null;
+  knowledge_point: string;
+  full_score: number;
+  lost_student_count: number;
+  lost_students: { user_id: string; display_name: string }[];
+  lost_point_count: number;
+  lost_points_sample?: {
+    student_id: string; student_name: string; point_id: string;
+    label: string; earned_score: number; full_score: number;
+  }[];
+  score_rate: number | null;
+  pending_student_count: number;
+  unobserved_student_count: number;
+  live_evidence_count: number;
+  live_wrong_count: number;
+  rationale?: string;
+  defer_reason?: string;
+  textbook_source?: {
+    doc_id?: string; file_name?: string; page?: number;
+    display_page?: number; snippet?: string; printed_page?: string;
+  } | null;
+}
+
+export interface ReviewPlanRecord {
+  id: string;
+  course_id: string;
+  class_id: string;
+  assignment_id?: string | null;
+  knowledge_points: string[];
+  strategy: 'common' | 'pretest' | string;
+  budget: number;
+  days?: number;
+  status: 'draft' | 'published' | string;
+  published_assignment_id?: string | null;
+  created_at?: string;
+  plan: {
+    strategy: string;
+    strategy_label: string;
+    budget: number;
+    range: AnalyticsRange;
+    live_evidence_included: boolean;
+    live_evidence_count: number;
+    priority_items: ReviewPlanItem[];
+    deferred_items: ReviewPlanItem[];
+    observation_pretests: {
+      user_id: string; display_name: string;
+      valid_question_count: number; reason: string;
+    }[];
+    naive_comparison: {
+      question_id: string; knowledge_point: string; lost_student_count: number;
+    }[];
+    workload: {
+      priority_questions: number;
+      deferred_questions: number;
+      lecture_student_tasks: number;
+      pretest_observation_students: number;
+      note: string;
+    };
+    enough_data: boolean;
+    honest_note: string;
+  };
+}
+
+export const generateReviewPlan = async (
+  classId: string,
+  payload: {
+    assignment_id?: string;
+    knowledge_points?: string[];
+    strategy: 'common' | 'pretest';
+    budget: number;
+    days?: number;
+    include_live_evidence?: boolean;
+  },
+): Promise<ApiResponse<ReviewPlanRecord>> =>
+  apiClient.post(`/teacher/classes/${encodeURIComponent(classId)}/review-plans`, payload);
+
+export const listReviewPlans = async (
+  classId: string,
+  limit = 20,
+): Promise<ApiResponse<{ plans: ReviewPlanRecord[] }>> =>
+  apiClient.get(`/teacher/classes/${encodeURIComponent(classId)}/review-plans`, { params: { limit } });
+
+export const publishReviewPlan = async (
+  planId: string,
+  payload: { title?: string; due_date?: string; estimated_minutes?: number; include_deferred?: boolean } = {},
+): Promise<ApiResponse<{ review_plan: ReviewPlanRecord; assignment: Assignment; already_published: boolean }>> =>
+  apiClient.post(`/teacher/review-plans/${encodeURIComponent(planId)}/publish`, payload);
+
+export const recordLivePretest = async (
+  classId: string,
+  payload: {
+    student_id: string;
+    judge_kind: string;
+    assignment_id?: string;
+    knowledge_point_id?: string | null;
+    knowledge_point_name?: string | null;
+    question_id?: string | null;
+    original_question_id?: string | null;
+    original_attempt_id?: string | null;
+    intermediate_expr?: string;
+    combined_expr?: string;
+    final_expr?: string;
+    diffs?: string[];
+    supports?: string;
+    follow_up?: string;
+  },
+): Promise<ApiResponse<LivePretestRecord>> =>
+  apiClient.post(`/teacher/classes/${encodeURIComponent(classId)}/live-pretests`, payload);
+
+export const listLivePretests = async (
+  classId: string,
+  studentId?: string,
+  knowledgePointId?: string,
+): Promise<ApiResponse<{ records: LivePretestRecord[] }>> =>
+  apiClient.get(`/teacher/classes/${encodeURIComponent(classId)}/live-pretests`, {
+    params: {
+      ...(studentId ? { student_id: studentId } : {}),
+      ...(knowledgePointId ? { knowledge_point_id: knowledgePointId } : {}),
+    },
+  });
 
 export interface ClassGraphOverlay {
   exists: boolean;
@@ -843,7 +1215,9 @@ export interface StudentSummary {
   /** 展示名（后端按 display_name → username → user_id 回退给出） */
   display_name?: string;
   username?: string;
+  class_id?: string;
   class_name?: string;
+  course_id?: string;
   course_title?: string;
   learning_style: string;
   interaction_count: number;
@@ -913,6 +1287,24 @@ export interface StudentAttempt {
   /** 生效判定：学情 / 错题本 / 掌握度都按它计算（教师改判后即为教师结论） */
   effective_is_correct: boolean | null;
   effective_grade_status: string;
+  /** 融合扩展：得分/满分/五状态/评分点/解题步骤（无则为空） */
+  score?: number | null;
+  full_score?: number;
+  result_status?: string | null;
+  scoring_detail?: {
+    point_id?: string; id?: string; label: string;
+    full_score: number; earned_score: number; ok: boolean; evidence?: string;
+  }[] | null;
+  student_steps?: string[] | null;
+  reference_steps?: string[] | null;
+  reference_answer?: string | null;
+  question_scoring_points?: { id: string; label: string; full_score: number }[] | null;
+  textbook_source?: {
+    doc_id?: string; file_name?: string; page?: number;
+    display_page?: number; printed_page?: string; snippet?: string;
+  } | null;
+  hints?: string[] | null;
+  knowledge_point_id?: string | null;
   /** 原判定：首次改判前的结论（未改判为 null），改判后仍保留可追溯 */
   original: { is_correct: boolean | null; grade_status: string | null } | null;
   /** 教师判定与留痕 */
@@ -950,10 +1342,17 @@ export const listStudentAttempts = async (
     params: { days, limit },
   });
 
-/** 教师改判：保留原判定，写入教师判定与理由，并同步掌握度 / 错题本 / 复习 */
+/** 教师改判：保留原判定，写入教师判定与理由（可选部分得分与评分点明细），并同步掌握度 / 错题本 / 复习 */
 export const regradeAttempt = async (
-  attemptId: string, isCorrect: boolean, reason: string,
+  attemptId: string,
+  isCorrect: boolean,
+  reason: string,
+  score?: number,
+  scoringDetail?: { point_id: string; label: string; full_score: number; earned_score: number; ok: boolean; evidence?: string }[],
 ): Promise<ApiResponse<{ attempt: StudentAttempt; linkage: Record<string, unknown> }>> =>
   apiClient.post(`/teacher/attempts/${encodeURIComponent(attemptId)}/regrade`, {
-    is_correct: isCorrect, reason,
+    is_correct: isCorrect,
+    reason,
+    ...(score !== undefined ? { score } : {}),
+    ...(scoringDetail ? { scoring_detail: scoringDetail } : {}),
   });
