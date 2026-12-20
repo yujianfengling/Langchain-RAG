@@ -304,7 +304,6 @@
 }
 
 .cyl-strip.is-next { transform: translateY(calc(var(--cyl-slot) * -2)); }
-.cyl-strip.is-prev { transform: translateY(0); }
 .cyl-strip.is-instant,
 .cyl-strip.is-instant .cyl-chamber { transition: none; }
 

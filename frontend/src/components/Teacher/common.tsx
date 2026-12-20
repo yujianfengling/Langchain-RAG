@@ -3,6 +3,7 @@ import { Alert, Button, Empty, Space, Spin, Tag, Typography } from 'antd';
 import { ArrowLeftOutlined, ExclamationCircleOutlined, LockOutlined } from '@ant-design/icons';
 import MarkdownIt from 'markdown-it';
 import { createMarkdown } from '../../utils/markdown';
+import { formatBytes as formatBytesBase } from '../../utils/format';
 
 const { Text, Paragraph } = Typography;
 
@@ -63,12 +64,8 @@ export const EmptyBlock: React.FC<{ description: string; children?: React.ReactN
   </Empty>
 );
 
-export const formatBytes = (n?: number | null): string => {
-  if (n == null) return '—';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(2)} MB`;
-};
+// 统一实现见 utils/format；此处保留教师表格的显示契约（空值 '—'、MB 2 位小数）
+export const formatBytes = (n?: number | null): string => formatBytesBase(n);
 
 /** 展示时间：把 ISO 的 T 换成空格，去掉毫秒与秒后溢出 */
 export const formatTime = (s?: string | null): string =>

@@ -1093,16 +1093,34 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     setPopup({ node: target, left: 16, top: 16 });
   }, [graph, view, visibleIdSet, adjacency]);
 
+  // 实例生命周期与数据更新分离（FE-03）：此前渲染 effect 的 cleanup 会 dispose，
+  // 任何展开/聚焦/配色变化都销毁重建整个 ECharts 实例。现在实例只在卸载/容器更换/
+  // 数据清空时释放，数据变化只 setOption。
+  useEffect(() => () => {
+    chartInstance.current?.dispose();
+    chartInstance.current = null;
+  }, []);
+
   useEffect(() => {
-    if (!chartRef.current || !graph?.nodes?.length) return;
-    if (view === 'force' && !visibleNodes.length) return;
-    if (view === 'tree' && !nativeTreeRoot) return;
+    const ready = Boolean(chartRef.current && graph?.nodes?.length)
+      && (view !== 'force' || visibleNodes.length > 0)
+      && (view !== 'tree' || Boolean(nativeTreeRoot));
+    if (!ready) {
+      chartInstance.current?.dispose();
+      chartInstance.current = null;
+      return;
+    }
 
     const delay = chartReady.current ? 0 : 120;
     const timer = setTimeout(() => {
       if (!chartRef.current) return;
       chartReady.current = true;
 
+      // 容器 div 重新挂载（视图/学科切换）时旧实例绑定的是已脱离 DOM，必须重建
+      if (chartInstance.current && chartInstance.current.getDom() !== chartRef.current) {
+        chartInstance.current.dispose();
+        chartInstance.current = null;
+      }
       if (!chartInstance.current) {
         chartInstance.current = echarts.init(chartRef.current);
       }
@@ -1369,8 +1387,6 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
 
     return () => {
       clearTimeout(timer);
-      chartInstance.current?.dispose();
-      chartInstance.current = null;
     };
   }, [graph, visibleNodes, visibleEdges, hubId, view, nativeTreeRoot, colorMode, compact, effectiveMode, resolveForceNodeStyle, hiddenCountOf, expandNodeNeighbors, focusedNodeId]);
 

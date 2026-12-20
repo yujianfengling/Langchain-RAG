@@ -13,6 +13,7 @@ import {
   listImports, pauseImport, resolveLimits, resolveTotals, resumeImport, retryImport, startImport,
   validateSelection,
 } from '../../api/import';
+import { describeError } from '../../utils/errors';
 import './upload.css';
 
 const { Text } = Typography;
@@ -144,17 +145,7 @@ const joinWords = (words: string[]): string => {
   return words.slice(0, -1).join('、') + '和' + words[words.length - 1];
 };
 
-const describeError = (e: unknown, fallback = '操作失败，请重试'): string => {
-  const err = e as {
-    response?: { data?: { message?: string; detail?: string } };
-    message?: string;
-  };
-  const detail = err?.response?.data?.detail;
-  return err?.response?.data?.message
-    || (typeof detail === 'string' ? detail : '')
-    || err?.message
-    || fallback;
-};
+
 
 const UploadDropzone: React.FC<UploadDropzoneProps> = ({
   subjectId, writable, onFinished, onOpenSubject, compactWhenHasFiles,
@@ -235,23 +226,36 @@ const UploadDropzone: React.FC<UploadDropzoneProps> = ({
     return () => { alive = false; };
   }, [subjectId]);
 
-  // 轮询：1.5s，终态或 paused 停止，卸载清理（paused 时绝不每隔几秒打服务端）
+  // 轮询：1.5s，终态或 paused 停止，卸载清理（paused 时绝不每隔几秒打服务端）。
+  // setTimeout 链 + 在途防重入：旧实现 deps=[job] 每次进度更新都重建 interval，
+  // 且后端慢于 1.5s 时会叠加并发 GET。
+  const imagesActive = Boolean(job?.image_enhancement && ['pending', 'running', 'retry'].some(
+    (state) => (job.image_enhancement?.counts[state] || 0) > 0));
+  const pollActive = Boolean(job) && !(isTerminalStatus(job!.status) && !imagesActive) && !isJobPaused(job!);
+  const pollJobId = job?.job_id;
   useEffect(() => {
-    const imagesActive = job?.image_enhancement && ['pending', 'running', 'retry'].some(
-      (state) => (job.image_enhancement?.counts[state] || 0) > 0);
-    if (!job || (isTerminalStatus(job.status) && !imagesActive) || isJobPaused(job)) return;
-    const jobId = job.job_id;
-    const timer = window.setInterval(async () => {
+    if (!pollActive || !pollJobId) return;
+    let alive = true;
+    let inFlight = false;
+    let timer = 0;
+    const tick = async () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
       try {
-        const next = await getImportJob(jobId);
+        const next = await getImportJob(pollJobId);
+        if (!alive) return;
         setJob(next);
         setPollError(null);
       } catch (e) {
-        setPollError(describeError(e, '进度刷新失败，仍在重试'));
+        if (alive) setPollError(describeError(e, '进度刷新失败，仍在重试'));
+      } finally {
+        inFlight = false;
+        if (alive) timer = window.setTimeout(tick, 1500);
       }
-    }, 1500);
-    return () => { window.clearInterval(timer); };
-  }, [job]);
+    };
+    timer = window.setTimeout(tick, 1500);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [pollActive, pollJobId]);
 
   // 终态回调（同一 job 只回调一次）
   useEffect(() => {

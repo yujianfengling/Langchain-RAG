@@ -10,6 +10,7 @@ import {
   ReadOutlined, ReloadOutlined, SyncOutlined, TeamOutlined, UserOutlined,
 } from '@ant-design/icons';
 import { useCourse } from '../context/CourseContext';
+import { describeError } from '../utils/errors';
 import { createSubject, deleteSubject } from '../api/subjects';
 import {
   buildPageIndex, deleteDocument, getDocuments, getPageIndexStatus, getKnowledgeStats,
@@ -132,17 +133,7 @@ const isPageIndexed = (name: string): boolean =>
 const PAGE_POLL_MS = 2000;
 const PAGE_QUEUE_GRACE_MS = 30000;
 
-const describeError = (e: unknown, fallback = '操作失败，请重试'): string => {
-  const err = e as {
-    response?: { data?: { message?: string; detail?: string } };
-    message?: string;
-  };
-  const detail = err?.response?.data?.detail;
-  return err?.response?.data?.message
-    || (typeof detail === 'string' ? detail : '')
-    || err?.message
-    || fallback;
-};
+
 
 /** 生成稳定、后端可接受的学科 ID（中文名退化为随机短串，用户无需关心） */
 const makeSubjectId = (name: string): string => {
@@ -684,6 +675,11 @@ const MaterialsPage: React.FC = () => {
     ? (PAGE_STAGE_LABEL[activeTask.stage || ''] || '建页索引')
     : '准备建页';
 
+  // Hooks 必须在任何提前返回之前调用：loading 骨架屏分支之后再用 useMemo
+  // 会让刷新/深链进入时前后两次渲染 hooks 数量不一致，React 直接崩溃白屏。
+  const courseCards = useMemo(() => cards.filter((c) => c.source === 'course'), [cards]);
+  const personalCards = useMemo(() => cards.filter((c) => c.source === 'personal'), [cards]);
+
   if (ctx.status === 'loading') {
     return (
       <div className="app-page">
@@ -695,9 +691,6 @@ const MaterialsPage: React.FC = () => {
       </div>
     );
   }
-
-  const courseCards = useMemo(() => cards.filter((c) => c.source === 'course'), [cards]);
-  const personalCards = useMemo(() => cards.filter((c) => c.source === 'personal'), [cards]);
 
   const renderSubjectCard = (item: SubjectCardData) => {
     const active = item.subject_id === selectedId;

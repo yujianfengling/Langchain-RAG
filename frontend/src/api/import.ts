@@ -1,5 +1,6 @@
 import type { AxiosProgressEvent } from 'axios';
 import apiClient, { LONG_TASK_TIMEOUT } from './axios';
+import { formatBytes as formatBytesBase } from '../utils/format';
 
 /**
  * 资料导入 API（2026-10-07 冻结契约，见 docs/IMPORT_API_CONTRACT.md）
@@ -549,13 +550,9 @@ export const splitSupported = (
   return { supported, unsupported };
 };
 
-export const formatBytes = (bytes?: number | null): string => {
-  if (bytes === undefined || bytes === null || Number.isNaN(bytes)) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-};
+// 统一实现见 utils/format；此处保留导入校验的显示契约（空值 ''、MB 1 位小数）
+export const formatBytes = (bytes?: number | null): string =>
+  formatBytesBase(bytes, { fallback: '', mbDecimals: 1 });
 
 /**
  * 提交前的完整校验（格式 + 按类型大小 + 数量 + 本批总量）。

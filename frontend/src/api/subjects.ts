@@ -1,11 +1,12 @@
 import apiClient from './axios';
+import { dedupRequest } from '../utils/dedup';
 import { ApiResponse, Subject } from '../types';
 
 /**
  * 获取学科列表
  */
 export const getSubjects = async (): Promise<Subject[]> => {
-  return apiClient.get('/subjects');
+  return dedupRequest('subjects', () => apiClient.get('/subjects'));
 };
 
 /**

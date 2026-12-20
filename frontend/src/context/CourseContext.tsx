@@ -179,11 +179,13 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isCourseSubject = useCallback(
     (subjectId: string) => courses.some((c) => c.subject_id === subjectId), [courses]);
 
-  const value: CourseContextValue = {
+  // memo：Provider 每次渲染都换新 value 会让所有 useCourse 消费者无谓重渲染
+  const value = useMemo<CourseContextValue>(() => ({
     status, error, forbidden, courses, subjects, personalSubjects: personal,
     current, currentSubjectId: current ? current.subject_id : personalSubjectId,
     select, selectSubject, refresh: load, isCourseSubject,
-  };
+  }), [status, error, forbidden, courses, subjects, personal, current,
+       personalSubjectId, select, selectSubject, load, isCourseSubject]);
   return <CourseContext.Provider value={value}>{children}</CourseContext.Provider>;
 };
 

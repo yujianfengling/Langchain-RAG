@@ -11,6 +11,7 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useCourse } from '../context/CourseContext';
+import { describeError } from '../utils/errors';
 import {
   completeTask, getHome, getReviews, getTasks, getWrongQuestions, rescheduleTask,
 } from '../api/student';
@@ -20,7 +21,7 @@ import type {
 import { listMyAssignments } from '../api/studentCourses';
 import type { StudentAssignment } from '../api/studentCourses';
 import type { ApiResponse } from '../types';
-import apiClient from '../api/axios';
+import { listAdjustments, applyAdjustment, rejectAdjustment } from '../api/planAgent';
 
 const { Title, Text } = Typography;
 
@@ -75,17 +76,7 @@ interface UnifiedItem {
   wrong?: WrongQuestion;
 }
 
-const describeError = (e: unknown, fallback = '操作失败，请重试'): string => {
-  const err = e as {
-    response?: { data?: { message?: string; detail?: string } };
-    message?: string;
-  };
-  const detail = err?.response?.data?.detail;
-  return err?.response?.data?.message
-    || (typeof detail === 'string' ? detail : '')
-    || err?.message
-    || fallback;
-};
+
 
 /** 单个数据源失败不影响整页，但要把失败告诉用户并提供重试 */
 const settle = async <T,>(
@@ -145,7 +136,7 @@ const TasksPage: React.FC = () => {
     const sid = subjectFilter || undefined;
     const params = sid ? { subject_id: sid } : {};
     const failures: string[] = [];
-    const adjPromise = apiClient.get('/plan/adjustments', { params }) as unknown as Promise<{ data?: PlanAdjustment[] }>;
+    const adjPromise = listAdjustments(sid) as unknown as Promise<{ data?: PlanAdjustment[] }>;
     try {
       const [homeRes, taskRes, wrongRes, reviewRes, asgRes, adjRes] = await Promise.all([
         settle(getHome(sid), null as ApiResponse<LearningHome> | null, '学习首页', failures),
@@ -387,9 +378,7 @@ const TasksPage: React.FC = () => {
 
   const doApply = async (adj: PlanAdjustment) => {
     try {
-      await apiClient.post('/plan/adjustments/' + adj.id + '/apply', {
-        confirm: !!adj.requires_confirmation,
-      });
+      await applyAdjustment(adj.id, !!adj.requires_confirmation);
       message.success('调整已应用');
       await load();
     } catch (e) {
@@ -413,7 +402,7 @@ const TasksPage: React.FC = () => {
 
   const onReject = async (adj: PlanAdjustment) => {
     try {
-      await apiClient.post('/plan/adjustments/' + adj.id + '/reject');
+      await rejectAdjustment(adj.id);
       message.success('已忽略该建议');
       await load();
     } catch (e) {

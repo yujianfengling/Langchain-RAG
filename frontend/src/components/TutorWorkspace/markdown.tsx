@@ -11,7 +11,7 @@ import { createMarkdown } from '../../utils/markdown';
 // 用统一工厂：它会挂上 KaTeX，AI 讲解里的公式才会被渲染而不是原样显示
 const md: MarkdownIt = createMarkdown();
 
-export const MarkdownText: React.FC<{
+const MarkdownTextInner: React.FC<{
   text: string;
   onCitation?: (id: number) => void;
   className?: string;
@@ -36,5 +36,9 @@ export const MarkdownText: React.FC<{
          dangerouslySetInnerHTML={{ __html: html }} />
   );
 };
+
+/** memo：流式刷新时旧消息（text 与稳定回调均未变）跳过重渲染。
+ *  调用方须保证 onCitation 引用稳定（见 TutorWorkspace getCitationHandler）。 */
+export const MarkdownText = React.memo(MarkdownTextInner);
 
 export default MarkdownText;

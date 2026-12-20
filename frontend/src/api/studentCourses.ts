@@ -1,4 +1,5 @@
 import apiClient from './axios';
+import { dedupRequest } from '../utils/dedup';
 import { ApiResponse } from '../types';
 
 /**
@@ -61,9 +62,9 @@ export interface AssignmentDetail extends StudentAssignment {
   my_tasks?: Array<{ id: string; title: string; status: string; planned_date?: string | null }>;
 }
 
-/** 我加入的课程与班级 */
+/** 我加入的课程与班级（在途去重：CourseContext 与页面同拍各拉一次时共享请求） */
 export const listMyCourses = async (): Promise<ApiResponse<{ courses: MyCourse[] }>> =>
-  apiClient.get('/student/courses');
+  dedupRequest('student-courses', () => apiClient.get('/student/courses'));
 
 /** 用班级邀请码加入课程 */
 export const joinCourseByCode = async (code: string): Promise<ApiResponse<any>> =>

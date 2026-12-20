@@ -1,4 +1,5 @@
 import apiClient from './axios';
+import { dedupRequest } from '../utils/dedup';
 import { ApiResponse } from '../types';
 
 /**
@@ -188,8 +189,9 @@ export interface CreateCourseRequest {
 export const createCourse = async (data: CreateCourseRequest): Promise<ApiResponse<TeacherCourse>> =>
   apiClient.post('/teacher/courses', data);
 
+// 在途去重：CourseContext 与教师页同拍各拉一次时共享请求
 export const listTeacherCourses = async (): Promise<ApiResponse<{ courses: TeacherCourse[] }>> =>
-  apiClient.get('/teacher/courses');
+  dedupRequest('teacher-courses', () => apiClient.get('/teacher/courses'));
 
 export const getCourseDetail = async (courseId: string): Promise<ApiResponse<TeacherCourseDetail>> =>
   apiClient.get(`/teacher/courses/${courseId}`);

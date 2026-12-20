@@ -60,7 +60,6 @@
   font-size: 12px; font-weight: 650; color: var(--color-text-secondary);
   letter-spacing: 0.02em; margin-bottom: 8px;
 }
-.tutor-left-count { font-weight: 400; color: var(--color-text-muted); }
 
 .tutor-scope-list {
   max-height: 168px; overflow: auto; margin-top: 6px;
@@ -98,9 +97,7 @@
   display: flex; align-items: center; justify-content: space-between;
   gap: 6px; padding-top: 8px; border-top: 1px solid var(--color-border-light); margin-top: 8px;
 }
-.tutor-map-legend { display: flex; flex-wrap: wrap; gap: 6px; }
-.tutor-legend-item { font-size: 10px; color: var(--color-text-muted); display: inline-flex; align-items: center; gap: 3px; }
-.tutor-legend-item i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+
 .tutor-panel-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 18px 0; }
 
 /* ---------- 中栏 ---------- */
@@ -112,17 +109,6 @@
 }
 .tutor-main-head::-webkit-scrollbar { display: none; }
 .tutor-main-head .ant-segmented { flex-shrink: 0; }
-.tutor-main-scope { margin-left: auto; }
-
-.tutor-node-questions {
-  padding: 10px 16px 4px;
-  border-top: 1px dashed var(--color-primary-100);
-}
-.tutor-node-questions-head {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; margin-bottom: 6px;
-}
-.tutor-node-questions > div:first-child { display: block; margin-bottom: 6px; }
 
 .tutor-node-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -130,8 +116,7 @@
   /* 2026-10-03：这条栏从消息区上方移到了输入框上方，分隔线跟着改到上沿 */
   border-top: 1px solid var(--color-primary-100);
 }
-/* 「快捷命令：」标签 */
-.tutor-quick-label { flex-shrink: 0; font-size: 12px; }
+
 .tutor-node-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; }
 .tutor-node-name {
   font-weight: 650; color: var(--color-text);
@@ -142,12 +127,7 @@
 .tutor-messages { flex: 1; min-height: 0; overflow: auto; padding: 18px 20px 8px; }
 
 .tutor-welcome { max-width: 560px; margin: 8vh auto 0; text-align: center; }
-.tutor-welcome-icon {
-  width: 52px; height: 52px; border-radius: 16px; margin: 0 auto 14px;
-  background: linear-gradient(135deg, #0f766e, #5eead4); color: #fff;
-  display: flex; align-items: center; justify-content: center; font-size: 24px;
-}
-.tutor-welcome-title { font-size: 19px; font-weight: 700; color: var(--color-text); }
+
 .tutor-welcome-sub { margin-top: 6px; font-size: 13px; color: var(--color-text-secondary); line-height: 1.7; }
 
 .tutor-msg { display: flex; margin-bottom: 14px; }
@@ -220,7 +200,6 @@
   padding: 10px; background: #fff;
 }
 .tutor-source-item.is-cited { border-color: var(--color-primary-200); background: var(--color-primary-50); }
-.tutor-source-item.is-focus { box-shadow: 0 0 0 2px var(--color-border-focus); }
 .tutor-source-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .tutor-source-name { font-size: 12px; font-weight: 600; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tutor-source-section { font-size: 11px; color: var(--color-text-muted); margin-top: 4px; }
@@ -346,24 +325,6 @@
   margin: 7vh auto 0;
   padding: 0;
   overflow: visible;
-}
-
-
-.tutor-welcome-icon {
-  position: relative;
-  width: 58px;
-  height: 58px;
-  border-radius: 18px;
-  margin: 0 auto 16px;
-  background: linear-gradient(135deg, #0f766e 0%, #14b8a6 55%, #5eead4 100%);
-  box-shadow: 0 16px 30px -18px rgba(15, 118, 110, 0.8);
-  font-size: 26px;
-}
-
-.tutor-welcome-title {
-  position: relative;
-  font-size: 22px;
-  letter-spacing: -0.03em;
 }
 
 .tutor-welcome-sub {
@@ -879,12 +840,6 @@
   color: #94a3b8;
 }
 
-.whiteboard-source-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .whiteboard-source {
   padding: 9px 10px;
   border: 1px solid rgba(15, 23, 42, 0.07);
@@ -897,13 +852,6 @@
   background: #f0fdf4;
 }
 
-.whiteboard-source-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
 .whiteboard-source-name {
   min-width: 0;
   overflow: hidden;
@@ -913,33 +861,9 @@
   color: #334155;
 }
 
-.whiteboard-source-meta {
-  margin-top: 4px;
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.whiteboard-source-section {
-  margin-top: 4px;
-  font-size: 11px;
-  color: #64748b;
-}
-
-.whiteboard-source-snippet {
-  margin-top: 4px;
-  font-size: 11px;
-  line-height: 1.55;
-  color: #64748b;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
 @media (max-width: 760px) {
   .whiteboard-layout { flex-direction: column; }
-  .whiteboard-canvas { min-height: 300px; max-height: 380px; }
+  
   .whiteboard-sources { width: auto; max-height: 240px; }
   .whiteboard-drag-hint { display: none; }
 }
@@ -952,11 +876,6 @@
 .whiteboard-layout {
   flex: 1;
   min-height: 0;
-}
-
-.whiteboard-canvas {
-  height: 100%;
-  max-height: none;
 }
 
 .whiteboard-sources {
@@ -1011,17 +930,8 @@
   margin-top: 6px;
 }
 
-.whiteboard-snippet-title {
-  margin-top: 12px;
-  font-size: 11px;
-  font-weight: 650;
-  color: #94a3b8;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
 @media (max-width: 760px) {
-  .whiteboard-canvas { height: 300px; }
+  
   .whiteboard-sources { height: auto; max-height: 260px; }
 }
 
@@ -1078,16 +988,7 @@
   overflow: visible;
 }
 .tutor-welcome::before { display: none; }
-.tutor-welcome-icon {
-  width: 46px;
-  height: 46px;
-  margin-bottom: 18px;
-  border-radius: 12px;
-  background: var(--color-primary);
-  box-shadow: none;
-  font-size: 22px;
-}
-.tutor-welcome-title { color: var(--color-text); font-size: 24px; letter-spacing: -0.025em; }
+
 .tutor-welcome-sub { max-width: 540px; margin-top: 10px; color: var(--color-text-secondary); font-size: 14px; line-height: 1.75; }
 .tutor-welcome .ant-btn {
   border-radius: 8px;
@@ -1145,7 +1046,7 @@
   .tutor-msg { margin-bottom: 18px; }
   .tutor-bubble-user { max-width: 88%; }
   .tutor-welcome { margin: 8vh auto 0; padding: 0 18px; }
-  .tutor-welcome-title { font-size: 22px; }
+  
   .tutor-node-bar { padding: 10px 14px; }
   .tutor-node-info { flex-basis: 100%; }
   .tutor-node-name { max-width: 58%; }
@@ -1156,12 +1057,12 @@
   .tutor-main-head .ant-segmented { font-size: 12px; }
   .tutor-messages { padding: 14px 12px 6px; }
   .tutor-welcome { margin-top: 7vh; }
-  .tutor-welcome-icon { width: 42px; height: 42px; margin-bottom: 14px; }
-  .tutor-welcome-title { font-size: 21px; }
+  
+  
   .tutor-welcome-sub { font-size: 13px; }
   .tutor-bubble-user { max-width: 92%; }
   .tutor-node-actions { width: 100%; }
-  .tutor-quick-label { display: none; }
+  
   .tutor-composer { gap: 6px; padding-left: 10px; }
   .tutor-composer .ant-btn-primary { min-width: 58px; }
 }
@@ -1191,19 +1092,8 @@
 .tutor-main.is-empty .tutor-composer-wrap { margin-top: auto; padding-top: 4px; }
 .tutor-main.is-empty .tutor-node-bar { display: none; }
 
-.tutor-welcome-title { font-size: 25px; line-height: 1.35; }
-.tutor-welcome-context {
-  max-width: 100%;
-  margin-top: 9px;
-  overflow: hidden;
-  color: var(--color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .tutor-welcome-sub { margin-top: 8px; font-size: 14px; line-height: 1.7; }
-.tutor-welcome-actions { justify-content: center; margin-top: 18px !important; }
+
 .tutor-msg { will-change: auto; }
 .tutor-composer { transition: border-color var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard); }
 
@@ -1263,9 +1153,9 @@
   .tutor-main-actions { gap: 2px; }
   .tutor-main-actions .ant-btn { padding-inline: 7px; }
   .tutor-welcome { padding-inline: 10px; }
-  .tutor-welcome-title { font-size: 22px; }
-  .tutor-welcome-actions { margin-top: 14px !important; }
-  .tutor-welcome-actions .ant-btn { min-height: 34px; }
+  
+  
+  
 }
 @media (prefers-reduced-motion: reduce) {
   .tutor-source-item.is-pulse, .tutor-side-body > * { animation: none; }
@@ -1292,10 +1182,6 @@
   .whiteboard-drag-desc { display: none; }
 }
 
-/* ==================== 2026-10-31 减法覆盖（ui-simplify 分支） ====================
-   空态标题降字号；路线节点"未开始"已不渲染（MapTree），进行中状态弱化为小字，
-   待复习用橙色强调——常驻图例已移除，圆点颜色即状态。 */
-.tutor-welcome-title { font-size: 17px; font-weight: 600; color: var(--color-text); letter-spacing: 0; }
 .tutor-map-status { font-size: 11px; color: var(--color-text-muted); font-weight: 400; }
 .tutor-map-status.is-attention { color: #d97706; font-weight: 600; }
 

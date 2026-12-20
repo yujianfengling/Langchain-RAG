@@ -114,39 +114,6 @@ export interface KnowledgeBuildRequest {
   path: string;
 }
 
-// 模型相关类型
-export interface ModelInfo {
-  provider: string;
-  model: string;
-  available: boolean;
-  status?: string;
-  error?: string;
-}
-
-export interface CurrentModel {
-  provider: string;
-  model: string;
-  config?: {
-    temperature?: number;
-    max_tokens?: number;
-  };
-  provider_info?: {
-    provider: string;
-    supported_providers: string[];
-    is_supported: boolean;
-    model: string;
-    api_base: string;
-    temperature: number;
-    max_tokens: number;
-    api_key_configured: boolean;
-    langchain_available: boolean;
-  };
-}
-
-export interface SwitchModelRequest {
-  provider: string;
-}
-
 // 聊天消息类型
 export interface ChatMessage {
   id: string;

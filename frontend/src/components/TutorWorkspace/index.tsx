@@ -148,7 +148,8 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [scopeLabel, setScopeLabel] = useState('');
   const [scopeInvalid, setScopeInvalid] = useState<any[]>([]);
 
-  const [ability, setAbility] = useState('chat');
+  // ability 的权威值在后端会话（updateTutorSession）；本地只写不读，保留 setter 兼容各入口
+  const [, setAbility] = useState('chat');
   // 讲解方式：direct=直接回答（默认，保持旧行为）；socratic=先问再提示，不直接给答案。
   const [guidanceMode, setGuidanceMode] = useState<GuidanceMode>('direct');
   const [modeSaving, setModeSaving] = useState(false);
@@ -575,6 +576,9 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     // 这一轮的资料已经到手，直接交给白板（不再按"最新一轮"解析）
     await openWhiteboard(undefined, sourceId, { sources: nextSources, citedIds: nextCited });
   };
+  // ref-latest：供缓存的引用回调始终调用最新实现（避免闭包捕获旧状态）
+  const openCitationBoardRef = useRef(openCitationBoard);
+  openCitationBoardRef.current = openCitationBoard;
 
   /** 手动把当前知识点标记为「本次检测通过」。
    *
@@ -652,6 +656,60 @@ const includeNodeSources = useCallback(() => {
       }
       return next;
     });
+  }, []);
+
+  // ---- 流式 delta 批处理（60ms 合并一次 setState）----
+  // 此前每个 token 全量复制 messages 数组并触发整列表重渲染；
+  // 长回答上百 token 即上百次全组件 reconciliation。批处理后渲染频率与 token 速率解耦。
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const deltaBufRef = useRef('');
+  const deltaTimerRef = useRef<number | null>(null);
+  const flushDeltas = useCallback(() => {
+    if (deltaTimerRef.current != null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
+    const buf = deltaBufRef.current;
+    if (!buf) return;
+    deltaBufRef.current = '';
+    setMessages((prev) => {
+      const next = [...prev];
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].role === 'assistant') {
+          next[i] = { ...next[i], content: (next[i].content || '') + buf };
+          break;
+        }
+      }
+      return next;
+    });
+  }, []);
+  const cancelPendingDeltas = useCallback(() => {
+    if (deltaTimerRef.current != null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
+    deltaBufRef.current = '';
+  }, []);
+  useEffect(() => () => {
+    if (deltaTimerRef.current != null) window.clearTimeout(deltaTimerRef.current);
+  }, []);
+
+  // 引用角标回调按消息 id 缓存并保持稳定：配合 React.memo(MarkdownText)，
+  // 流式刷新时旧消息的 Markdown 子树不再重渲染。回调内读最新 messages/实现，无旧闭包。
+  const citationHandlersRef = useRef(new Map<string, (id: number) => void>());
+  const getCitationHandler = useCallback((msgId: string) => {
+    const cache = citationHandlersRef.current;
+    let h = cache.get(msgId);
+    if (!h) {
+      if (cache.size > 500) cache.clear();
+      h = (id: number) => {
+        const m = messagesRef.current.find((x) => x.id === msgId);
+        if (m) void openCitationBoardRef.current(m, id);
+      };
+      cache.set(msgId, h);
+    }
+    return h;
   }, []);
 
   const changeGuidanceMode = useCallback(async (next: GuidanceMode) => {
@@ -804,16 +862,10 @@ const includeNodeSources = useCallback(() => {
             break;
           }
           case 'delta':
-            setMessages((prev) => {
-              const next = [...prev];
-              for (let i = next.length - 1; i >= 0; i -= 1) {
-                if (next[i].role === 'assistant') {
-                  next[i] = { ...next[i], content: (next[i].content || '') + (ev.content || '') };
-                  break;
-                }
-              }
-              return next;
-            });
+            deltaBufRef.current += ev.content || '';
+            if (deltaTimerRef.current == null) {
+              deltaTimerRef.current = window.setTimeout(flushDeltas, 60);
+            }
             break;
           case 'artifact':
             if (ev.artifact?.id) {
@@ -824,6 +876,8 @@ const includeNodeSources = useCallback(() => {
             }
             break;
           case 'done': {
+            // done 携带权威全文：丢弃未 flush 的缓冲，避免重复追加
+            cancelPendingDeltas();
             lastSourcesRef.current = ev.sources || turnSourcesRef.current;
             lastCitedRef.current = ev.cited_source_ids || [];
             lastTraceRef.current = ev.tool_trace || turnTraceRef.current;
@@ -850,6 +904,7 @@ const includeNodeSources = useCallback(() => {
             break;
           }
           case 'error':
+            flushDeltas();
             updateLast({ streaming: false, error: ev.message || '运行失败' });
             setRunning(false);
             setStages([]);
@@ -860,13 +915,15 @@ const includeNodeSources = useCallback(() => {
         }
       },
       onError: (msg) => {
+        flushDeltas();
         updateLast({ streaming: false, error: msg });
         setRunning(false);
         setStages([]);
         abortRef.current = null;
       },
     });
-  }, [input, running, subjectId, ability, guidanceMode, selectedDocs, currentNode, conversationId, authUser, selectedModel, pushMessage, updateLast, loadMap, loadNode]);
+    // ability 不在依赖里：send 内部用的是 turnAbility = abilityOverride || chat（FE-22）
+  }, [input, running, subjectId, guidanceMode, selectedDocs, currentNode, conversationId, authUser, selectedModel, pushMessage, updateLast, loadMap, loadNode, flushDeltas, cancelPendingDeltas]);
 
   const stop = useCallback(() => {
     if (activeTurnRef.current) void cancelTurn(activeTurnRef.current).catch(() => undefined);
@@ -875,8 +932,9 @@ const includeNodeSources = useCallback(() => {
     activeTurnRef.current = null;
     setRunning(false);
     setStages([]);
+    flushDeltas();
     updateLast({ streaming: false, error: '本轮已停止；已生成内容保留' });
-  }, [updateLast]);
+  }, [updateLast, flushDeltas]);
 
   const startNodeActivity = useCallback((kind: 'learn' | 'practice' | 'note') => {
     if (!nodeDetail) return;
@@ -1544,9 +1602,7 @@ const includeNodeSources = useCallback(() => {
                     </div>
                   )}
                   {msg.content
-                    ? <MarkdownText text={msg.content} onCitation={(id) => {
-                      void openCitationBoard(msg, id);
-                    }} />
+                    ? <MarkdownText text={msg.content} onCitation={getCitationHandler(msg.id)} />
                     : (msg.streaming ? (
                       <div className="tutor-stage">
                         <Spin size="small" />
