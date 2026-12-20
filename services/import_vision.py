@@ -88,31 +88,54 @@ def update(ident, owner, **fields):
                   (*fields.values(),ident,owner))
 
 
-def publish(row, doc, owner):
+def publish_many(subject_id, items):
+    """同学科增强结果合并发布：一次语料加载 + 一次原子重建。
+
+    items: [(row, doc, owner)]。行级所有权/停止/源版本检查逐条保留，
+    只把"加载语料+重建索引"从每图一次合并为每学科每批一次
+    （此前 N 张后台增强图 = N 次整库重建，大库下分钟级冗余）。
+    """
     from rag.vector_store import load_vector_store, _safe_dir_name, read_index_meta
     from rag.embedding import get_embedding_for_index
     from services import knowledge_service as ks
     from config.path_config import get_vector_store_dir
     # Same boundary used by deletion/replacement and index rebuilds.
-    with subject_mutation(row['subject_id']), connect() as c:
-        if not owned(c,row['id'],owner): return
-        state = stopped(row['job_id'])
-        if state:
-            update(row['id'],owner,state=state)
+    with subject_mutation(subject_id), connect() as c:
+        accepted = []
+        for row, doc, owner in items:
+            if not owned(c,row['id'],owner): continue
+            state = stopped(row['job_id'])
+            if state:
+                update(row['id'],owner,state=state)
+                continue
+            if not row['sha'] or source_sha(subject_id,row['source']) != row['sha']:
+                update(row['id'],owner,state='filtered',error='source version changed or deleted')
+                continue
+            accepted.append((row,doc,owner))
+        if not accepted:
             return
-        if not row['sha'] or source_sha(row['subject_id'],row['source']) != row['sha']:
-            update(row['id'],owner,state='filtered',error='source version changed or deleted')
-            return
-        path = str(Path(get_vector_store_dir()) / _safe_dir_name(row['subject_id']))
+        path = str(Path(get_vector_store_dir()) / _safe_dir_name(subject_id))
         meta = read_index_meta(path)
         if not meta: raise RuntimeError('Text index is unavailable; enhancement cannot replace it')
         store = load_vector_store(embeddings=get_embedding_for_index(meta), persist_dir=path)
         if store is None: raise RuntimeError('Text index could not be loaded')
-        if not any(d.metadata.get('enhancement_item_id') == row['id'] for d in store.documents):
-            doc.metadata['enhancement_item_id'] = row['id']
+        existing = {d.metadata.get('enhancement_item_id') for d in store.documents}
+        new_docs = []
+        for row, doc, owner in accepted:
+            if row['id'] not in existing:
+                doc.metadata['enhancement_item_id'] = row['id']
+                new_docs.append(doc)
+                existing.add(row['id'])
+        if new_docs:
             # Existing staging/paired publish + rollback, never mutate the live FAISS in place.
-            ks._build_index_with_rollback(row['subject_id'], [*store.documents,doc])
-        update(row['id'],owner,state='succeeded',error=None)
+            ks._build_index_with_rollback(subject_id, [*store.documents,*new_docs])
+        for row, doc, owner in accepted:
+            update(row['id'],owner,state='succeeded',error=None)
+
+
+def publish(row, doc, owner):
+    """单行发布（兼容直接调用）；内部走与批量相同的发布路径。"""
+    publish_many(row['subject_id'], [(row, doc, owner)])
 
 
 def run_pending(job_id=None):
@@ -148,8 +171,10 @@ def run_pending(job_id=None):
         claimed.append(row)
 
     # 2) 崩溃重放行（已有 result）：无需视觉调用，直接收尾
+    to_publish=[]
     for row in [r for r in claimed if r['result']]:
-        _finalize(row, Document(**json.loads(row['result'])), row['_owner'])
+        doc=_finalize(row, Document(**json.loads(row['result'])), row['_owner'])
+        if doc is not None: to_publish.append((row,doc,row['_owner']))
 
     # 3) 视觉调用批：来源预检 + 派发前围栏检查，整批一次提交
     batch=[]
@@ -175,6 +200,7 @@ def run_pending(job_id=None):
         batch.append(row)
 
     if not batch:
+        _publish_grouped(to_publish)
         return
     future=_REMOTE.submit(MultimodalEnricher().enrich_images,
                           [row['_doc'] for row in batch])
@@ -190,30 +216,18 @@ def run_pending(job_id=None):
             logger.exception(f'Vision batch failed: {e}')
             for row in batch:
                 update(row['id'],row['_owner'],state='failed',error=str(e)[:1000])
+            _publish_grouped(to_publish)
             return
     for row, doc in zip(batch, enriched):
         update(row['id'],row['_owner'],remote_returned=1, result=json.dumps(
             {'page_content':doc.page_content,'metadata':doc.metadata},ensure_ascii=False))
     for row, doc in zip(batch, enriched):
-        _finalize(row, doc, row['_owner'])
+        d=_finalize(row, doc, row['_owner'])
+        if d is not None: to_publish.append((row,d,row['_owner']))
+    _publish_grouped(to_publish)
 
 
-def _finalize(row, doc, owner):
-    """单行收尾：停止检查 → 失败判定 → 跳过判定 → 发布 → 清理已终结行的图片文件。"""
-    try:
-        state=stopped(row['job_id'])
-        if state:
-            update(row['id'],owner,state=state)
-            return
-        if doc.metadata.get('vision_status') in ('failed','timeout'):
-            raise RuntimeError('Vision returned failure: '+json.dumps({k: val for k,val in doc.metadata.items() if k in ('vision_status','vision_error_type','vision_http_status','http_status','provider_used','model_used','vision_error')},ensure_ascii=False))
-        if not doc.page_content.strip() or doc.metadata.get('is_content') is False:
-            update(row['id'],owner,state='skipped')
-            return
-        publish(row,doc,owner)
-    except Exception as e:
-        logger.exception(f'Image enhancement item {row["id"]} failed')
-        update(row['id'],owner,state='failed',error=str(e)[:1000])
+def _release_image_if_terminal(row):
     # Only terminal rows release their image. The database and result remain queryable.
     with connect() as c:
         final=c.execute('SELECT state FROM import_vision_items WHERE id=?',(row['id'],)).fetchone()
@@ -221,6 +235,47 @@ def _finalize(row, doc, owner):
         p=Path(json.loads(row['document'])['metadata'].get('image_path',''))
         from config.path_config import get_data_dir
         if p.is_relative_to(Path(get_data_dir())/'deferred_vision') and p.is_file(): p.unlink()
+
+
+def _finalize(row, doc, owner):
+    """单行预检：停止/失败/跳过判定；可发布返回 doc，否则 None。
+
+    发布由 run_pending 按学科合并执行（publish_many）；已终结行的图片清理在这里，
+    发布成功行的清理延后到发布之后。
+    """
+    try:
+        state=stopped(row['job_id'])
+        if state:
+            update(row['id'],owner,state=state)
+            return None
+        if doc.metadata.get('vision_status') in ('failed','timeout'):
+            raise RuntimeError('Vision returned failure: '+json.dumps({k: val for k,val in doc.metadata.items() if k in ('vision_status','vision_error_type','vision_http_status','http_status','provider_used','model_used','vision_error')},ensure_ascii=False))
+        if not doc.page_content.strip() or doc.metadata.get('is_content') is False:
+            update(row['id'],owner,state='skipped')
+            return None
+        return doc
+    except Exception as e:
+        logger.exception(f'Image enhancement item {row["id"]} failed')
+        update(row['id'],owner,state='failed',error=str(e)[:1000])
+        return None
+    finally:
+        _release_image_if_terminal(row)
+
+
+def _publish_grouped(items):
+    """按学科合并发布；整批失败时逐行标 failed（update 只作用 running 行，不覆盖已终结状态）。"""
+    by_subject={}
+    for row,doc,owner in items:
+        by_subject.setdefault(row['subject_id'],[]).append((row,doc,owner))
+    for subject_id,group in by_subject.items():
+        try:
+            publish_many(subject_id,group)
+        except Exception as e:
+            logger.exception(f'Image enhancement batch publish failed: subject={subject_id}')
+            for row,doc,owner in group:
+                update(row['id'],owner,state='failed',error=str(e)[:1000])
+        for row,doc,owner in group:
+            _release_image_if_terminal(row)
 
 
 def recover():

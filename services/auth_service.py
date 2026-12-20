@@ -58,8 +58,8 @@ def _get_db() -> sqlite3.Connection:
     os.makedirs(_DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -936,14 +936,17 @@ def _seed_legacy_account() -> None:
             return
         pwd_hash, salt = _hash_password(LEGACY_DEMO_PASSWORD)
         now = _now()
-        conn.execute(
-            """INSERT INTO users
+        # INSERT OR IGNORE：多进程/多线程同时首启时，SELECT-then-INSERT 会撞
+        # users.username 唯一约束（xdist 并行收集阶段实测过）。冲突即已有账号，静默跳过。
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO users
                (id, username, display_name, password_hash, password_salt,
                 is_legacy, status, created_at, updated_at)
                VALUES (?,?,?,?,?,1,'active',?,?)""",
             (LEGACY_USERNAME, LEGACY_USERNAME, "历史数据账号", pwd_hash, salt, now, now))
         conn.commit()
-        logger.info("已创建历史保留账号 default_user（供历史数据归属与认领）")
+        if cur.rowcount:
+            logger.info("已创建历史保留账号 default_user（供历史数据归属与认领）")
     finally:
         conn.close()
 

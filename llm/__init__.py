@@ -91,12 +91,6 @@ def get_llm(
             
             return Response(result.get("answer", ""))
         
-        def stream(self, messages, **kwargs):
-            """流式调用（简化实现，实际使用时可能需要完善）"""
-            # 暂时使用非流式调用模拟流式
-            response = self.invoke(messages, **kwargs)
-            yield response
-    
     return LLMWrapper(provider, temperature, max_tokens)
 
 

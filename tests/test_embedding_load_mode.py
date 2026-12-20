@@ -367,26 +367,11 @@ class TestRetrievalDegradation(unittest.TestCase):
                                    "vector_available": False,
                                    "bm25_available": True,
                                    "fallback_reason": "embedding_load_failed",
-                               }), \
-             mock.patch.object(rag_service, "rerank_documents") as mock_rerank:
-            # 直接调用模块内部逻辑路径：retrieve_context需要配置，改用diagnostics辅助判断
-            # 验证诊断读取本身
+                               }):
+            # 验证诊断读取本身（旧 rerank_documents 已删除：生产精排走
+            # reranker.rerank + query_processor.post_fusion_rerank_and_diversify）
             diag = rag_service.get_retrieval_diagnostics()
             self.assertEqual(diag["retrieval_mode"], "bm25_degraded")
-            mock_rerank.assert_not_called()
-
-    def test_reranker_reuses_same_embedding(self):
-        """Rerank复用get_embedding_model单例"""
-        fake = FakeEmbeddings()
-        docs = self._make_bm25_docs()
-        with mock.patch.object(rag_service, "get_embedding_model", return_value=fake) as mk, \
-             mock.patch.object(rag_service, "settings", None):
-            # rerank_documents依赖settings仅通过配置读取，此处直接测其调用embedding
-            try:
-                rag_service.rerank_documents("干涉", docs, top_k=2)
-            except Exception:
-                pass
-            self.assertGreaterEqual(mk.call_count, 1)
 
 
 class TestRagReadiness(unittest.TestCase):

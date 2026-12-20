@@ -15,6 +15,7 @@
 
 import os
 import sqlite3
+import threading
 from datetime import date, datetime
 from typing import Any, Dict, Optional
 
@@ -47,22 +48,34 @@ def _db_path():
     return get_data_dir() / "usage_ledger.db"
 
 
+# 建表/WAL 每路径只做一次：record 挂在每次成功 LLM 调用上，
+# 此前每次记账都重跑 DDL+WAL PRAGMA（高频路径的冗余初始化）。
+_INIT_DONE: set = set()
+_INIT_LOCK = threading.Lock()
+
+
 def _connect() -> sqlite3.Connection:
     path = _db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=5)
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS usage_counters (
-               day TEXT NOT NULL,
-               kind TEXT NOT NULL,
-               subject_id TEXT NOT NULL DEFAULT '',
-               count INTEGER NOT NULL DEFAULT 0,
-               updated_at TEXT NOT NULL,
-               PRIMARY KEY (day, kind, subject_id)
-           )"""
-    )
+    key = str(path)
+    if key not in _INIT_DONE:
+        with _INIT_LOCK:
+            if key not in _INIT_DONE:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS usage_counters (
+                           day TEXT NOT NULL,
+                           kind TEXT NOT NULL,
+                           subject_id TEXT NOT NULL DEFAULT '',
+                           count INTEGER NOT NULL DEFAULT 0,
+                           updated_at TEXT NOT NULL,
+                           PRIMARY KEY (day, kind, subject_id)
+                       )"""
+                )
+                conn.commit()
+                _INIT_DONE.add(key)
     return conn
 
 

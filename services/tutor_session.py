@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 import socket
@@ -109,17 +110,27 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+# 每个 DB 路径只做一次建表/WAL/补列：append_event 在每个 SSE delta 都会取连接，
+# 此前每次连接都重跑 3 条 DDL + PRAGMA table_info，长回答上百 delta 即上百次冗余初始化。
+_INIT_DONE: set = set()
+_INIT_LOCK = threading.Lock()
+
+
 def _get_db() -> sqlite3.Connection:
     os.makedirs(_DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute(_SESSIONS_DDL)
-    conn.execute(_TURNS_DDL)
-    conn.execute(_EVENTS_DDL)
-    _ensure_columns(conn)
-    conn.commit()
+    if DB_PATH not in _INIT_DONE:
+        with _INIT_LOCK:
+            if DB_PATH not in _INIT_DONE:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(_SESSIONS_DDL)
+                conn.execute(_TURNS_DDL)
+                conn.execute(_EVENTS_DDL)
+                _ensure_columns(conn)
+                conn.commit()
+                _INIT_DONE.add(DB_PATH)
     return conn
 
 

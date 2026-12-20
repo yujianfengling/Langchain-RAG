@@ -30,7 +30,6 @@ from utils.logger import logger
 MAX_ROUNDS = 6          # 最多模型轮次
 MAX_TOOL_CALLS = 12     # 最多工具调用次数
 MAX_SECONDS = 180       # 单轮总耗时上限
-HISTORY_TURNS = 6       # 带多少轮历史给模型
 TUTOR_OUTPUT_TOKENS = 1024     # tutor 单轮输出预留（用于请求预算；不足以覆盖长回答时靠流式）
 INPUT_TOO_LONG_MESSAGE = ("当前问题与必要的系统指令合计已超出上下文窗口，"
                           "无法在不破坏指令的前提下压缩。请缩短问题或到新会话中继续。")
@@ -251,11 +250,12 @@ def _history_with_summary(user_id: str, subject_id: str, conversation_id: Option
         return [], ""
     from services import context_budget as cb
 
-    turns = tutor_session.list_turns(user_id, subject_id, limit=60)
+    # SQL 层按会话过滤：跨会话取最近 60 轮再 Python 过滤，会在多会话并行时
+    # 静默丢失目标会话的早期历史。
+    turns = tutor_session.list_turns(user_id, subject_id, limit=60,
+                                     conversation_id=conversation_id)
     picked: List[Dict[str, Any]] = []
     for turn in reversed(turns):
-        if turn.get("conversation_id") != conversation_id:
-            continue
         if exclude_turn_id and turn.get("id") == exclude_turn_id:
             continue
         if turn.get("status") != tutor_session.STATE_SUCCEEDED or not turn.get("answer"):
@@ -296,6 +296,10 @@ def _summarize_turns(previous_summary: str,
     now = time.time()
     if now - _TUTOR_SUMMARY_LAST.get(key, 0.0) < _TUTOR_SUMMARY_THROTTLE_SECONDS:
         return ""
+    # 节流字典按轮次键不断变化，设上限防止进程长跑无界增长
+    if len(_TUTOR_SUMMARY_LAST) > 1024:
+        for k in sorted(_TUTOR_SUMMARY_LAST, key=_TUTOR_SUMMARY_LAST.get)[:512]:
+            _TUTOR_SUMMARY_LAST.pop(k, None)
     _TUTOR_SUMMARY_LAST[key] = now
     try:
         from services.ai_service import call_llm
@@ -830,7 +834,8 @@ def _fallback_answer(provider, messages: List[Dict[str, Any]], tool_ctx: tutor_t
     result = tutor_tools.execute_tool("search_materials", {"query": question, "top_k": 6},
                                       tool_ctx)
     if result.get("sources"):
-        yield {"type": "sources", "sources": result["sources"]}
+        # 经 emit 落库：降级回答也要能断线重放（裸 yield 不写事件表，刷新后该段丢失）
+        yield emit("sources", {"sources": result["sources"]})
     context = result.get("snippet") or ""
     system = messages[0]["content"] if messages else ""
     user_prompt = (f"学生问题：{question}\n\n"
@@ -842,11 +847,10 @@ def _fallback_answer(provider, messages: List[Dict[str, Any]], tool_ctx: tutor_t
                 [{"role": "system", "content": system},
                  {"role": "user", "content": user_prompt}], temperature=0.3, max_tokens=2048):
             chunks.append(piece)
-            yield {"type": "delta", "content": piece}
+            yield emit("delta", {"content": piece})
     except Exception as e:
         logger.error(f"降级回答失败: {e}")
         raise
-        return
     answer_parts.append("".join(chunks))
 
 

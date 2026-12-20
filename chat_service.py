@@ -60,22 +60,11 @@ def _load_rag() -> bool:
 
 # 导入提示词模板
 try:
-    from prompts import get_education_prompt_with_context, get_education_prompt_with_history
+    from prompts import get_education_prompt_with_context, get_education_system_prompt
     PROMPTS_AVAILABLE = True
 except ImportError as e:
     PROMPTS_AVAILABLE = False
     _PROMPTS_IMPORT_ERROR = str(e)
-
-# 导入日志
-# 导入用户画像模块（V2.6 Agent自我学习）
-# 阶段一说明：学习记录统一走事件层（services.learning_events）并归属真实用户，
-# 不再直接调用 learning_loop 的旧回调（那些回调会按"行为"直接抬高掌握度）。
-try:
-    from services.user_profiler import record_interaction
-    from services.adaptive_retriever import get_personalized_system_prompt
-    AGENT_AVAILABLE = True
-except ImportError:
-    AGENT_AVAILABLE = False
 
 from utils.logger import logger
 
@@ -96,7 +85,9 @@ def _default_top_k() -> int:
 
 
 _DEFAULT_TOP_K = 5      # 保底常量
-_DEFAULT_SYSTEM_MESSAGE = "你是一名智慧教育助手。"
+# 简洁版核心准则（依据优先/结论先行/防重复/公式可读）统一放 system 消息，
+# user prompt 只携带资料/历史/问题与引用要求（见 get_education_prompt_with_context）。
+_DEFAULT_SYSTEM_MESSAGE = get_education_system_prompt()
 
 # 结构化学习模式（V2.5.1）：对应 message_type
 # smart_note/quiz 依赖 RAG + 知识库就绪守卫；summary/explanation/advice 纯 LLM
@@ -986,7 +977,7 @@ def _record_structured_interaction(
         return
     data = payload if isinstance(payload, dict) else {}
     key = (f"{event_type}:{message_id}" if message_id
-           else f"{event_type}:{conversation_id or '-'}:{abs(hash(question))}")
+           else f"{event_type}:{conversation_id or '-'}:{_stable_question_hash(question)}")
     try:
         from services.learning_events import emit_event
         emit_event(
@@ -1003,6 +994,12 @@ def _record_structured_interaction(
         )
     except Exception as e:
         logger.warning(f"记录结构化学习事件失败（不影响生成结果）: {e}")
+
+
+def _stable_question_hash(question: str) -> str:
+    """跨进程稳定哈希：str hash 随 PYTHONHASHSEED 进程随机化，重启后幂等键失效会重复记录。"""
+    import hashlib
+    return hashlib.sha256((question or "").encode("utf-8")).hexdigest()[:16]
 
 
 def _record_chat_interaction(
@@ -1024,7 +1021,8 @@ def _record_chat_interaction(
     """
     if not user_id:
         return
-    key = f"chat:{message_id}" if message_id else f"chat:{conversation_id}:{abs(hash(question))}"
+    key = (f"chat:{message_id}" if message_id
+           else f"chat:{conversation_id}:{_stable_question_hash(question)}")
     try:
         from services.learning_events import emit_event
         emit_event(
@@ -1194,6 +1192,10 @@ def _summarize_history(conversation_id: str, previous_summary: str,
     now = _time.time()
     if now - _SUMMARY_LAST.get(conversation_id, 0.0) < _SUMMARY_THROTTLE_SECONDS:
         return ""
+    # 节流字典按会话键只增不减，设上限防止进程长跑无界增长
+    if len(_SUMMARY_LAST) > 1024:
+        for k in sorted(_SUMMARY_LAST, key=_SUMMARY_LAST.get)[:512]:
+            _SUMMARY_LAST.pop(k, None)
     _SUMMARY_LAST[conversation_id] = now
 
     try:
@@ -1271,50 +1273,11 @@ def check_chat_service_status() -> Dict[str, Any]:
 
 
 # 便捷函数
-def quick_chat(question: str, subject_id: Optional[str] = None,
-               user_id: Optional[str] = None) -> str:
-    """
-    快速问答（简化接口，供脚本/调试使用）
-
-    Args:
-        question: 用户问题
-        subject_id: 学科ID（可选）
-        user_id: 用户ID（可选；无用户上下文时不写学习记录，避免误记到他人名下）
-
-    Returns:
-        AI回答字符串
-
-    Raises:
-        RuntimeError: 问答失败
-    """
-    response = chat_with_ai(question, subject_id, user_id=user_id)
-    if response["success"]:
-        # V2.6: 记录用户交互（Agent自我学习）——必须有真实用户归属
-        if AGENT_AVAILABLE and user_id:
-            try:
-                record_interaction(
-                    user_id=user_id,
-                    interaction_type="chat",
-                    subject_id=subject_id,
-                    question=question,
-                    answer=response.get("answer", ""),
-                    model_used=response.get("model"),
-                    latency=response.get("latency"),
-                    )
-            except Exception as e:
-                logger.warning(f"记录交互失败（不影响主流程）: {e}")
-
-        return response["answer"]
-    else:
-        raise RuntimeError(response["error"])
-
-
 # 公开API
 __all__ = [
     "chat_with_ai",
     "chat_stream",
     "check_chat_service_status",
-    "quick_chat",
 ]
 
 

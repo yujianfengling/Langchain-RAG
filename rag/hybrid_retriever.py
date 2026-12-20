@@ -208,7 +208,21 @@ def _current_tokenizer_mode() -> str:
         return "char"
 
 
+# 并发首查同一学科时避免重复 pickle 加载+重建 postings（双检锁）
+_bm25_load_lock = threading.Lock()
+
+
 def _load_bm25_index(subject_id: str) -> bool:
+    """从磁盘加载BM25索引到内存（线程安全；已在内存则直接返回）。"""
+    if subject_id in _bm25_retrievers and not _bm25_retrievers[subject_id].is_empty:
+        return True  # 已在内存中
+    with _bm25_load_lock:
+        if subject_id in _bm25_retrievers and not _bm25_retrievers[subject_id].is_empty:
+            return True
+        return _load_bm25_index_from_disk(subject_id)
+
+
+def _load_bm25_index_from_disk(subject_id: str) -> bool:
     """
     从磁盘加载BM25索引到内存
     

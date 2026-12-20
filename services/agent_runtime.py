@@ -95,15 +95,25 @@ class AgentRuntimeError(Exception):
         super().__init__(message)
 
 
+# 建表/WAL 每路径只做一次：一次 Agent 运行约 30+ 次取连接，
+# 此前每次都重跑 2 条 DDL+WAL PRAGMA。
+_INIT_DONE: set = set()
+_INIT_LOCK = threading.Lock()
+
+
 def _get_db() -> sqlite3.Connection:
     os.makedirs(_DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute(_RUNS_DDL)
-    conn.execute(_STEPS_DDL)
-    conn.commit()
+    if DB_PATH not in _INIT_DONE:
+        with _INIT_LOCK:
+            if DB_PATH not in _INIT_DONE:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(_RUNS_DDL)
+                conn.execute(_STEPS_DDL)
+                conn.commit()
+                _INIT_DONE.add(DB_PATH)
     return conn
 
 

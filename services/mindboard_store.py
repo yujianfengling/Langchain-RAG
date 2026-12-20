@@ -44,8 +44,8 @@ def _get_db() -> sqlite3.Connection:
     from services.turn_execution import connect
     conn = connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(_DDL)
     conn.commit()
     return conn

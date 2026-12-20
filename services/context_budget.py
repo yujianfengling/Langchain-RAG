@@ -108,8 +108,9 @@ def count_tokens(text: str) -> int:
             return len(enc.encode(str(text)))
         except Exception:
             pass
-    # 中文约 1 token ≈ 1.5 字符；chars/4 是保守估计（宁多算，不超窗）。
-    return max(1, len(str(text)) // 4)
+    # 无 tiktoken 时的兜底：中文约 1~2 token/字，chars/4 会低估 4~8 倍导致超窗；
+    # chars/2 对中文保守（宁多算），英文会高估但方向安全。
+    return max(1, len(str(text)) // 2)
 
 
 def _content_text(content: Any) -> str:

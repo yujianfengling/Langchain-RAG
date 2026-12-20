@@ -63,7 +63,6 @@ ENV_VAR_MAPPING = {
     "deepseek": "DEEPSEEK_API_KEY",
     "qwen": "DASHSCOPE_API_KEY",
     "qwen-vision": "DASHSCOPE_API_KEY",
-    "mimo-vision": "MIMO_API_KEY",  # 已弃用
     "mimo-asr": "MIMO_API_KEY",     # ASR 复用 MiMo API Key
 }
 

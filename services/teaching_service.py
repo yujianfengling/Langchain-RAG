@@ -288,6 +288,13 @@ def join_class_by_code(user_id: str, code: str) -> Dict[str, Any]:
         td.audit(klass["course_id"], user_id, "member.join", "class", klass["id"],
                  {"source": "code"})
         logger.info(f"学生加入班级: user={user_id} class={klass['id']}")
+        # 迟入班补建已发布作业的任务：否则该生作答无法归属作业、永远无法标记完成。
+        # 补建失败不影响入班本身（打开作业时还有自愈兜底）。
+        try:
+            from services import assignment_service
+            assignment_service.materialize_published_tasks(user_id, klass["id"])
+        except Exception as e:
+            logger.warning(f"入班补建作业任务失败（不影响入班）: {e}")
     return {"class": td.get_class(klass["id"]), "course": course,
             "member": member, "already_member": already}
 

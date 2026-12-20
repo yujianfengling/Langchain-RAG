@@ -44,41 +44,6 @@ def get_education_system_prompt_expanded() -> str:
 - **下一步建议**：给出一句具体可执行的巩固方向（如做哪类题或回看哪个前置概念）。"""
 
 
-def get_education_user_prompt(
-    question: str,
-    context: Optional[str] = None,
-    history: Optional[str] = None
-) -> str:
-    """
-    获取教育场景的用户提示词
-    
-    Args:
-        question: 用户问题
-        context: RAG检索到的上下文
-        history: 格式化的历史对话
-        
-    Returns:
-        用户提示词字符串
-    """
-    prompt_parts = []
-    
-    # 添加知识库上下文
-    if context:
-        prompt_parts.append(f"以下是相关的课程知识：\n{context}")
-    
-    # 添加对话历史
-    if history:
-        prompt_parts.append(f"以下是之前的对话记录：\n{history}")
-    
-    # 添加当前问题
-    prompt_parts.append(f"学生问题：{question}")
-    
-    # 添加回答要求
-    prompt_parts.append("请根据以上信息回答学生问题。如果知识库没有相关内容，请说明并尝试提供一般性建议。")
-    
-    return "\n\n".join(prompt_parts)
-
-
 def get_education_prompt_with_context(
     question: str,
     context: str,
@@ -97,8 +62,10 @@ def get_education_prompt_with_context(
     Returns:
         完整的提示词字符串
     """
-    # 构建完整提示词
-    prompt_parts = [get_education_system_prompt()]
+    # 核心准则只放在 system 消息（chat_service 按简洁/详细二选一），
+    # 不再整段内嵌进 user prompt：避免每轮重复开销，也避免详细模式下
+    # system(展开) 与 user 内嵌(简洁 200~450 字) 两套指令互相冲突。
+    prompt_parts = []
 
     # 添加知识库上下文
     if context:
@@ -128,87 +95,8 @@ def get_education_prompt_with_context(
     return "".join(prompt_parts)
 
 
-def get_education_prompt_with_history(
-    question: str,
-    history: List[Dict[str, str]],
-    max_turns: int = 5
-) -> str:
-    """
-    获取带历史记录的教育提示词
-    
-    Args:
-        question: 用户问题
-        history: 对话历史列表
-        max_turns: 最大保留轮数
-        
-    Returns:
-        完整的提示词字符串
-    """
-    # 格式化历史记录
-    formatted_history = _format_history(history, max_turns)
-    
-    # 构建完整提示词
-    prompt_parts = [get_education_system_prompt()]
-    
-    # 添加对话历史
-    if formatted_history:
-        prompt_parts.append(f"\n\n以下是之前的对话记录：\n{formatted_history}")
-    
-    # 添加当前问题
-    prompt_parts.append(f"\n\n学生问题：{question}")
-    
-    # 添加回答要求
-    # 要求标注来源编号，便于前端区分"实际引用"与"仅检索到"
-    prompt_parts.append(
-        "\n\n请根据以上信息回答学生问题。"
-        "若你使用了「相关的课程知识」中的内容，请在相应结论后用 [编号] 标注来源"
-        "（编号与课程知识片段开头的 [1][2] 对应，可标多个）；"
-        "没有使用资料的部分不要标注编号，也绝不编造来源。"
-        "如果知识库没有相关内容，请如实说明，并只提供一般性建议。")
-    
-    return "".join(prompt_parts)
-
-
-def _format_history(
-    history: List[Dict[str, str]],
-    max_turns: int = 5
-) -> str:
-    """
-    格式化对话历史
-    
-    Args:
-        history: 对话历史列表
-        max_turns: 最大保留轮数
-        
-    Returns:
-        格式化的历史字符串
-    """
-    if not history:
-        return ""
-    
-    # 限制历史轮数
-    recent_history = history[-max_turns * 2:]  # 每轮包含user和assistant
-    
-    formatted_parts = []
-    for i, msg in enumerate(recent_history):
-        role = msg.get("role", "").lower()
-        content = msg.get("content", "").strip()
-        
-        if not content:
-            continue
-        
-        if role == "user":
-            formatted_parts.append(f"学生：{content}")
-        elif role == "assistant":
-            formatted_parts.append(f"助手：{content}")
-    
-    return "\n".join(formatted_parts)
-
-
 # 公开API
 __all__ = [
     "get_education_system_prompt",
-    "get_education_user_prompt",
-    "get_education_prompt_with_context",
-    "get_education_prompt_with_history"
+    "get_education_prompt_with_context"
 ]

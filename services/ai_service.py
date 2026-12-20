@@ -565,7 +565,10 @@ def retrieve_and_build_context(
     context_docs = get_rag_context(question, subject_id, top_k, min_score=min_score,
                                    viewer_user_id=viewer_user_id)
     # 1.5 有效性校验：已删除/已替换掉的资料不得进入上下文与来源
-    #     （不依赖"删除后重建成功"，重建失败或未完成时同样生效）
+    #     （不依赖"删除后重建成功"，重建失败或未完成时同样生效）。
+    #     注意：chat 直连 get_rag_context 不做这层——既有契约保护未登记的历史内容
+    #     不被误伤（test_unknown_filename_in_course_subject_is_kept）；chat 的删除防护
+    #     由可见性过滤承担。覆盖上传后的陈旧窗口是已知限制（提示重新构建）。
     context_docs = _filter_existing_materials(context_docs, subject_id, viewer_user_id)
     context_used = len(context_docs) > 0
     

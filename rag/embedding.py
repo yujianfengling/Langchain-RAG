@@ -1,4 +1,4 @@
-﻿"""
+"""
 Embedding模块
 负责管理本地Embedding模型，提供文本向量化功能
 使用LangChain Embeddings接口，支持HuggingFace模型
@@ -614,30 +614,15 @@ def get_embedding_for_index(meta: Any = None):
     cloud_model = os.getenv("EMBEDDING_CLOUD_MODEL", "text-embedding-v4")
     if provider == "dashscope" or provider == "cloud" or model == cloud_model:
         return _get_cloud_model()
-    if provider == "local" or provider == "":
-        prev = os.environ.get("EMBEDDING_PROVIDER")
-        os.environ["EMBEDDING_PROVIDER"] = "local"
-        try:
-            return get_embedding_model()
-        finally:
-            if prev is None:
-                os.environ.pop("EMBEDDING_PROVIDER", None)
-            else:
-                os.environ["EMBEDDING_PROVIDER"] = prev
-    if model:
-        prev = os.environ.get("EMBEDDING_PROVIDER")
-        os.environ["EMBEDDING_PROVIDER"] = "local"
-        try:
-            return get_embedding_model()
-        finally:
-            if prev is None:
-                os.environ.pop("EMBEDDING_PROVIDER", None)
-            else:
-                os.environ["EMBEDDING_PROVIDER"] = prev
+    # 显式 provider 参数，不改写进程级环境变量：
+    # 此前临时置 EMBEDDING_PROVIDER=local 会让并发线程为云端索引误选本地编码器
+    if provider == "local" or provider == "" or model:
+        return get_embedding_model(provider_override="local")
     return None
 
 
-def get_embedding_model(force_reload: bool = False) -> Embeddings:
+def get_embedding_model(force_reload: bool = False,
+                        provider_override: Optional[str] = None) -> Embeddings:
     """
     获取Embedding模型实例（线程安全单例）
 
@@ -648,6 +633,8 @@ def get_embedding_model(force_reload: bool = False) -> Embeddings:
 
     Args:
         force_reload: 强制重新加载（失败后的明确人工重试入口）
+        provider_override: 显式指定提供方（local/cloud），不改写环境变量；
+            供按索引 meta 选编码器的调用方使用，避免并发 env 竞态
 
     Returns:
         Embeddings模型实例
@@ -662,7 +649,7 @@ def get_embedding_model(force_reload: bool = False) -> Embeddings:
     # 云端是**可选**路径：只有显式 EMBEDDING_PROVIDER=cloud 才会走这里，
     # 此时直接返回云端适配器，**不加载/下载任何本地模型**。
     # 默认（local）走下面的本地 BGE 加载；云端缺 key 也不会把默认路径带崩。
-    if get_embedding_provider() == "cloud":
+    if (provider_override or get_embedding_provider()) == "cloud":
         return _get_cloud_model(force_reload)
 
     if not HUGGINGFACE_AVAILABLE:

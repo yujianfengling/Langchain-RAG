@@ -118,7 +118,7 @@ def build_knowledge_base(
         subject_id: 学科ID（用于隔离知识库）
         chunk_size: 文本块大小（None=读配置 CHUNK_SIZE，默认500）
         chunk_overlap: 文本块重叠大小（None=读配置 CHUNK_OVERLAP，默认50）
-        chunk_min_length: 最小 chunk 字符数（None=读配置 CHUNK_MIN_LENGTH，默认120）
+        chunk_min_length: 最小 chunk 字符数（None=读配置 CHUNK_MIN_LENGTH，默认90）
         persist_dir: 向量索引输出目录（可选）。原子发布传 staging 目录，
                      构建期间线上目录保持原样；缺省用默认学科目录。
         bm25_dir: BM25 输出目录（可选）。同上，原子发布传 staging 目录。
@@ -155,10 +155,11 @@ def build_knowledge_base(
         if chunk_overlap is None:
             chunk_overlap = int(getattr(settings.rag, "chunk_overlap", 50))
         if chunk_min_length is None:
-            chunk_min_length = int(getattr(settings.rag, "chunk_min_length", 120))
+            chunk_min_length = int(getattr(settings.rag, "chunk_min_length", 90))
     chunk_size = 500 if chunk_size is None else chunk_size
     chunk_overlap = 50 if chunk_overlap is None else chunk_overlap
-    chunk_min_length = 120 if chunk_min_length is None else chunk_min_length
+    # 兜底与配置默认值/过滤端一致（90），避免配置缺失时两端行为分叉
+    chunk_min_length = 90 if chunk_min_length is None else chunk_min_length
     
     try:
         # 读取配置
@@ -325,101 +326,6 @@ def load_knowledge_base(subject_id: str) -> Any:
         raise RuntimeError(f"加载知识库失败: {str(e)}")
 
 
-def rerank_documents(
-    question: str,
-    documents: List[Document],
-    top_k: int = 5
-) -> List[Document]:
-    """
-    对检索结果进行重排序（Rerank）
-
-    v2.6 修复（性能 + 有效性）：
-    此前实现对**每一篇**文档调用 embed_query 重新编码（实测 8.4ms/条，
-    100 候选 = 841ms），而且这些向量在 FAISS 检索时刚刚算过、却被丢弃，
-    属于纯重复计算；同时 rerank 只改变排序、不改变召回集合，
-    实测开关对 recall@5 的影响恒为 0。
-
-    现在的策略（按优先级）：
-    1. 若候选来自检索且已带分数（metadata['retrieval_score']），直接复用
-       —— **零额外前向计算**；
-    2. 否则用 embed_documents **一次性批量**编码（实测 2ms/条，比逐条快 4 倍以上）。
-    
-    Args:
-        question: 用户问题
-        documents: 待重排序的文档列表
-        top_k: 返回的文档数量
-        
-    Returns:
-        重排序后的文档列表
-    """
-    if not documents:
-        return []
-
-    if not LOCAL_MODULES_AVAILABLE:
-        return documents[:top_k]
-
-    # 策略 1：复用检索阶段已算出的分数（最省）
-    scored = []
-    reused = 0
-    for doc in documents:
-        meta = getattr(doc, 'metadata', {}) or {}
-        s = meta.get('retrieval_score')
-        if s is not None:
-            try:
-                scored.append((doc, float(s)))
-                reused += 1
-                continue
-            except (TypeError, ValueError):
-                pass
-        scored.append((doc, None))
-
-    if reused == len(documents):
-        scored.sort(key=lambda x: x[1], reverse=True)
-        logger.debug(f"Rerank 复用检索分数: {len(documents)} 篇（0 次额外编码）")
-        return [d for d, _ in scored[:top_k]]
-
-    # 策略 2：批量编码（比逐条 embed_query 快 4 倍以上）
-    try:
-        embedding_model = get_embedding_model()
-        query_embedding = embedding_model.embed_query(question)
-
-        need = [(i, d) for i, (d, s) in enumerate(scored) if s is None]
-        if need:
-            texts = [
-                (d.page_content if hasattr(d, 'page_content') else str(d))
-                for _, d in need
-            ]
-            # 一次性批量编码，而非 N 次 embed_query
-            doc_vectors = embedding_model.embed_documents(texts)
-            import numpy as _np
-            q = _np.asarray(query_embedding, dtype='float32')
-            qn = float(_np.linalg.norm(q)) or 1.0
-            M = _np.asarray(doc_vectors, dtype='float32')
-            norms = _np.linalg.norm(M, axis=1)
-            norms[norms == 0] = 1.0
-            sims = (M @ q) / (norms * qn)      # 向量化计算，替代 Python 三重循环
-            for (i, _), sim in zip(need, sims):
-                scored[i] = (scored[i][0], float(sim))
-
-        scored.sort(key=lambda x: (x[1] is None, -(x[1] or 0.0)))
-
-        result = []
-        for doc, score in scored[:top_k]:
-            if hasattr(doc, 'metadata'):
-                doc.metadata['rerank_score'] = float(score or 0.0)
-            result.append(doc)
-
-        logger.debug(
-            f"Rerank 批量编码完成: {len(documents)} 篇（复用 {reused} 篇，"
-            f"新编码 {len(need)} 篇）→ {len(result)} 个结果")
-        return result
-
-    except Exception as e:
-        logger.warning(f"Rerank失败，返回原始排序: {str(e)}")
-        return documents[:top_k]
-
-
-
 def _cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
     """计算两个向量的余弦相似度"""
     import math
@@ -550,7 +456,7 @@ def retrieve_context(
             results = vector_store.similarity_search(question, top_k)
             return results
         else:
-            # 搜索所有学科
+            # 搜索所有学科（无学科指定时的向量兜底路径）
             results = []
             vector_store_base = Path(_VECTOR_STORE_BASE)
             
@@ -560,13 +466,12 @@ def retrieve_context(
             embeddings = get_embedding_model()
             
             for subject_dir in vector_store_base.iterdir():
-                if subject_dir.is_dir():
+                # 旁挂目录（.building/.old/.prev/.bak）不是学科，加载它们会召回
+                # 未发布/旧版本内容；并走 GlobalFAISS 缓存，避免每次全量磁盘加载
+                if subject_dir.is_dir() and not is_index_sidecar(subject_dir.name):
                     try:
-                        vector_store = load_vector_store(
-                            collection_name=subject_dir.name,
-                            embeddings=embeddings,
-                            persist_dir=str(subject_dir)
-                        )
+                        vector_store = GlobalFAISS.get(
+                            subject_dir.name, embeddings, str(subject_dir))
                         if vector_store:
                             subject_results = vector_store.similarity_search(question, top_k)
                             results.extend(subject_results)
@@ -680,43 +585,6 @@ def build_context(documents: List[Document], max_chars: Optional[int] = None,
         raise RuntimeError(f"构建上下文失败: {str(e)}")
 
 
-def get_subject_retriever(subject_id: str, search_kwargs: Optional[Dict[str, Any]] = None) -> Any:
-    """
-    获取学科的Retriever对象
-    
-    Args:
-        subject_id: 学科ID
-        search_kwargs: 搜索参数（默认{"k": 4}）
-        
-    Returns:
-        LangChain Retriever对象
-        
-    Raises:
-        ImportError: 缺少必要的依赖模块
-        ValueError: 学科ID为空
-        RuntimeError: 获取失败
-    """
-    # 检查依赖
-    if not LOCAL_MODULES_AVAILABLE:
-        raise ImportError(f"无法导入本地模块: {IMPORT_ERROR}")
-    
-    # 参数验证
-    if not subject_id or not subject_id.strip():
-        raise ValueError("学科ID不能为空")
-    
-    try:
-        # 加载知识库
-        vector_store = load_knowledge_base(subject_id)
-        
-        # 获取Retriever
-        retriever = get_retriever(vector_store, search_kwargs=search_kwargs)
-        
-        return retriever
-        
-    except Exception as e:
-        raise RuntimeError(f"获取Retriever失败: {str(e)}")
-
-
 def list_available_subjects() -> List[str]:
     """
     列出所有可用的学科知识库
@@ -790,105 +658,13 @@ def delete_knowledge_base(subject_id: str) -> bool:
         raise RuntimeError(f"删除知识库失败: {str(e)}")
 
 
-def rebuild_knowledge_base(
-    subject_id: str,
-    chunk_size: int = 500,
-    chunk_overlap: int = 50
-) -> Any:
-    """
-    重建学科知识库（删除旧知识库并重新构建）
-    
-    Args:
-        subject_id: 学科ID
-        chunk_size: 文本块大小（默认500）
-        chunk_overlap: 文本块重叠大小（默认50）
-        
-    Returns:
-        新构建的Chroma向量存储实例
-        
-    Raises:
-        ImportError: 缺少必要的依赖模块
-        ValueError: 学科ID为空
-        FileNotFoundError: 学科资料目录不存在
-        RuntimeError: 重建失败
-    """
-    # 检查依赖
-    if not LOCAL_MODULES_AVAILABLE:
-        raise ImportError(f"无法导入本地模块: {IMPORT_ERROR}")
-    
-    # 参数验证
-    if not subject_id or not subject_id.strip():
-        raise ValueError("学科ID不能为空")
-    
+def _cross_encoder_rerank_enabled() -> bool:
+    """Cross-Encoder 精排的真实开关（rag/reranker.enabled，读 RERANK_ENABLED）"""
     try:
-        # 1. 删除旧知识库（如果存在）
-        persist_directory = os.path.join(_VECTOR_STORE_BASE, _safe_dir_name(subject_id))
-        persist_path = Path(persist_directory)
-        
-        if persist_path.exists():
-            shutil.rmtree(persist_path)
-        
-        # 2. 查找学科资料目录
-        subject_data_dir = Path(os.path.join(_SUBJECTS_DATA_BASE, subject_id))
-        if not subject_data_dir.exists():
-            raise FileNotFoundError(f"学科资料目录不存在: {subject_data_dir}")
-        
-        # 3. 加载学科资料
-        documents = load_documents(str(subject_data_dir))
-        if not documents:
-            raise ValueError(f"学科资料目录为空: {subject_data_dir}")
-        
-        # 4. 重新构建知识库
-        vector_store = build_knowledge_base(
-            documents=documents,
-            subject_id=subject_id,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap
-        )
-        
-        return vector_store
-        
-    except Exception as e:
-        raise RuntimeError(f"重建知识库失败: {str(e)}")
-
-
-def get_knowledge_base_info(subject_id: str) -> Dict[str, Any]:
-    """
-    获取学科知识库信息
-    
-    Args:
-        subject_id: 学科ID
-        
-    Returns:
-        知识库信息字典
-    """
-    info = {
-        'subject_id': subject_id,
-        'exists': False,
-        'document_count': 0,
-        'persist_directory': os.path.join(_VECTOR_STORE_BASE, _safe_dir_name(subject_id))
-    }
-    
-    try:
-        # 检查目录是否存在
-        persist_path = Path(info['persist_directory'])
-        if not persist_path.exists():
-            return info
-        
-        info['exists'] = True
-        
-        # 尝试加载知识库获取详细信息
-        try:
-            vector_store = load_knowledge_base(subject_id)
-            collection_info = vector_store._collection.count() if hasattr(vector_store, '_collection') else 0
-            info['document_count'] = collection_info
-        except Exception as e:
-            logger.debug(f"获取知识库详情失败: {e}")
-        
-        return info
-        
+        from .reranker import enabled
+        return bool(enabled())
     except Exception:
-        return info
+        return False
 
 
 def check_rag_service_status() -> Dict[str, Any]:
@@ -920,7 +696,9 @@ def check_rag_service_status() -> Dict[str, Any]:
         'features': {
             'semantic_split': CONFIG_AVAILABLE and settings.USE_SEMANTIC_SPLIT,
             'bm25_retrieval': HYBRID_AVAILABLE and CONFIG_AVAILABLE and settings.USE_BM25,
-            'rerank': CONFIG_AVAILABLE and settings.USE_RERANK,
+            # 真实精排开关是 RERANK_ENABLED（Cross-Encoder，默认关）；
+            # 遗留配置 RAG_USE_RERANK 不控制精排，状态页必须如实反映
+            'rerank': _cross_encoder_rerank_enabled(),
             'rrf_fusion': HYBRID_AVAILABLE,
             'multimodal': MULTIMODAL_AVAILABLE,
         }

@@ -44,8 +44,8 @@ def _conn() -> sqlite3.Connection:
     os.makedirs(get_data_dir(), exist_ok=True)
     conn = sqlite3.connect(_db_path(), timeout=15)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS lecture_notes (
             id TEXT PRIMARY KEY,

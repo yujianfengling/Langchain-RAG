@@ -379,6 +379,26 @@ def get_question_public(question_id: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def get_questions_public_map(question_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """批量取题目公开视图（单查询；与逐个 get_question_public 完全等价，供列表接口用）。"""
+    if not question_ids:
+        return {}
+    conn = _get_db()
+    try:
+        marks = ",".join("?" for _ in question_ids)
+        rows = conn.execute(
+            f"SELECT * FROM quiz_questions WHERE id IN ({marks})",
+            list(question_ids)).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            item = to_public(row)
+            item["subject_id"] = row["subject_id"]
+            out[row["id"]] = item
+        return out
+    finally:
+        conn.close()
+
+
 def get_question_admin(question_id: str) -> Optional[Dict[str, Any]]:
     """获取题目（含标准答案），仅服务端内部使用"""
     conn = _get_db()

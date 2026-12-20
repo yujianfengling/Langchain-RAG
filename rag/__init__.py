@@ -32,12 +32,8 @@ from .rag_service import (
     load_knowledge_base,
     retrieve_context,
     build_context,
-    rerank_documents,
-    get_subject_retriever,
     list_available_subjects,
-    get_knowledge_base_info,
     delete_knowledge_base,
-    rebuild_knowledge_base,
     check_rag_service_status,
     get_rag_readiness
 )
@@ -85,12 +81,8 @@ __all__ = [
     "load_knowledge_base",
     "retrieve_context",
     "build_context",
-    "rerank_documents",
-    "get_subject_retriever",
     "list_available_subjects",
-    "get_knowledge_base_info",
     "delete_knowledge_base",
-    "rebuild_knowledge_base",
     "check_rag_service_status",
     "get_rag_readiness",
 

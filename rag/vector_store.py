@@ -261,7 +261,7 @@ def filter_documents_by_min_length(
 
     Args:
         docs: 待过滤文档
-        min_length: 最小字符数；None 时读配置 CHUNK_MIN_LENGTH（默认 120）
+        min_length: 最小字符数；None 时读配置 CHUNK_MIN_LENGTH（默认 90）
         min_keep_ratio: 最少保留比例（低于此值触发放宽）
         absolute_floor: 放宽后的绝对下限
 
@@ -646,13 +646,17 @@ def load_vector_store(
             return None
         
         # 加载FAISS索引
-        # 同写入路径：FAISS 要求整个路径为 ASCII，故先复制到系统临时目录再读。
+        # FAISS 要求整个路径为 ASCII：非 ASCII 路径才复制到系统临时目录再读；
+        # 默认数据目录与 base64 学科目录都是纯 ASCII，直接读省一次全量复制。
         # 该开销只在缓存未命中时发生（GlobalFAISS 会持有实例）。
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_index = os.path.join(tmp_dir, "index.faiss")
-            shutil.copy2(index_path, tmp_index)
-            index = faiss.read_index(tmp_index)
+        if index_path.isascii():
+            index = faiss.read_index(index_path)
+        else:
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_index = os.path.join(tmp_dir, "index.faiss")
+                shutil.copy2(index_path, tmp_index)
+                index = faiss.read_index(tmp_index)
         
         # 加载文档数据
         with open(docs_path, 'rb') as f:
@@ -1123,9 +1127,10 @@ def add_documents_to_store(
     与 `add_documents()`（按 collection_name 的通用包装）的区别：
     - 入参是**原始 subject_id**（中文等），内部统一转 safe_name，
       避免调用方各自拼目录名导致 BM25 与 FAISS 命名空间不一致；
-    - 追加后**同步失效 BM25 索引**：BM25 是独立持久化的，
-      不同步就会出现"FAISS 有新内容、BM25 没有"的条目数不一致
-      （AGENTS.md 第 6 节要求两者一致）。
+    - 追加后**同步向 BM25 追加并持久化**（绝不删除磁盘索引）：
+      删除会让混合检索静默退化为纯向量、新内容永远进不了 BM25；
+      同步追加保持 FAISS/BM25 条目一一对应（AGENTS.md 第 6 节 invariant）。
+      BM25 缺失/版本不符/条目数不一致时按 FAISS 全量语料重建，自愈恢复一致。
 
     Args:
         docs: 待追加的 Document 列表
@@ -1134,7 +1139,7 @@ def add_documents_to_store(
         create_if_missing: 索引不存在时是否新建（False 则抛错）
 
     Returns:
-        {"subject_id", "added", "total", "created", "bm25_invalidated"}
+        {"subject_id", "added", "total", "created", "bm25_synced"}
 
     Raises:
         ValueError: docs 为空或 subject_id 为空
@@ -1146,7 +1151,8 @@ def add_documents_to_store(
         raise ValueError("学科ID不能为空")
 
     safe_name = _safe_dir_name(subject_id)
-    persist_dir = os.path.join(VECTOR_STORE_DIR, safe_name)
+    # 运行时解析（与检索/删除同源）：模块级常量会在导入时冻结 EDU_DATA_DIR
+    persist_dir = os.path.join(_vector_store_dir(), safe_name)
     index_path = os.path.join(persist_dir, "index.faiss")
 
     if embeddings is None:
@@ -1165,6 +1171,7 @@ def add_documents_to_store(
             chunk_size=None, chunk_overlap=None)
         GlobalFAISS.put(safe_name, store)
         created = True
+        before = 0
     else:
         # 走缓存（命中则复用，未命中则加载）
         # 注意：必须传 embeddings —— 若缓存未命中而走重载，
@@ -1177,15 +1184,33 @@ def add_documents_to_store(
         logger.info(
             f"增量入库完成: subject={subject_id} {before} → {store.count()} 条")
 
-    # BM25 必须同步失效：它是独立持久化的，不失效就会与 FAISS 条目数不一致
-    bm25_invalidated = False
+    # BM25 同步追加（绝不删除磁盘索引）：删除会使混合检索静默退化为纯向量，
+    # 且新内容直到手动整库重建前都进不了 BM25。条目数与 FAISS 不一致时全量重建自愈。
+    bm25_synced = False
     try:
-        from rag.hybrid_retriever import clear_index
-        clear_index(subject_id)
-        bm25_invalidated = True
+        from rag import hybrid_retriever as hr
+        from rag.bm25_retriever import BM25Retriever
+        hr._load_bm25_index(subject_id)
+        bm25 = hr._bm25_retrievers.get(subject_id)
+        if bm25 is not None and not bm25.is_empty and bm25.doc_count == before:
+            bm25.add_documents(docs)
+        else:
+            bm25 = BM25Retriever()
+            bm25.add_documents(store.documents)
+            hr._bm25_retrievers[subject_id] = bm25
+        build_id = None
+        try:
+            meta_path = hr._get_bm25_index_path(subject_id).parent / hr.BM25_META_FILE
+            if meta_path.exists():
+                with open(meta_path, encoding="utf-8") as f:
+                    build_id = json.load(f).get("build_id")
+        except Exception:
+            pass
+        hr._save_bm25_index(subject_id, bm25, build_id=build_id)
+        bm25_synced = True
     except Exception as e:
         logger.warning(
-            f"BM25 索引失效失败（FAISS 已更新，两者可能暂时不一致，"
+            f"BM25 同步失败（FAISS 已更新，两者可能暂时不一致，"
             f"建议重建该学科知识库）: {e}")
 
     return {
@@ -1193,7 +1218,7 @@ def add_documents_to_store(
         "added": len(docs),
         "total": store.count(),
         "created": created,
-        "bm25_invalidated": bm25_invalidated,
+        "bm25_synced": bm25_synced,
     }
 
 

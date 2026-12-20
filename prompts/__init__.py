@@ -5,15 +5,11 @@
 
 from .education_prompt import (
     get_education_system_prompt,
-    get_education_user_prompt,
-    get_education_prompt_with_context,
-    get_education_prompt_with_history
+    get_education_prompt_with_context
 )
 
 # 公开API
 __all__ = [
     "get_education_system_prompt",
-    "get_education_user_prompt",
-    "get_education_prompt_with_context",
-    "get_education_prompt_with_history"
+    "get_education_prompt_with_context"
 ]

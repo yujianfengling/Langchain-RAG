@@ -9,6 +9,8 @@
   学生的个人计划与 Agent 调整**只能更早、不能推后**（该规则已在 plan_adjustment 中实现）。
 - 发布是幂等的：同一次作业不会给学生重复堆任务。
 - 草稿状态学生完全不可见（学生接口只返回 published/closed）。
+- **作答归属**：作业只统计 source_task_id 属于本作业任务的作答；自主练习/聊天/复习重做
+  不计入作业（同一题被多次作业复用、或多班共用时不会串）。迟入班学生在入班时补建任务。
 """
 
 import json
@@ -257,36 +259,19 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
     due = assignment.get("due_date")
     _validate_due(due)
 
-    from services import learning_service
-    from services import plan_adjustment
-
     created, skipped, failed = [], [], []
     for member in td.list_members(assignment["class_id"], status="active"):
         student_id = member["user_id"]
         try:
-            existed = bool(learning_service.find_teacher_tasks(student_id, assignment_id))
-            task_id = learning_service.create_teacher_task(
-                student_id, course["subject_id"],
-                title=f"【{course['title']}】{assignment['title']}",
-                description=assignment.get("description") or "教师布置的作业",
-                task_type="QUIZ" if assignment["assign_type"] == "quiz" else "PRACTICE",
-                knowledge_point="、".join(assignment.get("knowledge_points") or []) or None,
-                planned_date=due,
-                estimated_minutes=int(assignment.get("estimated_minutes") or 30),
-                source_id=assignment_id)
-            if not task_id:
-                failed.append({"user_id": student_id, "reason": "任务创建失败"})
+            r = _ensure_student_task(student_id, course, assignment)
+            if not r["task_id"]:
+                failed.append({"user_id": student_id,
+                               "reason": r.get("error") or "任务创建失败"})
                 continue
-            entry = {"user_id": student_id, "task_id": task_id}
-            (skipped if existed else created).append(entry)
-            if due:
-                # 教师固定截止：写入约束（学生侧只能更早，不能推后）
-                try:
-                    plan_adjustment.set_constraints(
-                        student_id, course["subject_id"], teacher_deadline=due)
-                except Exception as e:
-                    failed.append({"user_id": student_id,
-                                   "reason": f"截止时间写入失败：{e}"})
+            entry = {"user_id": student_id, "task_id": r["task_id"]}
+            (skipped if r["existed"] else created).append(entry)
+            if r.get("error"):
+                failed.append({"user_id": student_id, "reason": r["error"]})
         except Exception as e:
             failed.append({"user_id": student_id, "reason": str(e)})
 
@@ -297,6 +282,57 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
     return {"assignment": published, "already_published": False,
             "created": created, "skipped": skipped, "failed": failed,
             "student_count": len(td.list_members(assignment["class_id"], status="active"))}
+
+
+def _ensure_student_task(student_id: str, course: Dict[str, Any],
+                         assignment: Dict[str, Any]) -> Dict[str, Any]:
+    """为单个学生幂等物化作业任务，并写入教师截止约束。
+
+    发布与迟入班补建共用，保证任务口径一致。
+    返回 {"task_id", "existed", "error"?}；任务创建失败时 task_id=None。
+    """
+    from services import learning_service, plan_adjustment
+    existed = bool(learning_service.find_teacher_tasks(student_id, assignment["id"]))
+    task_id = learning_service.create_teacher_task(
+        student_id, course["subject_id"],
+        title=f"【{course['title']}】{assignment['title']}",
+        description=assignment.get("description") or "教师布置的作业",
+        task_type="QUIZ" if assignment["assign_type"] == "quiz" else "PRACTICE",
+        knowledge_point="、".join(assignment.get("knowledge_points") or []) or None,
+        planned_date=assignment.get("due_date"),
+        estimated_minutes=int(assignment.get("estimated_minutes") or 30),
+        source_id=assignment["id"])
+    if not task_id:
+        return {"task_id": None, "existed": existed, "error": "任务创建失败"}
+    result: Dict[str, Any] = {"task_id": task_id, "existed": existed}
+    if assignment.get("due_date"):
+        # 教师固定截止：写入约束（学生侧只能更早，不能推后）
+        try:
+            plan_adjustment.set_constraints(
+                student_id, course["subject_id"], teacher_deadline=assignment["due_date"])
+        except Exception as e:
+            result["error"] = f"截止时间写入失败：{e}"
+    return result
+
+
+def materialize_published_tasks(user_id: str, class_id: str) -> int:
+    """为（迟）入班学生补建该班所有已发布作业的任务（幂等）。
+
+    发布只对当时在班学生生效；之后入班的学生若没有任务，作答将无法归属到作业、
+    也永远无法标记完成。入班时调用本函数补齐。返回确保存在的任务数。
+    """
+    klass = td.get_class(class_id)
+    course = td.get_course(klass["course_id"]) if klass else None
+    if not klass or not course:
+        return 0
+    ensured = 0
+    for a in td.list_assignments_for_classes([class_id], status="published"):
+        r = _ensure_student_task(user_id, course, a)
+        if r["task_id"]:
+            ensured += 1
+        else:
+            logger.warning(f"入班补建作业任务失败: user={user_id} assignment={a['id']}")
+    return ensured
 
 
 def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] = None,
@@ -344,11 +380,20 @@ def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] 
 def list_teacher_assignments(user_id: str, course_id: str,
                              class_id: Optional[str] = None) -> List[Dict[str, Any]]:
     access.require_course_teacher(user_id, course_id)
+    from services import quiz_service
+    rows = td.list_assignments(course_id=course_id, class_id=class_id)
+    if not rows:
+        return []
+    # 批量取题目与统计：此前逐作业回查题目、逐题查公开视图、逐学生查任务/作答（N+1）
+    qmap = td.assignment_questions_map([a["id"] for a in rows])
+    all_qids = list(dict.fromkeys(q for qs in qmap.values() for q in qs))
+    qpub = quiz_service.get_questions_public_map(all_qids)
+    stats = _publish_stats_batch(rows)
     out = []
-    for a in td.list_assignments(course_id=course_id, class_id=class_id):
-        quest = _assignment_questions_public(a["id"])
-        published = _publish_stats(a)
-        out.append({**a, "questions": quest, "publish_stats": published})
+    for a in rows:
+        questions = [{**qpub[q], "channel": "teacher_assignment", "channel_label": "教师作业"}
+                     for q in qmap.get(a["id"], []) if q in qpub]
+        out.append({**a, "questions": questions, "publish_stats": stats[a["id"]]})
     return out
 
 
@@ -385,44 +430,75 @@ def _assignment_questions_public(assignment_id: str) -> List[Dict[str, Any]]:
 
 
 def _publish_stats(assignment: Dict[str, Any]) -> Dict[str, Any]:
-    """发布范围与完成情况（按学生任务与作答记录统计）"""
-    if assignment["status"] == "draft":
-        return {"published": False}
+    """发布范围与完成情况（单作业入口；口径与批量版完全一致）"""
+    return _publish_stats_batch([assignment])[assignment["id"]]
+
+
+def _publish_stats_batch(assignments: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """批量计算发布统计（按作业 id 键控）。
+
+    题目/任务/作答各一次批量查询，替代逐作业×逐学生的 N+1；
+    作答归属口径不变：只认 source_task_id 属于该生本作业任务的作答。
+    """
     from services import learning_service
-    members = td.list_members(assignment["class_id"], status="active")
-    # 列表接口（td.list_assignments）不返回 question_ids，这里按需回查，
-    # 否则"已作答人数"会永远算成 0（统计必须与真实记录一致）
-    qids = assignment.get("question_ids")
-    if qids is None:
-        qids = (td.get_assignment(assignment["id"]) or {}).get("question_ids") or []
-    attempted_students, completed = set(), 0
-    for member in members:
-        tasks = [t for t in learning_service.find_teacher_tasks(
-            member["user_id"], assignment["id"])]
-        if tasks and all(t.get("status") == "COMPLETED" for t in tasks):
-            completed += 1
-        if qids and _student_answered_any(member["user_id"], qids):
-            attempted_students.add(member["user_id"])
-    return {
-        "published": True,
-        "student_count": len(members),
-        "task_completed_count": completed,
-        "answered_student_count": len(attempted_students),
-        "question_count": len(qids),
-    }
+    out: Dict[str, Dict[str, Any]] = {}
+    published = []
+    for a in assignments:
+        if a["status"] == "draft":
+            out[a["id"]] = {"published": False}
+        else:
+            published.append(a)
+    if not published:
+        return out
+    aids = [a["id"] for a in published]
+    qmap = td.assignment_questions_map(aids)
+    members_by_class: Dict[str, List[Dict[str, Any]]] = {}
+    for a in published:
+        if a["class_id"] not in members_by_class:
+            members_by_class[a["class_id"]] = td.list_members(a["class_id"], status="active")
+    all_uids = list({m["user_id"] for ms in members_by_class.values() for m in ms})
+    tasks_multi = learning_service.find_teacher_tasks_multi(all_uids, aids)
+    all_qids = list({q for qs in qmap.values() for q in qs})
+    all_tids = [t["id"] for ts in tasks_multi.values() for t in ts]
+    answered = _answered_user_task_pairs(all_uids, all_qids, all_tids)
+    for a in published:
+        qids = qmap.get(a["id"], [])
+        members = members_by_class[a["class_id"]]
+        attempted_students, completed = set(), 0
+        for member in members:
+            uid = member["user_id"]
+            tasks = tasks_multi.get((uid, a["id"]), [])
+            if tasks and all(t.get("status") == "COMPLETED" for t in tasks):
+                completed += 1
+            if qids and any((uid, t["id"]) in answered for t in tasks):
+                attempted_students.add(uid)
+        out[a["id"]] = {
+            "published": True,
+            "student_count": len(members),
+            "task_completed_count": completed,
+            "answered_student_count": len(attempted_students),
+            "question_count": len(qids),
+        }
+    return out
 
 
-def _student_answered_any(user_id: str, question_ids: List[str]) -> bool:
+def _answered_user_task_pairs(user_ids: List[str], question_ids: List[str],
+                              task_ids: List[str]) -> set:
+    """(user_id, source_task_id) 集合：存在归属作答的学生-任务对（单查询）。"""
     from services import quiz_service
-    if not question_ids:
-        return False
+    if not user_ids or not question_ids or not task_ids:
+        return set()
     conn = quiz_service._get_db()
     try:
-        marks = ",".join("?" for _ in question_ids)
-        row = conn.execute(
-            f"SELECT 1 FROM quiz_attempts WHERE user_id=? AND question_id IN ({marks}) LIMIT 1",
-            [user_id, *question_ids]).fetchone()
-        return row is not None
+        umarks = ",".join("?" for _ in user_ids)
+        qmarks = ",".join("?" for _ in question_ids)
+        tmarks = ",".join("?" for _ in task_ids)
+        rows = conn.execute(
+            f"""SELECT DISTINCT user_id, source_task_id FROM quiz_attempts
+               WHERE user_id IN ({umarks}) AND question_id IN ({qmarks})
+                 AND source_task_id IN ({tmarks})""",
+            [*user_ids, *question_ids, *task_ids]).fetchall()
+        return {(r["user_id"], r["source_task_id"]) for r in rows}
     finally:
         conn.close()
 
@@ -437,21 +513,35 @@ def list_student_assignments(user_id: str, course_id: Optional[str] = None,
     class_ids = [class_id] if class_id else access.student_class_ids(user_id)
     if class_id:
         access.require_class_member(user_id, class_id)
+    rows = [a for a in td.list_assignments_for_classes(class_ids, status=None)
+            if a["status"] != "draft"  # 草稿对学生完全不可见
+            and (not course_id or a["course_id"] == course_id)]
+    if not rows:
+        return []
+    from services import learning_service, quiz_service
+    # 批量查询替代逐作业 N+1（题目/任务/作答各一次）；归属口径与详情接口一致。
+    # 题目列表以 assignment_questions 表为权威（列表接口返回不含 question_ids，
+    # 历史 B4 缺陷即由此而来）。
+    aids = [a["id"] for a in rows]
+    qmap = td.assignment_questions_map(aids)
+    all_qids = list(dict.fromkeys(q for qs in qmap.values() for q in qs))
+    qpub = quiz_service.get_questions_public_map(all_qids)
+    tasks_map = learning_service.find_teacher_tasks_map(user_id, aids)
+    all_tids = [t["id"] for ts in tasks_map.values() for t in ts]
+    grouped = _student_attempts_grouped(user_id, all_qids, all_tids)
+    klass_cache: Dict[str, Dict[str, Any]] = {}
+    course_cache: Dict[str, Dict[str, Any]] = {}
     out = []
-    for a in td.list_assignments_for_classes(class_ids, status=None):
-        if a["status"] == "draft":
-            continue  # 草稿对学生完全不可见
-        if course_id and a["course_id"] != course_id:
-            continue
-        klass = td.get_class(a["class_id"]) or {}
-        course = td.get_course(a["course_id"]) or {}
-        # 修复 B4（2026-10-03）：`td.list_assignments_for_classes` 的返回**不含
-        # question_ids**，于是 `_student_attempt_map(user_id, [])` 恒为空 →
-        # 学生端作业列表"已作答 X / N"永远是 0（见交付报告 B4）。
-        # 同类隐患此前只在 `_publish_stats` 修过；这里按需回查一次，与详情接口同口径。
-        detail = td.get_assignment(a["id"]) or {}
-        qids = detail.get("question_ids") or (a.get("question_ids") or [])
-        attempts = _student_attempt_map(user_id, qids)
+    for a in rows:
+        qids = qmap.get(a["id"], [])
+        tids = {t["id"] for t in tasks_map.get(a["id"], [])}
+        attempts = {qid: item for (tid, qid), item in grouped.items() if tid in tids}
+        if a["class_id"] not in klass_cache:
+            klass_cache[a["class_id"]] = td.get_class(a["class_id"]) or {}
+        if a["course_id"] not in course_cache:
+            course_cache[a["course_id"]] = td.get_course(a["course_id"]) or {}
+        questions = [{**qpub[q], "channel": "teacher_assignment", "channel_label": "教师作业"}
+                     for q in qids if q in qpub]
         out.append({
             "id": a["id"],
             "title": a["title"],
@@ -459,11 +549,11 @@ def list_student_assignments(user_id: str, course_id: Optional[str] = None,
             "due_date": a["due_date"],
             "status": a["status"],
             "course_id": a["course_id"],
-            "course_title": course.get("title"),
+            "course_title": course_cache[a["course_id"]].get("title"),
             "class_id": a["class_id"],
-            "class_name": klass.get("name"),
+            "class_name": klass_cache[a["class_id"]].get("name"),
             "knowledge_points": a.get("knowledge_points") or [],
-            "questions": _assignment_questions_public(a["id"]),
+            "questions": questions,
             "submitted": len(attempts),
             "question_count": len(qids),
             "results": attempts,
@@ -472,43 +562,66 @@ def list_student_assignments(user_id: str, course_id: Optional[str] = None,
     return out
 
 
-def _student_attempt_map(user_id: str, question_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    """学生对本次作业各题的作答结果（已判分；含教师改判与评语回流）"""
+def _attempt_row_item(r: Any) -> Dict[str, Any]:
+    """作答行 → 前端结果项（含教师改判回流）；列表/详情共用同一投影。"""
+    item: Dict[str, Any] = {
+        "is_correct": None if r["is_correct"] is None else bool(r["is_correct"]),
+        "attempt_no": r["attempt_no"],
+        "grade_status": r["grade_status"],
+        "created_at": r["created_at"],
+        "ai_feedback": r["ai_feedback"],
+    }
+    if r["teacher_is_correct"] is not None:
+        item["teacher_regraded"] = True
+        item["teacher_is_correct"] = bool(r["teacher_is_correct"])
+        item["teacher_reason"] = r["teacher_reason"]
+        item["teacher_graded_at"] = r["teacher_graded_at"]
+        item["orig_is_correct"] = (
+            None if r["orig_is_correct"] is None else bool(r["orig_is_correct"])
+        )
+    return item
+
+
+def _student_attempts_grouped(user_id: str, question_ids: List[str],
+                              task_ids: List[str]) -> Dict[tuple, Dict[str, Any]]:
+    """(source_task_id, question_id) → 归属范围内最新一次作答（单查询）。
+
+    归属口径：只统计 source_task_id 属于给定任务的作答。自主练习/聊天/复习重做
+    （无任务或属于其它任务）不计入——同一题被两次作业复用、或学生自主练习时，
+    不会把别处的答案串进本作业；错题重做也不会改写历史作业结果。
+    """
     from services import learning_data, quiz_service
-    if not question_ids:
+    if not question_ids or not task_ids:
         return {}
     conn = quiz_service._get_db()
     try:
         learning_data.ensure_columns(conn, "quiz_attempts")
         marks = ",".join("?" for _ in question_ids)
+        tmarks = ",".join("?" for _ in task_ids)
         rows = conn.execute(
-            f"""SELECT question_id, is_correct, attempt_no, created_at, grade_status,
-                       orig_is_correct, teacher_is_correct, teacher_reason, teacher_graded_at,
-                       ai_feedback
+            f"""SELECT question_id, source_task_id, is_correct, attempt_no, created_at,
+                       grade_status, orig_is_correct, teacher_is_correct, teacher_reason,
+                       teacher_graded_at, ai_feedback
                 FROM quiz_attempts WHERE user_id=? AND question_id IN ({marks})
+                  AND source_task_id IN ({tmarks})
                 ORDER BY attempt_no ASC""",
-            [user_id, *question_ids]).fetchall()
+            [user_id, *question_ids, *task_ids]).fetchall()
     finally:
         conn.close()
-    out: Dict[str, Dict[str, Any]] = {}
+    out: Dict[tuple, Dict[str, Any]] = {}
     for r in rows:
-        item: Dict[str, Any] = {
-            "is_correct": None if r["is_correct"] is None else bool(r["is_correct"]),
-            "attempt_no": r["attempt_no"],
-            "grade_status": r["grade_status"],
-            "created_at": r["created_at"],
-            "ai_feedback": r["ai_feedback"],
-        }
-        if r["teacher_is_correct"] is not None:
-            item["teacher_regraded"] = True
-            item["teacher_is_correct"] = bool(r["teacher_is_correct"])
-            item["teacher_reason"] = r["teacher_reason"]
-            item["teacher_graded_at"] = r["teacher_graded_at"]
-            item["orig_is_correct"] = (
-                None if r["orig_is_correct"] is None else bool(r["orig_is_correct"])
-            )
-        out[r["question_id"]] = item
+        out[(r["source_task_id"], r["question_id"])] = _attempt_row_item(r)
     return out
+
+
+def _student_attempt_map(user_id: str, question_ids: List[str],
+                         task_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """学生对本次作业各题的作答结果（已判分；含教师改判与评语回流）。
+
+    每题取归属范围内 attempt_no 最大的一次；归属口径见 _student_attempts_grouped。
+    """
+    grouped = _student_attempts_grouped(user_id, question_ids, task_ids)
+    return {qid: item for (_tid, qid), item in grouped.items()}
 
 
 def assignment_for_student(user_id: str, assignment_id: str) -> Dict[str, Any]:
@@ -521,12 +634,18 @@ def assignment_for_student(user_id: str, assignment_id: str) -> Dict[str, Any]:
     access.require_class_member(user_id, assignment["class_id"])
     course = td.get_course(assignment["course_id"]) or {}
     tasks = _student_tasks(user_id, assignment_id)
+    if not tasks and assignment["status"] == "published" and course:
+        # 自愈：入班补建上线前的存量迟入班学生没有任务，打开作业时补建（幂等），
+        # 否则其作答永远无法归属到本作业。
+        _ensure_student_task(user_id, course, assignment)
+        tasks = _student_tasks(user_id, assignment_id)
     return {
         **assignment,
         "course_title": course.get("title"),
         "questions": _assignment_questions_public(assignment_id),
         "my_tasks": tasks,
-        "results": _student_attempt_map(user_id, assignment.get("question_ids") or []),
+        "results": _student_attempt_map(user_id, assignment.get("question_ids") or [],
+                                       [t["id"] for t in tasks]),
     }
 
 
@@ -546,14 +665,15 @@ def complete_assignment_task(user_id: str, assignment_id: str) -> Dict[str, Any]
         raise TeachingError("作业不存在", "not_found")
     access.require_class_member(user_id, assignment["class_id"])
     qids = assignment.get("question_ids") or []
-    answered = _student_attempt_map(user_id, qids)
+    tasks = _student_tasks(user_id, assignment_id)
+    answered = _student_attempt_map(user_id, qids, [t["id"] for t in tasks])
     if qids and len(answered) < len(qids):
         raise TeachingError(
             f"还有 {len(qids) - len(answered)} 道题没有作答，完成后才能标记完成",
             "invalid_request")
     from services import learning_service
     updated = []
-    for task in _student_tasks(user_id, assignment_id):
+    for task in tasks:
         if task.get("status") == "COMPLETED":
             continue
         result = learning_service.complete_task(user_id, task["id"])
@@ -565,4 +685,5 @@ __all__ = [
     "create_assignment", "generate_questions", "publish", "update_assignment",
     "list_teacher_assignments", "close_assignment",
     "list_student_assignments", "assignment_for_student", "complete_assignment_task",
+    "materialize_published_tasks",
 ]

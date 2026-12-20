@@ -18,8 +18,7 @@ from rag import (
     retrieve_context,
     build_context,
     list_available_subjects,
-    delete_knowledge_base,
-    rebuild_knowledge_base
+    delete_knowledge_base
 )
 
 

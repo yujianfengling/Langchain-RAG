@@ -103,39 +103,63 @@ async def _chat_stream_async(request: ChatRequest, user_id: Optional[str] = None
     同步 Provider 流（chat_stream）由后台线程读取，
     事件通过 asyncio.Queue 传递给本 async generator 逐块 yield。
 
-    取消传播：客户端断开 → 本生成器被取消 → finally 置 stop_event
-    → worker 线程停止迭代并 close 上游生成器（关闭 requests 连接，不再产生 token）。
+    取消传播：worker 绑定 turn_execution.Execution，客户端断开 → finally
+    主动 cancel（关闭已注册的上游 response，首 token 等待期也能立即停止计费），
+    同时置 stop_event 让 worker 停止迭代并 close 上游生成器。
 
     阶段一：user_id 由路由层从后端身份机制取得并透传，用于学习记录归属。
     """
+    import uuid
+    from services import turn_execution as tx
+
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
     stop_event = threading.Event()
+    execution = tx.Execution(turn_id=f"chat_{uuid.uuid4().hex[:8]}", seconds=600)
+
+    def _safe_put(item):
+        """线程安全入队（阻塞式背压：队满时等待而不是丢 delta，与 tutor 一致）"""
+        if stop_event.is_set():
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        except Exception:
+            return
+        while not stop_event.is_set():
+            try:
+                future.result(timeout=.1)
+                return
+            except TimeoutError:
+                continue
+            except Exception:
+                return
+        future.cancel()
 
     def _worker():
         gen = None
         try:
-            gen = chat_stream(
-                question=request.question,
-                subject_id=request.subject_id,
-                history=request.history,
-                model=request.model,
-                image_data=request.image_data,
-                image_mime_type=request.image_mime_type,
-                conversation_id=request.conversation_id,
-                mode=request.mode,
-                user_id=user_id,
-                source_filter=request.source_files,  # 资料范围（None/空 = 全部）
-            )
-            for event in gen:
-                if stop_event.is_set():
-                    # 客户端已断开：关闭上游生成器（传播到 requests 连接关闭）
-                    return
-                _safe_put(loop, queue, event)
-            _safe_put(loop, queue, None)  # 正常结束哨兵
+            with tx.bind(execution):
+                gen = chat_stream(
+                    question=request.question,
+                    subject_id=request.subject_id,
+                    history=request.history,
+                    model=request.model,
+                    image_data=request.image_data,
+                    image_mime_type=request.image_mime_type,
+                    conversation_id=request.conversation_id,
+                    mode=request.mode,
+                    user_id=user_id,
+                    source_filter=request.source_files,  # 资料范围（None/空 = 全部）
+                )
+                for event in gen:
+                    if stop_event.is_set():
+                        # 客户端已断开：关闭上游生成器（传播到 requests 连接关闭）
+                        return
+                    _safe_put(event)
+                _safe_put(None)  # 正常结束哨兵
         except Exception as e:
             logger.error(f"[ChatStream] worker 异常: {e}")
-            _safe_put(loop, queue, {"type": "error", "message": "服务器内部错误", "error_type": "unknown"})
+            _safe_put({"type": "error", "message": "服务器内部错误", "error_type": "unknown"})
         finally:
             _safe_close(gen)
 
@@ -152,17 +176,10 @@ async def _chat_stream_async(request: ChatRequest, user_id: Optional[str] = None
                 break
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
     finally:
-        # 客户端断开 / 取消 → 通知 worker 停止并关闭上游
+        # 客户端断开 / 取消 → 主动关闭上游 response（不再等下一个 chunk）并通知 worker
         stop_event.set()
+        execution.cancel()
         thread.join(timeout=2.0)
-
-
-def _safe_put(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, item):
-    """线程安全入队（loop 已关闭时静默忽略）"""
-    try:
-        loop.call_soon_threadsafe(queue.put_nowait, item)
-    except Exception:
-        pass
 
 
 def _safe_close(gen):

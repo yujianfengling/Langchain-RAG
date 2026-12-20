@@ -14,7 +14,6 @@ from chat_service import (
     chat_with_ai,
     chat_stream,
     check_chat_service_status,
-    quick_chat
 )
 
 
@@ -87,15 +86,6 @@ class TestChatService(unittest.TestCase):
         self.assertEqual(events[0]["type"], "error")
         self.assertIn("问题不能为空", events[0].get("message", events[0].get("error", "")))
     
-    def test_quick_chat_empty_question(self):
-        """
-        测试快速问答空问题处理
-        """
-        with self.assertRaises(RuntimeError) as context:
-            quick_chat("")
-        
-        self.assertIn("问题不能为空", str(context.exception))
-
 
 if __name__ == "__main__":
     unittest.main()

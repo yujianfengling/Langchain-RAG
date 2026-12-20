@@ -44,8 +44,8 @@ def _get_db() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(_AGENT_DB), exist_ok=True)
     conn = sqlite3.connect(_AGENT_DB)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     try:
         from services.learning_data import ensure_columns
         ensure_columns(conn, "knowledge_mastery")

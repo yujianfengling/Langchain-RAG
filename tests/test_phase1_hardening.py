@@ -601,9 +601,7 @@ class TestObjectLevelPermissions(HardeningTestBase):
 
         with mock.patch("chat_service.get_rag_context", return_value=[]), \
              mock.patch("chat_service._call_llm_stream",
-                        return_value=iter(["不该被写进别人会话"])), \
-             mock.patch("services.adaptive_retriever.get_personalized_system_prompt",
-                        side_effect=lambda uid, sid, base, *a, **k: base):
+                        return_value=iter(["不该被写进别人会话"])):
             r = self.req("POST", "/api/chat/stream", token=token_b,
                          json={"question": "入侵", "subject_id": SUBJECT,
                                "conversation_id": conv_a})

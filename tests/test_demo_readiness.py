@@ -118,7 +118,9 @@ def test_read_ppt_source_uses_indexed_page_instead_of_zip_bytes(tmp_path, monkey
     docs = [Document(page_content="图片独有事实 DEMO-37，绿色框包含蓝色圆。", metadata={"file_name": "course.pptx", "page": 2}),
             Document(page_content="其他页不能进入结果", metadata={"file_name": "course.pptx", "page": 1})]
     ctx = tools.ToolContext("offline-user", "demo_read_ppt", scope={"mode": "all"})
-    with patch("rag.vector_store.load_vector_store", return_value=SimpleNamespace(documents=docs)):
+    # read_source 走 GlobalFAISS 缓存入口（RAG-09）；mock 缓存层，意图不变：
+    # 必须用已入库内容，而不是 pptx 的 zip 原始字节
+    with patch("rag.vector_store.GlobalFAISS.get", return_value=SimpleNamespace(documents=docs)):
         out = tools._t_read_source(ctx, "course.pptx", page=2)
     assert out["ok"] and "DEMO-37" in out["text"]
     assert "binary-container" not in out["text"] and "其他页" not in out["text"]
@@ -132,7 +134,7 @@ def test_read_ppt_source_without_index_reports_unavailable(tmp_path, monkeypatch
     folder.mkdir(parents=True)
     (folder / "course.pptx").write_bytes(b"PK\x03\x04binary-container")
     ctx = tools.ToolContext("offline-user", "demo_no_index", scope={"mode": "all"})
-    with patch("rag.vector_store.load_vector_store", return_value=None):
+    with patch("rag.vector_store.GlobalFAISS.get", return_value=None):
         out = tools._t_read_source(ctx, "course.pptx", page=2)
     assert out["ok"] is False
     assert "text" not in out

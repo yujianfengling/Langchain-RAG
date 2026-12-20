@@ -75,8 +75,8 @@ def _get_extracted_db():
     os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = __import__('sqlite3').connect(path)
     conn.row_factory = __import__('sqlite3').Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -384,8 +384,8 @@ def add_validated_knowledge_to_kb(
             chunks = split_documents([doc])
 
             # 添加到向量存储
-            # 注意：add_documents_to_store 会同步失效该学科的 BM25 索引，
-            # 因此追加后若发现关键词检索"少内容"，需重建该学科知识库。
+            # add_documents_to_store 会同步向 BM25 追加并持久化，
+            # FAISS/BM25 条目保持一致，关键词检索不会因增量入库退化。
             result = add_documents_to_store(chunks, subject_id)
             logger.info(
                 f"增量入库: subject={subject_id} 新增 {result.get('added')} chunk, "

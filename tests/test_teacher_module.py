@@ -536,9 +536,13 @@ class TestAssignmentFlow(TeacherBase):
             assignment_service.complete_assignment_task(self.student_a, assignment["id"])
         self.assertEqual(ctx.exception.error_type, "invalid_request")  # 没作答不能算完成
 
-        from services import quiz_service
+        from services import quiz_service, learning_service
+        # 与真实前端一致（StudentCourses.submitOne）：作业页作答携带本作业任务 ID。
+        # 作答归属按任务范围统计，不带任务的自主练习不计入作业。
+        task_id = learning_service.find_teacher_tasks(
+            self.student_a, assignment["id"])[0]["id"]
         quiz_service.submit_attempt(self.student_a, assignment["question_ids"][0], "A",
-                                    client_token="done1")
+                                    client_token="done1", source_task_id=task_id)
         result = assignment_service.complete_assignment_task(self.student_a, assignment["id"])
         self.assertEqual(result["completed_tasks"], 1)
 

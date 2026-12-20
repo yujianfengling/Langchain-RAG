@@ -447,7 +447,10 @@ def _t_create_plan(ctx: ToolContext, goal: str) -> Dict[str, Any]:
 
 def _t_propose_adjustment(ctx: ToolContext) -> Dict[str, Any]:
     from services import plan_adjustment
-    key = f"tutor:{ctx.user_id}:{ctx.subject_id}"
+    from services.agent_runtime import _task_fingerprint
+    # 幂等键=当前待办任务+生效截止的指纹（与 agent_runtime 同口径）：
+    # 固定键会让任务/截止变化后永远返回首次的陈旧建议。
+    key = _task_fingerprint(ctx.user_id, ctx.subject_id)
     res = plan_adjustment.propose_schedule(ctx.user_id, ctx.subject_id,
                                            source="agent", idempotency_key=key)
     return res
@@ -589,11 +592,18 @@ def _t_read_source(ctx: ToolContext, file_name: str, page: Optional[int] = None,
         except Exception as e:
             return {"ok": False, "error": f"读取 PDF 失败: {e}"}
     elif path.suffix.lower() not in (".txt", ".md", ".csv", ".json", ".html", ".htm", ".rst", ".log"):
-        from rag.vector_store import load_vector_store
+        from rag.vector_store import GlobalFAISS, _safe_dir_name, read_index_meta
+        from rag.embedding import get_embedding_for_index
         from services.knowledge_service import get_vector_store_dir
         from services import teaching_access, material_scope
         try:
-            store = load_vector_store(persist_dir=get_vector_store_dir(ctx.subject_id))
+            # 走 GlobalFAISS 缓存：此前每次 read_source 都整库磁盘加载，
+            # Agent 一轮多次读原文即多次全量反序列化
+            persist_dir = get_vector_store_dir(ctx.subject_id)
+            meta = read_index_meta(persist_dir)
+            store = GlobalFAISS.get(_safe_dir_name(ctx.subject_id),
+                                    get_embedding_for_index(meta) if meta else None,
+                                    persist_dir)
             docs = list(store.documents) if store else []
             docs = teaching_access.filter_visible_documents(ctx.user_id, ctx.subject_id, docs)
             docs = material_scope.filter_documents_for_scope(ctx.scope, docs)

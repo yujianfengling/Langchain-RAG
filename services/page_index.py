@@ -71,8 +71,8 @@ def _conn() -> sqlite3.Connection:
     os.makedirs(get_data_dir(), exist_ok=True)
     conn = sqlite3.connect(_db_path(), timeout=15)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS pages (
             subject_id TEXT NOT NULL,
@@ -608,53 +608,59 @@ def search_pages(subject_id: str, query: str, top_k: int = 5) -> List[Dict[str, 
     top_k = max(1, min(int(top_k or 5), 20))
     conn = _conn()
     try:
+        # 打分只读 text 列：blocks_json 是大字段，5000 行全取是纯浪费；
+        # 仅对入选 top_k 的页回查整行（RAG-23）
         rows = conn.execute(
-            "SELECT * FROM pages WHERE subject_id=? LIMIT 5000", (subject_id,)).fetchall()
+            "SELECT doc_id, page_no, text FROM pages WHERE subject_id=? LIMIT 5000",
+            (subject_id,)).fetchall()
+        scored: List[tuple] = []
+        for row in rows:
+            lowered = (row["text"] or "").lower()
+            score = sum(lowered.count(token) for token in tokens)
+            if score <= 0:
+                continue
+            scored.append(((row["doc_id"], row["page_no"]), score))
+        scored.sort(key=lambda item: (-item[1], item[0][1]))
+        out: List[Dict[str, Any]] = []
+        for (doc_id, page_no), score in scored[:top_k]:
+            row = conn.execute(
+                "SELECT * FROM pages WHERE subject_id=? AND doc_id=? AND page_no=?",
+                (subject_id, doc_id, page_no)).fetchone()
+            if row is None:
+                continue
+            blocks = []
+            if "blocks_json" in row.keys():
+                try:
+                    blocks = json.loads(row["blocks_json"] or "[]")
+                except ValueError:
+                    blocks = []
+            best_block = None
+            best_score = -1
+            for block in blocks:
+                block_text = str(block.get("text") or "")
+                block_score = sum(block_text.lower().count(token) for token in tokens)
+                if block_score > best_score:
+                    best_score = block_score
+                    best_block = block
+            # 没有文本层 block 就没有坐标。整页框不是"高亮"，会让前端画一个大方框，
+            # 所以这里返回 None，由前端决定"不高亮"（2026-10-30）。
+            bbox = (best_block.get("bbox") if best_block else None) or None
+            snippet_source = (best_block.get("text") if best_block else "") or row["text"] or ""
+            out.append({
+                "doc_id": row["doc_id"],
+                "file_name": row["file_name"],
+                "page": row["page_no"],
+                "snippet": _snippet(snippet_source, tokens),
+                "block_text": (best_block.get("text") if best_block else "") or "",
+                "bbox": bbox,
+                "image_width": row["width"],
+                "image_height": row["height"],
+                "score": score,
+                "page_image_url": page_image_url(subject_id, row["doc_id"], row["page_no"]),
+            })
+        return out
     finally:
         conn.close()
-    scored: List[Dict[str, Any]] = []
-    for row in rows:
-        text = row["text"] or ""
-        lowered = text.lower()
-        score = sum(lowered.count(token) for token in tokens)
-        if score <= 0:
-            continue
-        scored.append({"row": row, "score": score})
-    scored.sort(key=lambda item: (-item["score"], item["row"]["page_no"]))
-    out: List[Dict[str, Any]] = []
-    for item in scored[:top_k]:
-        row = item["row"]
-        blocks = []
-        if "blocks_json" in row.keys():
-            try:
-                blocks = json.loads(row["blocks_json"] or "[]")
-            except ValueError:
-                blocks = []
-        best_block = None
-        best_score = -1
-        for block in blocks:
-            block_text = str(block.get("text") or "")
-            block_score = sum(block_text.lower().count(token) for token in tokens)
-            if block_score > best_score:
-                best_score = block_score
-                best_block = block
-        # 没有文本层 block 就没有坐标。整页框不是"高亮"，会让前端画一个大方框，
-        # 所以这里返回 None，由前端决定"不高亮"（2026-10-30）。
-        bbox = (best_block.get("bbox") if best_block else None) or None
-        snippet_source = (best_block.get("text") if best_block else "") or row["text"] or ""
-        out.append({
-            "doc_id": row["doc_id"],
-            "file_name": row["file_name"],
-            "page": row["page_no"],
-            "snippet": _snippet(snippet_source, tokens),
-            "block_text": (best_block.get("text") if best_block else "") or "",
-            "bbox": bbox,
-            "image_width": row["width"],
-            "image_height": row["height"],
-            "score": item["score"],
-            "page_image_url": page_image_url(subject_id, row["doc_id"], row["page_no"]),
-        })
-    return out
 
 
 def page_image_url(subject_id: str, doc_id: str, page_no: int) -> str:

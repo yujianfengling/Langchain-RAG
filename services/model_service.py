@@ -613,12 +613,21 @@ class OpenAICompatibleProvider(ModelProvider):
             f"[Chat] stream start: provider={self.model_name} model={self.config.get('model_name')} "
             f"url={url}")
 
+        # 已向客户端输出过内容后禁止重试：重试会从头重播全文，造成回答重复。
+        # 重试仅允许发生在首个内容块产出之前（连接建立/首 token 等待期失败）。
+        from services import turn_execution as tx
+        execution = tx.current()
+        yielded_any = False
         for attempt in range(max_retries):
             try:
                 import json as _json
                 _body = _json.dumps(payload, ensure_ascii=False).encode('utf-8')
                 with requests.post(url, headers=headers, data=_body,
                                    timeout=timeout, stream=True) as resp:
+                    # 绑定 Execution 时注册上游 response：客户端断开可被主动 close，
+                    # 首 token 等待期也能立即停止（与 stream_with_tools 同机制）。
+                    if execution is not None:
+                        execution.responses.append(resp)
                     # 非流式错误（4xx/5xx 在 iter_lines 前抛出）
                     if resp.status_code != 200:
                         resp.raise_for_status()
@@ -626,6 +635,8 @@ class OpenAICompatibleProvider(ModelProvider):
                     first_line_seen = False
                     # 用 bytes 行 + utf-8 解码：避免 decode_unicode 与 bytes delimiter 类型冲突
                     for raw in resp.iter_lines(decode_unicode=False):
+                        if execution is not None:
+                            execution.check()
                         if raw is None:
                             continue
                         line = raw.decode('utf-8', errors='ignore').strip()
@@ -649,6 +660,7 @@ class OpenAICompatibleProvider(ModelProvider):
                                     delta = choices[0].get("delta", {})
                                     content = delta.get("content", "")
                                     if content:
+                                        yielded_any = True
                                         yield content
                             except _json.JSONDecodeError:
                                 # 解析失败给明确错误，不静默跳过
@@ -667,6 +679,12 @@ class OpenAICompatibleProvider(ModelProvider):
                 if not _is_retryable_error(e):
                     raise ModelAPIError(f"模型API调用失败: {error_type}",
                                         status_code=status_code, error_type=error_type)
+                if yielded_any:
+                    logger.warning(
+                        f"[Chat] 流式中断（已输出内容，不重试以免重播）: {error_type}")
+                    raise ModelAPIError(
+                        f"模型 {self.config['name']} 流式响应中断: {error_type}",
+                        status_code=status_code, error_type=error_type)
                 if attempt < max_retries - 1:
                     backoff = min(
                         VISION_RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0, VISION_RETRY_JITTER),
@@ -677,6 +695,8 @@ class OpenAICompatibleProvider(ModelProvider):
                     raise ModelAPIError(f"模型 {self.config['name']} 流式调用失败: {error_type}",
                                         status_code=status_code, error_type=error_type)
             except ModelAPIError:
+                raise
+            except (tx.TurnCancelled, tx.TurnTimeout):
                 raise
             except Exception as e:
                 # 记录真实原因，不再笼统"未知错误"
@@ -732,7 +752,6 @@ MODEL_PROVIDERS = {
     "deepseek": OpenAICompatibleProvider,
     "qwen": OpenAICompatibleProvider,
     "qwen-vision": QwenVisionProvider,  # 通义千问视觉模型
-    "mimo-vision": OpenAICompatibleProvider,  # MiMo视觉模型（已弃用）
 }
 
 def get_model_provider(model_name: str = None) -> ModelProvider:

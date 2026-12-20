@@ -84,10 +84,13 @@ class IsolationBase(IsolatedDataTestCase):
                          headers=self.h(self.t_teacher))
         return course, klass, assignment, [q["id"] for q in qs]
 
-    def answer(self, token, question_id, option="A", client_token=None):
-        return self.client.post("/api/quiz/answer", headers=self.h(token),
-                                json={"question_id": question_id, "user_answer": option,
-                                      "client_token": client_token})
+    def answer(self, token, question_id, option="A", client_token=None,
+               source_task_id=None):
+        payload = {"question_id": question_id, "user_answer": option,
+                   "client_token": client_token}
+        if source_task_id:
+            payload["source_task_id"] = source_task_id
+        return self.client.post("/api/quiz/answer", headers=self.h(token), json=payload)
 
 
 class TestPersonalRecordIsolation(IsolationBase):
@@ -291,8 +294,11 @@ class TestLearningLoopConsistency(IsolationBase):
         """作业完成情况统计与原始记录一致"""
         from services import assignment_service
         tid = self.teacher_uid()
-        self.answer(self.t_s1, self.qids[0], "A", client_token="a-1")
-        self.answer(self.t_s2, self.qids[0], "A", client_token="b-1")
+        # 作业内作答携带任务 ID（与真实前端一致），归属才计入本次作业
+        task1 = self.learning.find_teacher_tasks(self.s1, self.assignment["id"])[0]["id"]
+        task2 = self.learning.find_teacher_tasks(self.s2, self.assignment["id"])[0]["id"]
+        self.answer(self.t_s1, self.qids[0], "A", client_token="a-1", source_task_id=task1)
+        self.answer(self.t_s2, self.qids[0], "A", client_token="b-1", source_task_id=task2)
         listing = self.client.get(
             f"/api/teacher/courses/{self.course['id']}/assignments",
             headers=self.h(self.t_teacher)).json()["data"]["assignments"]
@@ -315,8 +321,9 @@ class TestLearningLoopConsistency(IsolationBase):
         from services import assignment_service
         with self.assertRaises(TeachingError):
             assignment_service.complete_assignment_task(self.s1, self.assignment["id"])
+        task1 = self.learning.find_teacher_tasks(self.s1, self.assignment["id"])[0]["id"]
         for i, qid in enumerate(self.qids):
-            self.answer(self.t_s1, qid, "A", client_token=f"fin-{i}")
+            self.answer(self.t_s1, qid, "A", client_token=f"fin-{i}", source_task_id=task1)
         result = assignment_service.complete_assignment_task(self.s1, self.assignment["id"])
         self.assertEqual(result["completed_tasks"], 1)
 

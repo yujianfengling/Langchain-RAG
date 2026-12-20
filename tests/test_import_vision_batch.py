@@ -42,22 +42,27 @@ def rows():
 def test_batch_single_enrich_call(setup):
     source, docs = setup
     published = []
+    publish_calls = []
 
     def enhance(batch):
         assert len(batch) == 3
         return [Document(page_content="图片内容 " * 10, metadata=d.metadata)
                 for d in batch]
 
-    def fake_publish(row, doc, owner):
-        published.append(row["id"])
-        v.update(row["id"], owner, state="succeeded", error=None)
+    # 发布也按学科合批：同学科 3 张图只触发一次 publish_many（一次整库重建）
+    def fake_publish_many(subject_id, items):
+        publish_calls.append((subject_id, len(items)))
+        for row, doc, owner in items:
+            published.append(row["id"])
+            v.update(row["id"], owner, state="succeeded", error=None)
 
     with patch.object(v, "stopped", return_value=None), \
             patch("rag.enrichment.multimodal_enricher.MultimodalEnricher") as e, \
-            patch.object(v, "publish", side_effect=fake_publish):
+            patch.object(v, "publish_many", side_effect=fake_publish_many):
         e.return_value.enrich_images.side_effect = enhance
         v.run_pending()
     assert e.return_value.enrich_images.call_count == 1
+    assert publish_calls == [("s", 3)], "同学科必须合并为一次发布"
     assert len(published) == 3
     assert all(r["state"] == "succeeded" for r in rows())
     assert all(r["remote_started"] == 1 and r["remote_returned"] == 1 for r in rows())

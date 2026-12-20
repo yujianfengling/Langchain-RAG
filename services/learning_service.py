@@ -158,9 +158,9 @@ def _get_db() -> sqlite3.Connection:
     from services.turn_execution import connect
     conn = connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     # V2.5.2：并发写等待（默认5s），避免 database is locked
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     try:
         _ensure_base_schema(conn)
     except sqlite3.Error as e:
@@ -886,6 +886,46 @@ def find_teacher_tasks(user_id: str, source_id: str) -> List[Dict[str, Any]]:
                WHERE user_id=? AND source='teacher_assignment' AND assignment_id=?""",
             (user_id, source_id)).fetchall()
         return [_row_to_task(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def find_teacher_tasks_map(user_id: str, assignment_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """按作业批量取教师任务（单查询；与逐个 find_teacher_tasks 等价，供列表接口用）。"""
+    if not assignment_ids:
+        return {}
+    conn = _get_db()
+    try:
+        marks = ",".join("?" for _ in assignment_ids)
+        rows = conn.execute(
+            f"""SELECT * FROM learning_tasks
+               WHERE user_id=? AND source='teacher_assignment' AND assignment_id IN ({marks})""",
+            [user_id, *assignment_ids]).fetchall()
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            out.setdefault(r["assignment_id"], []).append(_row_to_task(r))
+        return out
+    finally:
+        conn.close()
+
+
+def find_teacher_tasks_multi(user_ids: List[str], assignment_ids: List[str]) -> Dict[tuple, List[Dict[str, Any]]]:
+    """(user_id, assignment_id) → 任务列表（单查询，供教师端发布统计批量计算）。"""
+    if not user_ids or not assignment_ids:
+        return {}
+    conn = _get_db()
+    try:
+        umarks = ",".join("?" for _ in user_ids)
+        amarks = ",".join("?" for _ in assignment_ids)
+        rows = conn.execute(
+            f"""SELECT * FROM learning_tasks
+               WHERE source='teacher_assignment' AND user_id IN ({umarks})
+                 AND assignment_id IN ({amarks})""",
+            [*user_ids, *assignment_ids]).fetchall()
+        out: Dict[tuple, List[Dict[str, Any]]] = {}
+        for r in rows:
+            out.setdefault((r["user_id"], r["assignment_id"]), []).append(_row_to_task(r))
+        return out
     finally:
         conn.close()
 

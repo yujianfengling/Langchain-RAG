@@ -412,7 +412,8 @@ class TestAssignmentApi(TeacherApiBase):
         self.client.post("/api/quiz/answer", headers=self.h(self.t_student),
                          json={"question_id": second["id"],
                                "user_answer": second["options"][0]["id"],
-                               "client_token": "api-flow-2"})
+                               "client_token": "api-flow-2",
+                               "source_task_id": detail["my_tasks"][0]["id"]})
         resp = self.client.post(f"/api/student/assignments/{assignment['id']}/complete",
                                 headers=self.h(self.t_student))
         self.assertEqual(resp.status_code, 200, resp.text)

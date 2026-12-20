@@ -310,7 +310,9 @@ def _subject_display_name(subject_id: str) -> str:
 
 def _quiz_from_prompt(prompt: str, topic: str, model: Optional[str]) -> List[Dict[str, Any]]:
     """让模型按统一结构出题并规范化；解析失败返回空列表（由调用方继续降级）"""
-    answer = call_llm(prompt, system_message="你是智慧教育自测题助手。", model=model)
+    # 结构化 JSON 显式给足输出预算：默认 2048 token 会截断长题单/笔记导致解析失败
+    answer = call_llm(prompt, system_message="你是智慧教育自测题助手。", model=model,
+                      max_tokens=4096)
     raw = _parse_note_json(answer)
     if not raw:
         return []
@@ -491,7 +493,9 @@ def generate_quiz(
 - **禁止出现**“知识库”“检索”“片段”“证据”“资料范围”“模型”“画像”等系统内部词。
 - 直接讲学科内容本身（确需说明来源时只说“课件/课本第 X 页”），不照抄原文中的“图7/启示1”等断章编号。
 """
-        answer = call_llm(prompt, system_message="你是智慧教育自测题助手。", model=model)
+        # 结构化 JSON 显式给足输出预算，避免长题单被默认 2048 token 截断
+        answer = call_llm(prompt, system_message="你是智慧教育自测题助手。", model=model,
+                          max_tokens=4096)
 
         raw = _parse_note_json(answer)
         if not raw:
@@ -618,7 +622,9 @@ def generate_smart_note(
         prompt = NOTE_PROMPT.format(topic=topic, context=context[:12000], facts_note=facts_note)
 
         # 3. 调用 LLM（复用 Model Provider）
-        answer = call_llm(prompt, system_message="你是智慧教育智能笔记助手。", model=model)
+        # 结构化 JSON 显式给足输出预算，避免五段笔记被默认 2048 token 截断
+        answer = call_llm(prompt, system_message="你是智慧教育智能笔记助手。", model=model,
+                          max_tokens=4096)
 
         # 4. 解析并规范化
         raw = _parse_note_json(answer)

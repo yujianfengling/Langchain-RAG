@@ -96,8 +96,8 @@ def _get_db() -> sqlite3.Connection:
     from services.turn_execution import connect
     conn = connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(_CONSTRAINTS_DDL)
     conn.execute(_ADJUSTMENTS_DDL)
     # 迁移：为旧库补 constraints_json（记录方案基于哪一版约束，确认时用于防旧方案）

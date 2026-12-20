@@ -58,8 +58,8 @@ def _get_db() -> sqlite3.Connection:
     os.makedirs(_DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -1191,6 +1191,25 @@ def list_assignments_for_classes(class_ids: List[str],
                 "SELECT COUNT(*) FROM assignment_questions WHERE assignment_id=?",
                 (d["id"],)).fetchone()[0]
             out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
+def assignment_questions_map(assignment_ids: List[str]) -> Dict[str, List[str]]:
+    """批量取作业题目列表（按 seq 有序；单查询，供列表接口消除逐作业回查）。"""
+    if not assignment_ids:
+        return {}
+    conn = _get_db()
+    try:
+        marks = ",".join("?" for _ in assignment_ids)
+        rows = conn.execute(
+            f"""SELECT assignment_id, question_id FROM assignment_questions
+               WHERE assignment_id IN ({marks}) ORDER BY assignment_id, seq""",
+            list(assignment_ids)).fetchall()
+        out: Dict[str, List[str]] = {}
+        for r in rows:
+            out.setdefault(r["assignment_id"], []).append(r["question_id"])
         return out
     finally:
         conn.close()

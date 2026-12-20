@@ -30,6 +30,8 @@ class RAGConfig(BaseConfig):
 
     # 混合检索开关（v2.6：由环境变量控制，此前是硬编码匿名类）
     use_bm25: bool = Field(True, validation_alias="RAG_USE_BM25")
+    # 遗留开关：不控制真实 Cross-Encoder 精排（真实开关是 RERANK_ENABLED，默认关，
+    # 避免默认加载 2GB 精排模型）。状态页已改为如实报告 reranker.enabled()。
     use_rerank: bool = Field(True, validation_alias="RAG_USE_RERANK")
     use_semantic_split: bool = Field(True, validation_alias="RAG_USE_SEMANTIC_SPLIT")
     rrf_k: int = Field(60, validation_alias="RRF_K")
