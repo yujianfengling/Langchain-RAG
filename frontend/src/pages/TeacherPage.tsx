@@ -370,102 +370,128 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
         </Card>
       ) : (
         <>
-          {/* 当前课程 4 项核心指标快捷卡（点击直接跳对应模块） */}
-          <Row gutter={[12, 12]} style={{ marginBottom: 14 }}>
-            <Col xs={12} md={6}>
-              <Card
-                size="small"
-                hoverable
-                onClick={() => switchSection('classes')}
-                style={{
-                  borderColor: section === 'classes' ? 'var(--color-primary-light)' : undefined,
-                  background: section === 'classes' ? 'var(--color-primary-soft-bg)' : undefined,
-                }}
-                styles={{ body: { padding: '12px 16px' } }}
-              >
-                <Statistic
-                  title="① 授课班级"
-                  value={currentCourse.class_count ?? 0}
-                  suffix="个班"
-                  prefix={<TeamOutlined style={{ color: 'var(--color-primary)' }} />}
-                />
-                <Text type={(currentCourse.class_count ?? 0) === 0 ? 'warning' : 'secondary'} style={{ fontSize: 11 }}>
-                  {(currentCourse.class_count ?? 0) === 0 ? '点击新建班级获取入班码 →' : '管理班级邀请码与成员名单'}
-                </Text>
-              </Card>
-            </Col>
+          {/* 仅在「① 班级与邀请码」概览页展开 4 张快捷大卡；进入学情/备课/作业/讲评等专注视图时收成紧凑单行条，释放首屏空间 */}
+          {section === 'classes' ? (
+            <Row gutter={[12, 12]} style={{ marginBottom: 14 }}>
+              <Col xs={12} md={6}>
+                <Card
+                  size="small"
+                  hoverable
+                  onClick={() => switchSection('classes')}
+                  style={{
+                    borderColor: 'var(--color-primary-light)',
+                    background: 'var(--color-primary-soft-bg)',
+                  }}
+                  styles={{ body: { padding: '12px 16px' } }}
+                >
+                  <Statistic
+                    title="① 授课班级"
+                    value={currentCourse.class_count ?? 0}
+                    suffix="个班"
+                    prefix={<TeamOutlined style={{ color: 'var(--color-primary)' }} />}
+                  />
+                  <Text type={(currentCourse.class_count ?? 0) === 0 ? 'warning' : 'secondary'} style={{ fontSize: 11 }}>
+                    {(currentCourse.class_count ?? 0) === 0 ? '点击新建班级获取入班码 →' : '管理班级邀请码与成员名单'}
+                  </Text>
+                </Card>
+              </Col>
 
-            <Col xs={12} md={6}>
-              <Card
-                size="small"
-                hoverable
-                onClick={() => switchSection('prep', { prep: 'materials' })}
-                style={{
-                  borderColor: section === 'prep' ? 'var(--color-primary-light)' : undefined,
-                  background: section === 'prep' ? 'var(--color-primary-soft-bg)' : undefined,
-                }}
-                styles={{ body: { padding: '12px 16px' } }}
-              >
-                <Statistic
-                  title="② 课程课件与教案"
-                  value={currentCourse.material_count ?? 0}
-                  suffix="份课件"
-                  prefix={<BookOutlined style={{ color: 'var(--color-success)' }} />}
-                />
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  教案草稿 {currentCourse.draft_plan_count ?? 0} 份 · 上传与备课
-                </Text>
-              </Card>
-            </Col>
+              <Col xs={12} md={6}>
+                <Card
+                  size="small"
+                  hoverable
+                  onClick={() => switchSection('prep', { prep: 'materials' })}
+                  styles={{ body: { padding: '12px 16px' } }}
+                >
+                  <Statistic
+                    title="② 课程课件与教案"
+                    value={currentCourse.material_count ?? 0}
+                    suffix="份课件"
+                    prefix={<BookOutlined style={{ color: 'var(--color-success)' }} />}
+                  />
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    教案草稿 {currentCourse.draft_plan_count ?? 0} 份 · 上传与备课
+                  </Text>
+                </Card>
+              </Col>
 
-            <Col xs={12} md={6}>
-              <Card
-                size="small"
-                hoverable
-                onClick={() => switchSection('assignments')}
-                style={{
-                  borderColor: section === 'assignments' ? 'var(--color-primary-light)' : undefined,
-                  background: section === 'assignments' ? 'var(--color-primary-soft-bg)' : undefined,
-                }}
-                styles={{ body: { padding: '12px 16px' } }}
-              >
-                <Statistic
-                  title="③ 作业与练习"
-                  value="组卷与批改"
-                  valueStyle={{ fontSize: 18, fontWeight: 600 }}
-                  prefix={<FormOutlined style={{ color: 'var(--color-warning)' }} />}
-                />
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  AI 定向出题、发布截止与简答批改
-                </Text>
-              </Card>
-            </Col>
+              <Col xs={12} md={6}>
+                <Card
+                  size="small"
+                  hoverable
+                  onClick={() => switchSection('assignments')}
+                  styles={{ body: { padding: '12px 16px' } }}
+                >
+                  <Statistic
+                    title="③ 作业与练习"
+                    value="组卷与批改"
+                    valueStyle={{ fontSize: 18, fontWeight: 600 }}
+                    prefix={<FormOutlined style={{ color: 'var(--color-warning)' }} />}
+                  />
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    AI 定向出题、发布截止与简答批改
+                  </Text>
+                </Card>
+              </Col>
 
-            <Col xs={12} md={6}>
-              <Card
-                size="small"
-                hoverable
-                onClick={() => switchSection('analytics', { analytics: 'class' })}
-                style={{
-                  borderColor: section === 'analytics' ? 'var(--color-primary-light)' : undefined,
-                  background: section === 'analytics' ? 'var(--color-primary-soft-bg)' : undefined,
-                }}
-                styles={{ body: { padding: '12px 16px' } }}
-              >
-                <Statistic
-                  title="④ 在班学生与学情"
-                  value={currentCourse.student_count ?? 0}
-                  suffix="名学生"
-                  prefix={<BarChartOutlined style={{ color: 'var(--color-primary-light)' }} />}
-                />
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  查看班级热力、薄弱点与单个学生情况
-                </Text>
-              </Card>
-            </Col>
-          </Row>
+              <Col xs={12} md={6}>
+                <Card
+                  size="small"
+                  hoverable
+                  onClick={() => switchSection('analytics', { analytics: 'class' })}
+                  styles={{ body: { padding: '12px 16px' } }}
+                >
+                  <Statistic
+                    title="④ 在班学生与学情"
+                    value={currentCourse.student_count ?? 0}
+                    suffix="名学生"
+                    prefix={<BarChartOutlined style={{ color: 'var(--color-primary-light)' }} />}
+                  />
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    查看班级热力、薄弱点与单个学生情况
+                  </Text>
+                </Card>
+              </Col>
+            </Row>
+          ) : (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '7px 14px',
+                marginBottom: 12,
+                background: '#fff',
+                border: '1px solid var(--color-border)',
+                borderRadius: 10,
+                fontSize: 12,
+              }}
+            >
+              <Space size={14} wrap>
+                <Button size="small" type="text" icon={<TeamOutlined style={{ color: 'var(--color-primary)' }} />} onClick={() => switchSection('classes')}>
+                  <strong>{currentCourse.class_count ?? 0}</strong> 个班
+                </Button>
+                <Button size="small" type="text" icon={<BookOutlined style={{ color: 'var(--color-success)' }} />} onClick={() => switchSection('prep', { prep: 'materials' })}>
+                  <strong>{currentCourse.material_count ?? 0}</strong> 份课件 · 教案草稿 {currentCourse.draft_plan_count ?? 0}
+                </Button>
+                <Button size="small" type="text" icon={<BarChartOutlined style={{ color: 'var(--color-primary-light)' }} />} onClick={() => switchSection('analytics', { analytics: 'class' })}>
+                  <strong>{currentCourse.student_count ?? 0}</strong> 名在班学生
+                </Button>
+              </Space>
+              {nextStepBanner && (
+                <Space size={8}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>{nextStepBanner.text}</Text>
+                  <Button size="small" type="link" style={{ padding: 0 }} onClick={nextStepBanner.onClick}>
+                    {nextStepBanner.cta} →
+                  </Button>
+                </Space>
+              )}
+            </div>
+          )}
 
-          {nextStepBanner && (
+          {section === 'classes' && nextStepBanner && (
             <Alert
               type={nextStepBanner.tone}
               showIcon

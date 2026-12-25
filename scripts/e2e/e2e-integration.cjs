@@ -226,9 +226,15 @@ async function shot(page, filename) {
     assert('D1_analytics_5state_visible', true);
     await page.waitForSelector('[data-testid="class-ranking"]', { timeout: 10000 });
     assert('D2_class_ranking_visible', true);
+    await page.waitForTimeout(350);
+    await shot(page, '01-teacher-analytics-fusion.png');
+    // 业务依据：学情页渐进分层为「总览与行动 / 知识点与图谱 / 班级对比与趋势」，两班对比收在第三视角
+    await page.click('.ant-tabs-tab:has-text("班级对比与趋势")');
     await page.waitForSelector('[data-testid="bar-compare"]', { timeout: 10000 });
     assert('D3_two_class_bar_compare_visible', true);
-    await shot(page, '01-teacher-analytics-fusion.png');
+    await shot(page, '01b-teacher-compare-trends.png');
+    await page.click('.ant-tabs-tab:has-text("总览与行动")');
+    await page.waitForSelector('[data-testid="class-ranking"]', { timeout: 10000 });
 
     // URL 刷新保持上下文
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -431,12 +437,15 @@ async function shot(page, filename) {
       && !('teacher_id' in fbPretest[0]),
       `status=${stuFb.status} len=${fbPretest.length}`);
 
-    // P1：验证学生 /me 页面能渲染脱敏「现场补测观察建议」及修复后的换行副标题
+    // P1：验证学生 /me 页面左主线「重点反馈」与右伴随栏「教师评语 / 现场补测观察建议」同屏呈现，及切换「全部知识点」
     await stuPage.goto(`${BASE}/me`, { waitUntil: 'domcontentloaded' });
+    await stuPage.waitForSelector('text=重点反馈', { timeout: 15000 });
     await stuPage.waitForSelector('text=教师评语', { timeout: 15000 });
-    await stuPage.click('text=教师评语');
     await stuPage.waitForSelector('text=现场补测观察建议', { timeout: 10000 });
     await shot(stuPage, '09-student-profile-pretest.png');
+    await stuPage.click('text=全部知识点');
+    await stuPage.waitForSelector('text=优先巩固', { timeout: 10000 });
+    await shot(stuPage, '09b-student-profile-kps.png');
     assert('P1_student_profile_shows_pretest_advice', true);
 
     const unexpectedErrors = consoleErrors.filter((e) => (

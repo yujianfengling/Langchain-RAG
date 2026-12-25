@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Col, Drawer, Empty, List, Row, Segmented, Space, Spin, Statistic, Table, Tag,
+  Alert, Button, Card, Drawer, Empty, List, Segmented, Space, Spin, Table, Tag, Tooltip,
   Typography,
 } from 'antd';
-import { ExperimentOutlined, NodeIndexOutlined, ReloadOutlined, SolutionOutlined, UnorderedListOutlined } from '@ant-design/icons';
+import {
+  ExperimentOutlined, NodeIndexOutlined, QuestionCircleOutlined, ReloadOutlined,
+  SolutionOutlined, UnorderedListOutlined,
+} from '@ant-design/icons';
 import {
   describeTeacherError,
   getStudentProfile,
@@ -136,43 +139,55 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
           <Empty description="暂无档案数据" />
         ) : (
           <div data-testid="student-profile-drawer">
-            <Row gutter={[12, 12]} className="tf-profile-section">
-              <Col xs={12} md={6}>
-                <Card size="small">
-                  <Statistic
-                    title="当前得分率"
-                    value={profile.summary.score_rate == null ? '—' : `${(profile.summary.score_rate * 100).toFixed(1)}%`}
-                  />
-                </Card>
-              </Col>
-              <Col xs={12} md={6}>
-                <Card size="small">
-                  <Statistic
-                    title="得分 / 满分"
-                    value={profile.summary.full_score > 0
-                      ? `${profile.summary.earned_score} / ${profile.summary.full_score}`
-                      : '无有效记录'}
-                  />
-                </Card>
-              </Col>
-              <Col xs={12} md={6}>
-                <Card size="small">
-                  <Statistic title="失分发现" value={profile.summary.finding_count} suffix="条" />
-                </Card>
-              </Col>
-              <Col xs={12} md={6}>
-                <Card size="small">
-                  <Statistic title="练习记录（非正式）" value={profile.summary.practice_count} suffix="条" />
-                </Card>
-              </Col>
-            </Row>
-
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message={profile.summary.separation_note}
-            />
+            {/* 单行清爽核心摘要条（把原 4 张独立大卡 + 蓝色警告条收进一条柔和摘要，让考点与图谱直接进入第一视野） */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 10,
+                padding: '10px 14px',
+                marginBottom: 12,
+                background: 'var(--color-bg-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 10,
+                fontSize: 13,
+              }}
+            >
+              <Space size={24} wrap align="center">
+                <div>
+                  <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>合并得分率</div>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 5 }}>
+                    <strong style={{ fontSize: 19, fontVariantNumeric: 'tabular-nums', color: 'var(--color-text)' }}>
+                      {profile.summary.score_rate == null ? '—' : `${(profile.summary.score_rate * 100).toFixed(1)}%`}
+                    </strong>
+                    {profile.summary.full_score > 0 && (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {profile.summary.earned_score}/{profile.summary.full_score} 分
+                      </Text>
+                    )}
+                  </div>
+                </div>
+                <div style={{ borderLeft: '1px solid var(--color-border-light)', paddingLeft: 18 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>失分发现</div>
+                  <strong style={{ fontSize: 19, fontVariantNumeric: 'tabular-nums', color: profile.summary.finding_count > 0 ? '#d97706' : 'var(--color-text)' }}>
+                    {profile.summary.finding_count} <span style={{ fontSize: 12, fontWeight: 400 }}>条</span>
+                  </strong>
+                </div>
+                <div style={{ borderLeft: '1px solid var(--color-border-light)', paddingLeft: 18 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>现场补测（非正式）</div>
+                  <strong style={{ fontSize: 19, fontVariantNumeric: 'tabular-nums', color: 'var(--color-primary)' }}>
+                    {profile.summary.practice_count} <span style={{ fontSize: 12, fontWeight: 400 }}>条</span>
+                  </strong>
+                </div>
+              </Space>
+              <Tooltip title={profile.summary.separation_note}>
+                <Text type="secondary" style={{ fontSize: 12, cursor: 'help' }}>
+                  <QuestionCircleOutlined /> 正式成绩与练习分离
+                </Text>
+              </Tooltip>
+            </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
               <Segmented

@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useReducedMotion } from 'framer-motion';
 import {
   BarChartOutlined, CheckSquareOutlined, DatabaseOutlined, EditOutlined,
-  FormOutlined, RobotOutlined, SettingOutlined, TeamOutlined,
+  FormOutlined, PushpinFilled, PushpinOutlined, RobotOutlined, SettingOutlined,
+  TeamOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import AccountMenu from '../AccountMenu';
 import { useAuth } from '../../context/AuthContext';
@@ -27,9 +28,19 @@ interface ShellItem {
   search?: string;
 }
 
+const NAV_PIN_KEY = 'zhixue_nav_pinned';
+function readNavPinned(): boolean {
+  try {
+    return window.localStorage.getItem(NAV_PIN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 const STUDENT_ITEMS: ShellItem[] = [
   { key: '/me', label: '个人学情', icon: <BarChartOutlined />, pathname: '/me' },
   { key: '/student', label: 'AI 伴学', icon: <RobotOutlined />, pathname: '/student' },
+  { key: '/student/assignments', label: '课程与作业', icon: <FormOutlined />, pathname: '/student/assignments' },
   { key: '/student/materials', label: '资料库', icon: <DatabaseOutlined />, pathname: '/student/materials' },
   { key: '/student/tasks', label: '任务与复习', icon: <CheckSquareOutlined />, pathname: '/student/tasks' },
 ];
@@ -39,6 +50,7 @@ const TEACHER_ITEMS: ShellItem[] = [
   { key: '/teacher?section=prep', label: '资料与备课', icon: <EditOutlined />, pathname: '/teacher', search: 'section=prep' },
   { key: '/teacher?section=assignments', label: '作业与批改', icon: <FormOutlined />, pathname: '/teacher', search: 'section=assignments' },
   { key: '/teacher?section=analytics', label: '学情与学生', icon: <BarChartOutlined />, pathname: '/teacher', search: 'section=analytics' },
+  { key: '/teacher?section=review', label: '讲评与补测', icon: <ThunderboltOutlined />, pathname: '/teacher', search: 'section=review' },
   { key: '/teacher?section=assistant', label: 'AI 助教', icon: <RobotOutlined />, pathname: '/teacher', search: 'section=assistant' },
 ];
 
@@ -56,11 +68,14 @@ type Spin = 'idle' | 'next' | 'prev';
 function selectedKey(pathname: string, search: string): string {
   if (pathname.startsWith('/teacher')) {
     const raw = new URLSearchParams(search).get('section') || 'classes';
-    const section = raw === 'materials' || raw === 'plans' ? 'prep' : (raw === 'students' ? 'analytics' : raw);
+    const section = raw === 'materials' || raw === 'plans' || raw === 'bank'
+      ? 'prep'
+      : (raw === 'students' ? 'analytics' : raw);
     return '/teacher?section=' + section;
   }
   if (pathname.startsWith('/me')) return '/me';
   if (pathname.startsWith('/settings')) return '/settings';
+  if (pathname.startsWith('/student/assignments')) return '/student/assignments';
   if (pathname.startsWith('/student/materials')) return '/student/materials';
   if (pathname.startsWith('/student/tasks')) return '/student/tasks';
   return '/student';
@@ -95,7 +110,8 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const homePath = isTeacher ? '/teacher' : '/me';
 
   const [mode, setMode] = useState<NavMode>(readNavMode);
-  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState<boolean>(readNavPinned);
+  const [open, setOpen] = useState<boolean>(() => readNavPinned());
   const [pull, setPull] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [diving, setDiving] = useState(false);
@@ -161,11 +177,21 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     if (i >= 0) setIndex(i);
   }, [currentKey, phase, wheelItems]);
 
-  const applyMode = (next: NavMode) => {
+  const togglePinned = () => {
+    setPinned((prev) => {
+      const next = !prev;
+      try { window.localStorage.setItem(NAV_PIN_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+      if (next) setOpen(true);
+      return next;
+    });
+  };
+
+  const applyMode = useCallback((next: NavMode) => {
     setMode(next);
     if (next === 'top') {
       setCyl(null);
       setCylHint(false);
+      if (readNavPinned()) setOpen(true);
     }
     if (next === 'cylinder') {
       setOpen(false);
@@ -174,7 +200,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (hintTimer.current) window.clearTimeout(hintTimer.current);
       hintTimer.current = window.setTimeout(() => setCylHint(false), 2600);
     }
-  };
+  }, []);
 
   useEffect(() => {
     const onMode = (event: Event) => {
@@ -183,7 +209,7 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     };
     window.addEventListener(NAV_MODE_EVENT, onMode);
     return () => window.removeEventListener(NAV_MODE_EVENT, onMode);
-  }, []);
+  }, [applyMode]);
 
   const finishDive = () => {
     setInstant(true);
@@ -449,6 +475,17 @@ const AppChrome: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                   </button>
                 ))}
               </nav>
+              <button
+                type="button"
+                className={'app-rail-item' + (pinned ? ' is-current' : '')}
+                title={pinned ? '取消固定顶栏（点击拉手可收起）' : '固定顶栏（切换页面保持展开）'}
+                aria-pressed={pinned}
+                onClick={togglePinned}
+                style={{ paddingInline: 8 }}
+              >
+                {pinned ? <PushpinFilled /> : <PushpinOutlined />}
+                <span style={{ fontSize: 12 }}>{pinned ? '已固定' : '固定'}</span>
+              </button>
               <AccountMenu inline placement="bottomRight" onOpenProfile={() => navigate(homePath)} />
             </div>
             <div className="app-rail-hint" style={{ opacity: hintOpacity }}>{hint}</div>

@@ -1,16 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert, Button, Card, Col, Collapse, Descriptions, Divider, Empty, List, Modal, Progress,
-  Radio, Row, Segmented, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message,
+  Radio, Row, Segmented, Select, Space, Table, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import {
-  BulbOutlined, DownloadOutlined, FileAddOutlined, ReloadOutlined, SearchOutlined,
-  TeamOutlined, ThunderboltOutlined,
+  BarChartOutlined, BulbOutlined, DownloadOutlined, FileAddOutlined, NodeIndexOutlined,
+  QuestionCircleOutlined, ReloadOutlined, SearchOutlined, TeamOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { EChartsOption } from 'echarts';
 import {
   ClassAnalytics, ClassCompareResult, ExplainResult, KnowledgePointDetail, KnowledgePointStat,
-  OptionDistributionItem, QuestionStudentsResult, StudentTierRow, TeacherClass, WrongQuestionStat,
+  OptionDistributionItem, QuestionStudentsResult, TeacherClass, WrongQuestionStat,
   compareClasses, describeTeacherError, explainClassAnalytics, getClassAnalytics,
   getKnowledgePointDetail, getQuestionStudents, isForbiddenError, listClasses,
 } from '../../api/teacher';
@@ -58,13 +58,6 @@ const DAY_OPTIONS = [
   { label: '近 30 天', value: 30 },
   { label: '近 90 天', value: 90 },
 ];
-
-const TIER_COLORS: Record<string, string> = {
-  needs_attention: 'error',
-  consolidating: 'warning',
-  on_track: 'success',
-  inactive: 'default',
-};
 
 function OptionDistributionBars({ items }: { items?: OptionDistributionItem[] }) {
   if (!items || !items.length) return null;
@@ -170,6 +163,9 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const [explain, setExplain] = useState<ExplainResult | null>(null);
 
   const [tierFilter, setTierFilter] = useState<string>('all');
+  const [analyticsView, setAnalyticsView] = useState<'overview' | 'knowledge' | 'compare'>('overview');
+  const [kpDisplayMode, setKpDisplayMode] = useState<'table' | 'scatter'>('table');
+  const [showAllWrongs, setShowAllWrongs] = useState(false);
   const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpFilter?: string } | null>(null);
   const [profileFor, setProfileFor] = useState<{ id: string; name: string } | null>(null);
 
@@ -492,18 +488,14 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
     };
   }, [data?.assignment_trends]);
 
-  const filteredTierStudents = useMemo<StudentTierRow[]>(() => {
-    const list = data?.student_tiers?.students || [];
-    if (tierFilter === 'all') return list;
-    return list.filter((s) => s.tier === tierFilter);
-  }, [data?.student_tiers?.students, tierFilter]);
-
   if (forbidden) return <PermissionAlert message={forbidden} onBack={onBack} />;
 
   const classOptions = classes.map((c) => ({ value: c.id, label: c.name }));
   const enough = !!data?.enough_data;
   const effectiveSubjectId = data?.subject_id || subjectId || '';
   const weakKpNames = (data?.weak_knowledge_points || []).slice(0, 3).map((k) => k.knowledge_point);
+  const wrongList = data?.wrong_questions || [];
+  const visibleWrongs = showAllWrongs ? wrongList : wrongList.slice(0, 3);
 
   return (
     <div>
@@ -572,14 +564,14 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         <Card size="small"><Empty description="暂无学情数据" /></Card>
       ) : (
         <>
-          {/* 一句话学情结论 + 一键教学行动 */}
+          {/* 一句话学情结论 + 紧凑 4 格核心指标 + 五状态透明条（长免责文案收进 Tooltip） */}
           <Card size="small" style={{ marginBottom: 12 }}>
-            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Space direction="vertical" size={10} style={{ width: '100%' }}>
               <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
                 <Space size={8} wrap>
                   <Text strong>{data.class_name}</Text>
                   <Text type="secondary">{data.course_title}</Text>
-                  <Tag color="blue">{data.range.start} ~ {data.range.end}</Tag>
+                  <Tag color="geekblue">{data.range.start} ~ {data.range.end}</Tag>
                   <Tag color={enough ? 'success' : 'warning'}>
                     {enough ? '样本充足' : '样本不足'}
                   </Tag>
@@ -620,6 +612,7 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                   </Space>
                 )}
               </Space>
+
               <Alert
                 type={enough ? 'info' : 'warning'}
                 showIcon
@@ -632,467 +625,87 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                   ) : undefined
                 }
               />
+
+              <Row gutter={[12, 8]}>
+                <Col xs={12} md={6}>
+                  <div style={{ padding: '8px 12px', background: 'var(--color-bg-subtle)', borderRadius: 8 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>合并得分率</Text>
+                    <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text)', lineHeight: 1.3 }}>
+                      {data.score_summary?.score_rate == null
+                        ? '—'
+                        : `${(data.score_summary.score_rate * 100).toFixed(1)}%`}
+                    </div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      {data.score_summary?.full_score
+                        ? `${data.score_summary.earned_score} / ${data.score_summary.full_score} 分`
+                        : '暂无有效得分'}
+                    </Text>
+                  </div>
+                </Col>
+                <Col xs={12} md={6}>
+                  <div style={{ padding: '8px 12px', background: 'var(--color-bg-subtle)', borderRadius: 8 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>在班参与</Text>
+                    <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text)', lineHeight: 1.3 }}>
+                      {data.participation?.answered_student_count ?? 0} / {data.participation?.student_count ?? 0} 人
+                    </div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      作答 {data.participation?.attempt_count ?? 0} 次 · 已判分 {data.participation?.graded_count ?? 0} 次
+                    </Text>
+                  </div>
+                </Col>
+                <Col xs={12} md={6}>
+                  <div style={{ padding: '8px 12px', background: 'var(--color-bg-subtle)', borderRadius: 8 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>任务完成率</Text>
+                    <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text)', lineHeight: 1.3 }}>
+                      {data.task_completion ? ratioText(data.task_completion.ratio) : '—'}
+                    </div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      {data.task_completion
+                        ? `已完成 ${data.task_completion.completed} / ${data.task_completion.total} 项`
+                        : '范围内无任务数据'}
+                    </Text>
+                  </div>
+                </Col>
+                <Col xs={12} md={6}>
+                  <div style={{ padding: '8px 12px', background: 'var(--color-bg-subtle)', borderRadius: 8 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>需重点关注</Text>
+                    <div style={{ fontSize: 20, fontWeight: 700, color: (data.student_tiers?.counts?.needs_attention || 0) > 0 ? 'var(--color-danger)' : 'var(--color-text)', lineHeight: 1.3 }}>
+                      {data.student_tiers?.counts?.needs_attention ?? 0} 人
+                    </div>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      高频错题 {wrongList.length} 道 · 薄弱点 {weakKpNames.length} 个
+                    </Text>
+                  </div>
+                </Col>
+              </Row>
+
+              {data.score_summary && (
+                <div className="tf-status-strip" style={{ paddingTop: 2 }}>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                    合并口径得分率与五状态统计：
+                  </Text>
+                  <Tag color="success">有效得分 {data.score_summary.valid_score_count}</Tag>
+                  <Tag color="error">有效零分 {data.score_summary.valid_zero_count}</Tag>
+                  <Tag color="processing">待评分 {data.score_summary.pending_count}</Tag>
+                  <Tag>未作答 {data.score_summary.unanswered_count}</Tag>
+                  <Tooltip title="合并得分率 = 得分和 ÷ 满分和；仅有效得分与有效零分计入分母，待评分、未作答与本次未测绝不按 0 分处理。">
+                    <Text type="secondary" style={{ fontSize: 12, cursor: 'help' }}>
+                      <QuestionCircleOutlined /> 诚实口径
+                    </Text>
+                  </Tooltip>
+                </div>
+              )}
             </Space>
           </Card>
 
-          {/* 五状态汇总与合并口径得分率（缺记录/待评分/未作答绝不按 0 分计） */}
-          {data.score_summary && (
-            <Card
-              size="small"
-              style={{ marginBottom: 12 }}
-              title="合并口径得分率与五状态统计"
-              extra={<Text type="secondary" style={{ fontSize: 12 }}>得分和 ÷ 满分和</Text>}
-            >
-              <div className="tf-status-strip">
-                <Tag color="blue">
-                  得分率：{data.score_summary.score_rate == null
-                    ? '暂无有效得分'
-                    : `${(data.score_summary.score_rate * 100).toFixed(1)}% (${data.score_summary.earned_score}/${data.score_summary.full_score})`}
-                </Tag>
-                <Tag color="success">有效得分：{data.score_summary.valid_score_count}</Tag>
-                <Tag color="error">有效零分：{data.score_summary.valid_zero_count}</Tag>
-                <Tag color="processing">待评分：{data.score_summary.pending_count}</Tag>
-                <Tag>未作答：{data.score_summary.unanswered_count}</Tag>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  待评分/未作答/本次未测绝不按 0 分处理
-                </Text>
-              </div>
-            </Card>
-          )}
-
-          {/* 得分率分布与历次作业走势 */}
-          {((data.score_bands || []).some((b) => b.count > 0) || (data.assignment_trends || []).length > 0) && (
-            <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
-              <Col xs={24} lg={12}>
-                <Card size="small" title="学生得分率分段分布">
-                  {(data.score_bands || []).some((b) => b.count > 0)
-                    ? <EChart option={scoreBandOption} height={220} ariaLabel="学生得分率分段分布柱状图" />
-                    : <EmptyBlock description="暂无有效得分记录" />}
-                </Card>
-              </Col>
-              <Col xs={24} lg={12}>
-                <Card size="small" title="历次作业得分率趋势">
-                  {(data.assignment_trends || []).length > 0
-                    ? <EChart option={assignmentTrendOption} height={220} ariaLabel="历次作业得分率走势图" />
-                    : <EmptyBlock description="发布作业后自动展示跨次走势" />}
-                </Card>
-              </Col>
-            </Row>
-          )}
-
-          {/* 同课程两班对比（全部有效作答 vs 仅共同题口径） */}
-          {classes.length >= 2 && (
-            <Card
-              size="small"
-              style={{ marginBottom: 12 }}
-              title="两班知识点对比"
-              extra={
-                <Space size={8} wrap>
-                  <Select
-                    size="small"
-                    style={{ width: 150 }}
-                    value={compareClassBId}
-                    onChange={(v) => setCompareClassBId(v)}
-                    options={classes.filter((c) => c.id !== classId).map((c) => ({ value: c.id, label: `对照：${c.name}` }))}
-                  />
-                  <Segmented
-                    size="small"
-                    value={compareScope}
-                    onChange={(v) => setCompareScope(v as 'all' | 'common')}
-                    options={[
-                      { label: '全部有效作答', value: 'all' },
-                      { label: '仅共同题', value: 'common' },
-                    ]}
-                  />
-                </Space>
-              }
-            >
-              {compareLoading ? <LoadingBlock tip="正在计算两班对比…" /> : compareData ? (
-                <>
-                  {compareScope === 'common' && (
-                    <Alert
-                      type="info"
-                      showIcon
-                      style={{ marginBottom: 8 }}
-                      message={`当前两班共同有效作答题目：${compareData.common_question_count} 题`}
-                    />
-                  )}
-                  <BarCompare
-                    rows={compareData.rows}
-                    classAId={compareData.class_a.id}
-                    classBId={compareData.class_b.id}
-                    classAName={compareData.class_a.name}
-                    classBName={compareData.class_b.name}
-                    scope={compareScope}
-                    onSelectKp={(kpId) => { if (kpId) void openDetail(kpId); }}
-                  />
-                </>
-              ) : (
-                <EmptyBlock description="请选择对照班级查看横向对比" />
-              )}
-            </Card>
-          )}
-
-          {/* 参与与完成：事实性数字 */}
-          <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
-            <Col xs={24} lg={12}>
-              <Card size="small" title="参与情况" extra={<SourceTag source={data.participation?.source} />}>
-                <Space size={24} wrap>
-                  <Statistic title="在班学生" value={data.participation?.student_count ?? 0} suffix="人" />
-                  <Statistic title="有作答记录" value={data.participation?.answered_student_count ?? 0} suffix="人" />
-                  <Statistic title="学生参与率" value={ratioText(data.participation?.attempt_student_ratio)} />
-                  <Statistic title="作答题次" value={data.participation?.attempt_count ?? 0} suffix="次" />
-                  <Statistic title="已判分" value={data.participation?.graded_count ?? 0} suffix="次" />
-                </Space>
-              </Card>
-            </Col>
-            <Col xs={24} lg={12}>
-              <Card size="small" title="任务完成情况" extra={<SourceTag source={data.task_completion?.source} />}>
-                {data.task_completion ? (
-                  <Space size={24} wrap>
-                    <Statistic title="任务总数" value={data.task_completion.total} suffix="个" />
-                    <Statistic title="已完成" value={data.task_completion.completed} suffix="个" />
-                    <Statistic title="完成率" value={ratioText(data.task_completion.ratio)} />
-                  </Space>
-                ) : (
-                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="统计范围内没有任务数据" />
-                )}
-              </Card>
-            </Col>
-          </Row>
-
-          {/* 班级知识图谱热力视图（把知识图谱接入教师核心学情诊断） */}
-          {effectiveSubjectId && (
-            <div style={{ marginBottom: 12 }}>
-              <React.Suspense fallback={<Card size="small"><LoadingBlock tip="加载班级知识图谱…" /></Card>}>
-                <KnowledgeGraph
-                  subjectId={effectiveSubjectId}
-                  mode="teacher"
-                  classId={classId}
-                  days={days}
-                  onAction={handleGraphAction}
-                />
-              </React.Suspense>
-            </div>
-          )}
-
-          {/* 图谱前置薄弱预警（当未展图谱或同时有路线先修依赖时同样可见） */}
-          {enough && (data.prerequisite_alerts || []).length > 0 && (
-            <Card size="small" title="前置知识薄弱溯因" style={{ marginBottom: 12 }}>
-              <List
-                size="small"
-                dataSource={data.prerequisite_alerts}
-                renderItem={(a) => {
-                  const firstPre = a.weak_prerequisites?.[0]?.concept;
-                  return (
-                    <List.Item
-                      actions={[
-                        firstPre && onCreateRemedialAssignment ? (
-                          <Button
-                            key="assign"
-                            size="small"
-                            type="link"
-                            onClick={() => triggerRemedialAssign([firstPre, a.knowledge_point], `前置与薄弱点联练：${firstPre} → ${a.knowledge_point}`)}
-                          >
-                            布置前置补练
-                          </Button>
-                        ) : null,
-                        a.knowledge_point_id ? (
-                          <Button key="drill" size="small" type="link" onClick={() => openDetail(a.knowledge_point_id!)}>
-                            下钻
-                          </Button>
-                        ) : null,
-                      ].filter(Boolean)}
-                    >
-                      <List.Item.Meta
-                        title={
-                          <Space size={6} wrap>
-                            <Text strong>{a.knowledge_point}</Text>
-                            <Tag color="error">错误率 {ratioText(a.wrong_rate)}</Tag>
-                          </Space>
-                        }
-                        description={a.summary}
-                      />
-                    </List.Item>
-                  );
-                }}
-              />
-            </Card>
-          )}
-
-          {/* 可视化图表区：知识点风险四象限 + 每日作答趋势 + 错因分布 */}
-          <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
-            <Col xs={24} lg={12}>
-              <Card
-                size="small"
-                title="知识点风险分布（样本量 × 错误率）"
-                extra={<Text type="secondary" style={{ fontSize: 12 }}>点击气泡下钻</Text>}
-              >
-                {!enough || !(data.knowledge_points || []).length ? (
-                  <EmptyBlock description="样本充足后展示知识点风险分布图" />
-                ) : (
-                  <EChart
-                    option={kpScatterOption}
-                    height={250}
-                    ariaLabel="知识点样本量与错误率散点图"
-                    onClick={(params: any) => {
-                      const kp = params.data?.kp as KnowledgePointStat | undefined;
-                      if (kp?.knowledge_point_id) void openDetail(kp.knowledge_point_id);
-                    }}
-                  />
-                )}
-              </Card>
-            </Col>
-            <Col xs={24} lg={12}>
-              <Card size="small" title="每日作答量与正确率趋势">
-                {(data.trend || []).length === 0 ? (
-                  <EmptyBlock description="统计范围内没有作答记录" />
-                ) : (
-                  <EChart option={trendChartOption} height={250} ariaLabel="每日作答量与正确率双轴趋势图" />
-                )}
-              </Card>
-            </Col>
-          </Row>
-
-          <Row gutter={[16, 12]} style={{ marginBottom: 12 }}>
-            <Col xs={24} lg={10}>
-              <Card size="small" title="全班错因分布">
-                {(data.error_causes || []).length === 0 ? (
-                  <EmptyBlock description="暂无学生自报的错因标签（学生在答错后可一键勾选错因）" />
-                ) : (
-                  <EChart option={errorCauseOption} height={220} ariaLabel="全班错因分布条形图" />
-                )}
-              </Card>
-            </Col>
-            <Col xs={24} lg={14}>
-              <Card
-                size="small"
-                title={<Space><TeamOutlined />学生分层与预警</Space>}
-                extra={
-                  data.student_tiers ? (
-                    <Segmented
-                      size="small"
-                      value={tierFilter}
-                      onChange={(v) => setTierFilter(String(v))}
-                      options={[
-                        { label: `全部 (${data.student_tiers.students.length})`, value: 'all' },
-                        { label: `需干预 (${data.student_tiers.counts.needs_attention})`, value: 'needs_attention' },
-                        { label: `巩固中 (${data.student_tiers.counts.consolidating})`, value: 'consolidating' },
-                        { label: `稳步 (${data.student_tiers.counts.on_track})`, value: 'on_track' },
-                      ]}
-                    />
-                  ) : null
-                }
-              >
-                {!data.student_tiers?.students?.length ? (
-                  <EmptyBlock description="本班暂无学生分层数据" />
-                ) : (
-                  <Table<StudentTierRow>
-                    rowKey="user_id"
-                    size="small"
-                    dataSource={filteredTierStudents}
-                    pagination={{ pageSize: 5, hideOnSinglePage: true }}
-                    columns={[
-                      { title: '学生', dataIndex: 'display_name' },
-                      {
-                        title: '分层',
-                        dataIndex: 'tier',
-                        width: 110,
-                        render: (t: string, r: StudentTierRow) => (
-                          <Tag color={TIER_COLORS[t] || 'default'}>{r.tier_label}</Tag>
-                        ),
-                      },
-                      { title: '已判分题', dataIndex: 'attempt_count', width: 90 },
-                      {
-                        title: '错误率',
-                        dataIndex: 'wrong_rate',
-                        width: 90,
-                        render: (v: number | null) => ratioText(v),
-                      },
-                      {
-                        title: '操作',
-                        width: 110,
-                        render: (_: unknown, r: StudentTierRow) => (
-                          <Button
-                            size="small"
-                            type="link"
-                            onClick={() => setAttemptsFor({ id: r.user_id, name: r.display_name })}
-                          >
-                            明细 / 改判
-                          </Button>
-                        ),
-                      },
-                    ]}
-                  />
-                )}
-              </Card>
-            </Col>
-          </Row>
-
-          {/* 学生得分率排名（并列同名次，无记录不按 0 分） */}
-          {(data.ranking || []).length > 0 && (
-            <div style={{ marginBottom: 12 }}>
-              <ClassRanking
-                rows={data.ranking || []}
-                className={data.class_name}
-                onOpenProfile={(id, name) => setProfileFor({ id, name })}
-                onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
-              />
-            </div>
-          )}
-
-          {/* 知识点作答明细表 */}
-          <Card
-            size="small"
-            title="知识点作答明细"
-            style={{ marginBottom: 12 }}
-            extra={enough ? <SourceTag source="quiz_attempts（学生作答与后端判分记录）" /> : undefined}
-          >
-            {!enough ? (
-              <EmptyBlock description={`数据不足，未展示知识点掌握结论。${data.insufficient_reason || ''}`} />
-            ) : (data.knowledge_points || []).length === 0 ? (
-              <EmptyBlock description="统计范围内没有已判分的作答记录" />
-            ) : (
-              <Table<KnowledgePointStat>
-                rowKey={(r) => r.knowledge_point_id || r.knowledge_point}
-                size="small"
-                dataSource={data.knowledge_points}
-                pagination={false}
-                scroll={{ x: 820 }}
-                columns={[
-                  { title: '知识点', dataIndex: 'knowledge_point' },
-                  {
-                    title: '样本量', dataIndex: 'attempt_count', width: 100,
-                    sorter: (a, b) => a.attempt_count - b.attempt_count,
-                  },
-                  {
-                    title: '错误次数', dataIndex: 'wrong_count', width: 100,
-                    sorter: (a, b) => a.wrong_count - b.wrong_count,
-                  },
-                  {
-                    title: '错误率', dataIndex: 'wrong_rate', width: 100,
-                    render: (v: number | null) => ratioText(v),
-                    sorter: (a, b) => (a.wrong_rate ?? 0) - (b.wrong_rate ?? 0),
-                  },
-                  { title: '涉及学生', dataIndex: 'student_count', width: 95 },
-                  {
-                    title: '样本状态', dataIndex: 'enough_data', width: 110,
-                    render: (v: boolean) => v ? <Tag color="green">样本充足</Tag> : <Tag>数据不足</Tag>,
-                  },
-                  {
-                    title: '操作', width: 210,
-                    render: (_: unknown, r: KnowledgePointStat) => (
-                      <Space size={2}>
-                        <Button
-                          size="small"
-                          type="link"
-                          icon={<SearchOutlined />}
-                          disabled={!r.knowledge_point_id}
-                          onClick={() => r.knowledge_point_id && openDetail(r.knowledge_point_id)}
-                        >
-                          下钻
-                        </Button>
-                        {onCreateRemedialAssignment && r.wrong_count > 0 && (
-                          <Button
-                            size="small"
-                            type="link"
-                            onClick={() => triggerRemedialAssign([r.knowledge_point], `巩固练习：${r.knowledge_point}`)}
-                          >
-                            补练
-                          </Button>
-                        )}
-                      </Space>
-                    ),
-                  },
-                ]}
-              />
-            )}
-          </Card>
-
-          {/* 常见错题（含客观题选项分布，不含标准答案） */}
-          <Card
-            size="small"
-            title="高频错题与选项分布（不含标准答案）"
-            style={{ marginBottom: 12 }}
-            extra={enough ? <SourceTag source="quiz_attempts（学生作答与后端判分记录）" /> : undefined}
-          >
-            {!enough ? (
-              <EmptyBlock description="数据不足，未展示错题统计" />
-            ) : (data.wrong_questions || []).length === 0 ? (
-              <EmptyBlock description="统计范围内没有答错的题目" />
-            ) : (
-              <List
-                size="small"
-                dataSource={data.wrong_questions || []}
-                renderItem={(w: WrongQuestionStat) => (
-                  <List.Item
-                    actions={[
-                      <Button key="students" size="small" type="link" onClick={() => void openQuestionStudents(w.question_id)}>
-                        查看作答学生
-                      </Button>,
-                    ]}
-                  >
-                    <div style={{ width: '100%' }}>
-                      <Space size={8} wrap style={{ marginBottom: 4 }}>
-                        <Tag color={questionTypeColor(w.question_type || w.type)}>
-                          {questionTypeLabel(w.question_type || w.type)}
-                        </Tag>
-                        {w.knowledge_point && <Tag color="purple">{w.knowledge_point}</Tag>}
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          作答 {w.attempt_count} 次 · 错 {w.wrong_count} 次 · 错误率 {ratioText(w.wrong_rate)}
-                          {w.student_count != null ? ` · 涉及 ${w.student_count} 名学生` : ''}
-                        </Text>
-                      </Space>
-                      <Paragraph style={{ marginBottom: 4 }}>
-                        {questionStem(w) || `（题干不可用，题目 ID：${w.question_id}）`}
-                      </Paragraph>
-                      {w.option_distribution?.length ? (
-                        <OptionDistributionBars items={w.option_distribution} />
-                      ) : Array.isArray(w.options) && w.options.length > 0 ? (
-                        <Space direction="vertical" size={0}>
-                          {w.options.map((o) => (
-                            <Text key={o.id} type="secondary" style={{ fontSize: 12 }}>
-                              {o.id}. {o.text}
-                            </Text>
-                          ))}
-                        </Space>
-                      ) : null}
-                    </div>
-                  </List.Item>
-                )}
-              />
-            )}
-          </Card>
-
-          {/* 原始日表折叠收纳 */}
-          {(data.trend || []).length > 0 && (
-            <Collapse
-              size="small"
-              items={[{
-                key: 'raw-trend',
-                label: '查看每日原始作答计数表',
-                children: (
-                  <Table
-                    size="small"
-                    rowKey="date"
-                    dataSource={data.trend}
-                    pagination={false}
-                    columns={[
-                      { title: '日期', dataIndex: 'date', width: 120 },
-                      { title: '作答次数', dataIndex: 'attempt_count', width: 110 },
-                      { title: '错误次数', dataIndex: 'wrong_count', width: 110 },
-                      { title: '参与学生', dataIndex: 'student_count', width: 110 },
-                      { title: '当日错误率', dataIndex: 'wrong_rate', width: 120, render: (v: number | null) => ratioText(v) },
-                    ]}
-                  />
-                ),
-              }]}
-            />
-          )}
-
-          {/* AI 解读 */}
+          {/* AI 解读（点击顶部「AI 解读」后直接在首屏显眼位置呈现，可随时关闭，无需滚到底部寻找） */}
           {explain && (
-            <Card size="small" title="AI 解读与教学建议" style={{ marginTop: 12 }}>
+            <Card
+              size="small"
+              title={<Space size={6}><BulbOutlined style={{ color: 'var(--color-primary)' }} /><span>AI 学情解读与教学建议</span></Space>}
+              extra={<Button size="small" type="text" onClick={() => setExplain(null)}>关闭</Button>}
+              style={{ marginBottom: 12, borderColor: 'var(--color-primary-200)', background: 'var(--color-primary-soft-bg)' }}
+            >
               {!explain.enough_data ? (
                 <Alert
                   type="info"
@@ -1101,19 +714,20 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                   description={explain.reason || explain.note}
                 />
               ) : (
-                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
                   <Paragraph style={{ marginBottom: 0 }}>
                     <Text strong>解读：</Text>{explain.explanation || '（模型未返回解读内容）'}
                   </Paragraph>
-                  <div>
-                    <Text strong>教学建议：</Text>
-                    <List size="small" dataSource={explain.suggestions || []} renderItem={(s) => <List.Item>{s}</List.Item>} />
-                  </div>
-                  {(explain.cautions || []).length > 0 && (
+                  {(explain.suggestions || []).length > 0 && (
                     <div>
-                      <Text strong>数据局限提醒：</Text>
-                      <List size="small" dataSource={explain.cautions} renderItem={(c) => <List.Item>{c}</List.Item>} />
+                      <Text strong>教学建议：</Text>
+                      <List size="small" dataSource={explain.suggestions || []} renderItem={(s) => <List.Item style={{ paddingBlock: 4 }}>{s}</List.Item>} />
                     </div>
+                  )}
+                  {(explain.cautions || []).length > 0 && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      局限提醒：{(explain.cautions || []).join('；')}
+                    </Text>
                   )}
                   <Text type="secondary" style={{ fontSize: 12 }}>
                     {explain.note} · 模型：{explain.model || '—'}
@@ -1122,6 +736,391 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
               )}
             </Card>
           )}
+
+          {/* 渐进分层三视角：把 14 块瀑布收成 3 个一屏可读的专注视角，全功能零删减 */}
+          <Card size="small" styles={{ body: { padding: '6px 16px 16px' } }}>
+            <Tabs
+              activeKey={analyticsView}
+              onChange={(k) => setAnalyticsView(k as 'overview' | 'knowledge' | 'compare')}
+              items={[
+                {
+                  key: 'overview',
+                  label: (
+                    <Space size={6}>
+                      <TeamOutlined />
+                      <span>总览与行动</span>
+                    </Space>
+                  ),
+                  children: (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      {/* 统一学生分层 + 得分率排名表（消除原本两张重复学生表） */}
+                      {(data.ranking || []).length > 0 ? (
+                        <ClassRanking
+                          rows={data.ranking || []}
+                          className={data.class_name}
+                          tiers={data.student_tiers?.students}
+                          tierCounts={data.student_tiers?.counts}
+                          tierFilter={tierFilter}
+                          onTierFilterChange={setTierFilter}
+                          onOpenProfile={(id, name) => setProfileFor({ id, name })}
+                          onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+                        />
+                      ) : (
+                        <Card size="small" title="学生分层与得分率排名">
+                          <EmptyBlock description="本班暂无学生成绩记录" />
+                        </Card>
+                      )}
+
+                      {/* 高频错题与选项分布（默认精简展示前 3 道，可一键展开全部） */}
+                      <Card
+                        size="small"
+                        title={`高频错题与选项分布（共 ${wrongList.length} 道 · 不含标准答案）`}
+                        extra={
+                          <Space size={8}>
+                            {wrongList.length > 3 && (
+                              <Button size="small" type="link" onClick={() => setShowAllWrongs((v) => !v)}>
+                                {showAllWrongs ? '收起至前 3 道' : `展开全部 ${wrongList.length} 道`}
+                              </Button>
+                            )}
+                            {enough && <SourceTag source="quiz_attempts（学生作答与后端判分记录）" />}
+                          </Space>
+                        }
+                      >
+                        {!enough ? (
+                          <EmptyBlock description="数据不足，未展示错题统计" />
+                        ) : wrongList.length === 0 ? (
+                          <EmptyBlock description="统计范围内没有答错的题目" />
+                        ) : (
+                          <List
+                            size="small"
+                            dataSource={visibleWrongs}
+                            renderItem={(w: WrongQuestionStat) => (
+                              <List.Item
+                                actions={[
+                                  <Button key="students" size="small" type="link" onClick={() => void openQuestionStudents(w.question_id)}>
+                                    查看作答学生
+                                  </Button>,
+                                ]}
+                              >
+                                <div style={{ width: '100%' }}>
+                                  <Space size={8} wrap style={{ marginBottom: 4 }}>
+                                    <Tag color={questionTypeColor(w.question_type || w.type)}>
+                                      {questionTypeLabel(w.question_type || w.type)}
+                                    </Tag>
+                                    {w.knowledge_point && <Tag color="purple">{w.knowledge_point}</Tag>}
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                      作答 {w.attempt_count} 次 · 错 {w.wrong_count} 次 · 错误率 {ratioText(w.wrong_rate)}
+                                      {w.student_count != null ? ` · 涉及 ${w.student_count} 名学生` : ''}
+                                    </Text>
+                                  </Space>
+                                  <Paragraph style={{ marginBottom: 4 }}>
+                                    {questionStem(w) || `（题干不可用，题目 ID：${w.question_id}）`}
+                                  </Paragraph>
+                                  {w.option_distribution?.length ? (
+                                    <OptionDistributionBars items={w.option_distribution} />
+                                  ) : Array.isArray(w.options) && w.options.length > 0 ? (
+                                    <Space direction="vertical" size={0}>
+                                      {w.options.map((o) => (
+                                        <Text key={o.id} type="secondary" style={{ fontSize: 12 }}>
+                                          {o.id}. {o.text}
+                                        </Text>
+                                      ))}
+                                    </Space>
+                                  ) : null}
+                                </div>
+                              </List.Item>
+                            )}
+                          />
+                        )}
+                      </Card>
+                    </Space>
+                  ),
+                },
+                {
+                  key: 'knowledge',
+                  label: (
+                    <Space size={6}>
+                      <NodeIndexOutlined />
+                      <span>知识点与图谱</span>
+                    </Space>
+                  ),
+                  children: (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      {effectiveSubjectId && (
+                        <React.Suspense fallback={<Card size="small"><LoadingBlock tip="加载班级知识图谱…" /></Card>}>
+                          <KnowledgeGraph
+                            subjectId={effectiveSubjectId}
+                            mode="teacher"
+                            classId={classId}
+                            days={days}
+                            onAction={handleGraphAction}
+                          />
+                        </React.Suspense>
+                      )}
+
+                      {enough && (data.prerequisite_alerts || []).length > 0 && (
+                        <Card size="small" title="前置知识薄弱溯因">
+                          <List
+                            size="small"
+                            dataSource={data.prerequisite_alerts}
+                            renderItem={(a) => {
+                              const firstPre = a.weak_prerequisites?.[0]?.concept;
+                              return (
+                                <List.Item
+                                  actions={[
+                                    firstPre && onCreateRemedialAssignment ? (
+                                      <Button
+                                        key="assign"
+                                        size="small"
+                                        type="link"
+                                        onClick={() => triggerRemedialAssign([firstPre, a.knowledge_point], `前置与薄弱点联练：${firstPre} → ${a.knowledge_point}`)}
+                                      >
+                                        布置前置补练
+                                      </Button>
+                                    ) : null,
+                                    a.knowledge_point_id ? (
+                                      <Button key="drill" size="small" type="link" onClick={() => openDetail(a.knowledge_point_id!)}>
+                                        下钻
+                                      </Button>
+                                    ) : null,
+                                  ].filter(Boolean)}
+                                >
+                                  <List.Item.Meta
+                                    title={
+                                      <Space size={6} wrap>
+                                        <Text strong>{a.knowledge_point}</Text>
+                                        <Tag color="error">错误率 {ratioText(a.wrong_rate)}</Tag>
+                                      </Space>
+                                    }
+                                    description={a.summary}
+                                  />
+                                </List.Item>
+                              );
+                            }}
+                          />
+                        </Card>
+                      )}
+
+                      <Card
+                        size="small"
+                        title="知识点掌握明细与风险分布"
+                        extra={
+                          <Space size={8}>
+                            <Segmented
+                              size="small"
+                              value={kpDisplayMode}
+                              onChange={(v) => setKpDisplayMode(v as 'table' | 'scatter')}
+                              options={[
+                                { label: '明细表', value: 'table' },
+                                { label: '风险四象限图', value: 'scatter' },
+                              ]}
+                            />
+                            {enough && <SourceTag source="quiz_attempts" />}
+                          </Space>
+                        }
+                      >
+                        {!enough ? (
+                          <EmptyBlock description={`数据不足，未展示知识点掌握结论。${data.insufficient_reason || ''}`} />
+                        ) : (data.knowledge_points || []).length === 0 ? (
+                          <EmptyBlock description="统计范围内没有已判分的作答记录" />
+                        ) : kpDisplayMode === 'scatter' ? (
+                          <EChart
+                            option={kpScatterOption}
+                            height={260}
+                            ariaLabel="知识点样本量与错误率散点图"
+                            onClick={(params: any) => {
+                              const kp = params.data?.kp as KnowledgePointStat | undefined;
+                              if (kp?.knowledge_point_id) void openDetail(kp.knowledge_point_id);
+                            }}
+                          />
+                        ) : (
+                          <Table<KnowledgePointStat>
+                            rowKey={(r) => r.knowledge_point_id || r.knowledge_point}
+                            size="small"
+                            dataSource={data.knowledge_points}
+                            pagination={false}
+                            scroll={{ x: 820 }}
+                            columns={[
+                              { title: '知识点', dataIndex: 'knowledge_point' },
+                              {
+                                title: '样本量', dataIndex: 'attempt_count', width: 100,
+                                sorter: (a, b) => a.attempt_count - b.attempt_count,
+                              },
+                              {
+                                title: '错误次数', dataIndex: 'wrong_count', width: 100,
+                                sorter: (a, b) => a.wrong_count - b.wrong_count,
+                              },
+                              {
+                                title: '错误率', dataIndex: 'wrong_rate', width: 100,
+                                render: (v: number | null) => ratioText(v),
+                                sorter: (a, b) => (a.wrong_rate ?? 0) - (b.wrong_rate ?? 0),
+                              },
+                              { title: '涉及学生', dataIndex: 'student_count', width: 95 },
+                              {
+                                title: '样本状态', dataIndex: 'enough_data', width: 110,
+                                render: (v: boolean) => v ? <Tag color="green">样本充足</Tag> : <Tag>数据不足</Tag>,
+                              },
+                              {
+                                title: '操作', width: 210,
+                                render: (_: unknown, r: KnowledgePointStat) => (
+                                  <Space size={2}>
+                                    <Button
+                                      size="small"
+                                      type="link"
+                                      icon={<SearchOutlined />}
+                                      disabled={!r.knowledge_point_id}
+                                      onClick={() => r.knowledge_point_id && openDetail(r.knowledge_point_id)}
+                                    >
+                                      下钻
+                                    </Button>
+                                    {onCreateRemedialAssignment && r.wrong_count > 0 && (
+                                      <Button
+                                        size="small"
+                                        type="link"
+                                        onClick={() => triggerRemedialAssign([r.knowledge_point], `巩固练习：${r.knowledge_point}`)}
+                                      >
+                                        补练
+                                      </Button>
+                                    )}
+                                  </Space>
+                                ),
+                              },
+                            ]}
+                          />
+                        )}
+                      </Card>
+                    </Space>
+                  ),
+                },
+                {
+                  key: 'compare',
+                  label: (
+                    <Space size={6}>
+                      <BarChartOutlined />
+                      <span>班级对比与趋势</span>
+                    </Space>
+                  ),
+                  children: (
+                    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      {classes.length >= 2 && (
+                        <Card
+                          size="small"
+                          title="两班知识点对比"
+                          extra={
+                            <Space size={8} wrap>
+                              <Select
+                                size="small"
+                                style={{ width: 150 }}
+                                value={compareClassBId}
+                                onChange={(v) => setCompareClassBId(v)}
+                                options={classes.filter((c) => c.id !== classId).map((c) => ({ value: c.id, label: `对照：${c.name}` }))}
+                              />
+                              <Segmented
+                                size="small"
+                                value={compareScope}
+                                onChange={(v) => setCompareScope(v as 'all' | 'common')}
+                                options={[
+                                  { label: '全部有效作答', value: 'all' },
+                                  { label: '仅共同题', value: 'common' },
+                                ]}
+                              />
+                            </Space>
+                          }
+                        >
+                          {compareLoading ? <LoadingBlock tip="正在计算两班对比…" /> : compareData ? (
+                            <>
+                              {compareScope === 'common' && (
+                                <Alert
+                                  type="info"
+                                  showIcon
+                                  style={{ marginBottom: 8 }}
+                                  message={`当前两班共同有效作答题目：${compareData.common_question_count} 题`}
+                                />
+                              )}
+                              <BarCompare
+                                rows={compareData.rows}
+                                classAId={compareData.class_a.id}
+                                classBId={compareData.class_b.id}
+                                classAName={compareData.class_a.name}
+                                classBName={compareData.class_b.name}
+                                scope={compareScope}
+                                onSelectKp={(kpId) => { if (kpId) void openDetail(kpId); }}
+                              />
+                            </>
+                          ) : (
+                            <EmptyBlock description="请选择对照班级查看横向对比" />
+                          )}
+                        </Card>
+                      )}
+
+                      <Row gutter={[16, 12]}>
+                        <Col xs={24} lg={12}>
+                          <Card size="small" title="学生得分率分段分布">
+                            {(data.score_bands || []).some((b) => b.count > 0)
+                              ? <EChart option={scoreBandOption} height={220} ariaLabel="学生得分率分段分布柱状图" />
+                              : <EmptyBlock description="暂无有效得分记录" />}
+                          </Card>
+                        </Col>
+                        <Col xs={24} lg={12}>
+                          <Card size="small" title="历次作业得分率趋势">
+                            {(data.assignment_trends || []).length > 0
+                              ? <EChart option={assignmentTrendOption} height={220} ariaLabel="历次作业得分率走势图" />
+                              : <EmptyBlock description="发布作业后自动展示跨次走势" />}
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={[16, 12]}>
+                        <Col xs={24} lg={12}>
+                          <Card size="small" title="每日作答量与正确率趋势">
+                            {(data.trend || []).length === 0 ? (
+                              <EmptyBlock description="统计范围内没有作答记录" />
+                            ) : (
+                              <EChart option={trendChartOption} height={230} ariaLabel="每日作答量与正确率双轴趋势图" />
+                            )}
+                          </Card>
+                        </Col>
+                        <Col xs={24} lg={12}>
+                          <Card size="small" title="全班错因分布">
+                            {(data.error_causes || []).length === 0 ? (
+                              <EmptyBlock description="暂无学生自报的错因标签（学生在答错后可一键勾选错因）" />
+                            ) : (
+                              <EChart option={errorCauseOption} height={230} ariaLabel="全班错因分布条形图" />
+                            )}
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      {(data.trend || []).length > 0 && (
+                        <Collapse
+                          size="small"
+                          items={[{
+                            key: 'raw-trend',
+                            label: '查看每日原始作答计数表',
+                            children: (
+                              <Table
+                                size="small"
+                                rowKey="date"
+                                dataSource={data.trend}
+                                pagination={false}
+                                columns={[
+                                  { title: '日期', dataIndex: 'date', width: 120 },
+                                  { title: '作答次数', dataIndex: 'attempt_count', width: 110 },
+                                  { title: '错误次数', dataIndex: 'wrong_count', width: 110 },
+                                  { title: '参与学生', dataIndex: 'student_count', width: 110 },
+                                  { title: '当日错误率', dataIndex: 'wrong_rate', width: 120, render: (v: number | null) => ratioText(v) },
+                                ]}
+                              />
+                            ),
+                          }]}
+                        />
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Card>
         </>
       )}
 
