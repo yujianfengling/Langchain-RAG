@@ -14,7 +14,7 @@ import { SkeletonCard } from '../AnimateMotion';
 import { MarkdownText } from '../TutorWorkspace/markdown';
 import { getKnowledgeGraph, buildKnowledgeGraph, getKnowledgeGraphStatus } from '../../api/knowledge';
 import { getStudentKnowledgeGraph, type LearningChainStep, type PrerequisiteDiagnosis } from '../../api/student';
-import { getClassAnalyticsGraph } from '../../api/teacher';
+import { getClassAnalyticsGraph, getTeacherStudentGraph } from '../../api/teacher';
 import { isLoggedIn } from '../../api/auth';
 
 const { Text } = Typography;
@@ -105,6 +105,8 @@ export interface KnowledgeGraphProps {
   subjectId: string;
   mode?: 'concept' | 'student' | 'teacher';
   classId?: string;
+  /** 教师端个人学情档案查看指定本班学生认知图谱时传入 */
+  studentId?: string;
   days?: number;
   compact?: boolean;
   onAction?: (action: KnowledgeGraphAction) => void;
@@ -125,9 +127,9 @@ const TYPE_COLORS: Record<string, string> = {
 const STUDENT_HEAT_META: Record<string, { color: string; label: string; border?: string }> = {
   weak: { color: '#ef4444', label: '薄弱', border: '#fecaca' },
   forgetting: { color: '#f59e0b', label: '遗忘预警', border: '#fde68a' },
-  developing: { color: '#3b82f6', label: '巩固中', border: '#bfdbfe' },
+  developing: { color: '#6366f1', label: '巩固中', border: '#c7d2fe' },
   mastered: { color: '#10b981', label: '已巩固', border: '#a7f3d0' },
-  unassessed: { color: '#94a3b8', label: '未评估', border: '#e2e8f0' },
+  unassessed: { color: '#737d8f', label: '未评估', border: '#e3e6eb' },
 };
 
 // 教师班级学情热力配色
@@ -554,6 +556,7 @@ function NodePopup({
   left,
   top,
   effectiveMode,
+  teacherViewStudent,
   showExpandBtn,
   hiddenNeighborCount,
   onExpandNeighbors,
@@ -564,6 +567,7 @@ function NodePopup({
   left: number;
   top: number;
   effectiveMode: 'concept' | 'student' | 'teacher';
+  teacherViewStudent?: boolean;
   showExpandBtn: boolean;
   hiddenNeighborCount: number;
   onExpandNeighbors: (nodeId: string) => void;
@@ -706,6 +710,35 @@ function NodePopup({
                 带入教案
               </Button>
             </>
+          ) : teacherViewStudent ? (
+            <>
+              {firstWeakPre && (
+                <Button
+                  size="small"
+                  type="primary"
+                  danger
+                  icon={<BookOutlined />}
+                  onClick={() => onAction({ type: 'prereq', label: firstWeakPre })}
+                >
+                  补测先修：{firstWeakPre}
+                </Button>
+              )}
+              <Button
+                size="small"
+                type={firstWeakPre ? 'default' : 'primary'}
+                icon={<SearchOutlined />}
+                onClick={() => onAction({ type: 'mistakes', label: node.label, nodeId: st?.map_node_id })}
+              >
+                看原答卷 / 步骤
+              </Button>
+              <Button
+                size="small"
+                icon={<ThunderboltOutlined />}
+                onClick={() => onAction({ type: 'practice', label: node.label, nodeId: st?.map_node_id })}
+              >
+                发起现场补测
+              </Button>
+            </>
           ) : (
             <>
               {firstWeakPre && (
@@ -766,10 +799,12 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   subjectId,
   mode = 'concept',
   classId,
+  studentId,
   days = 30,
   compact = false,
   onAction,
 }) => {
+  const teacherViewStudent = mode === 'student' && Boolean(classId && studentId);
   const navigate = useNavigate();
   const chartWrapRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<HTMLDivElement>(null);
@@ -932,6 +967,18 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
           setColorMode(covered ? 'heat' : 'type');
           return;
         }
+      } else if (effectiveMode === 'student' && teacherViewStudent && classId && studentId) {
+        const res = await getTeacherStudentGraph(classId, studentId);
+        const overlay = res?.data;
+        if (overlay?.exists && overlay.graph?.nodes?.length) {
+          setGraph(overlay.graph);
+          setRootCauses(overlay.root_causes || []);
+          setRecommendedChain(overlay.recommended_chain || []);
+          const covered = (overlay.summary?.covered_nodes || 0) > 0;
+          setHasHeatData(covered);
+          setColorMode(covered ? 'heat' : 'type');
+          return;
+        }
       } else if (effectiveMode === 'student' && isLoggedIn()) {
         const res = await getStudentKnowledgeGraph(subjectId);
         const overlay = res?.data;
@@ -972,7 +1019,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [subjectId, effectiveMode, classId, days]);
+  }, [subjectId, effectiveMode, classId, studentId, teacherViewStudent, days]);
 
   const handleAction = useCallback((action: KnowledgeGraphAction) => {
     setPopup(null);
@@ -1130,9 +1177,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       const tooltip = {
         trigger: 'item' as const,
         backgroundColor: 'rgba(255, 255, 255, 0.96)',
-        borderColor: '#e2e8f0',
+        borderColor: '#e3e6eb',
         borderWidth: 1,
-        textStyle: { color: '#1e293b', fontSize: 12 },
+        textStyle: { color: '#182033', fontSize: 12 },
         formatter: (params: any) => {
           const dataObj = params.data || {};
           if (dataObj.isGroup) {
@@ -1214,7 +1261,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                   distance: 8,
                   fontSize: 12,
                   fontWeight: 500,
-                  color: '#1e293b',
+                  color: '#182033',
                   backgroundColor: 'rgba(255,255,255,0.88)',
                   padding: [2, 6],
                   borderRadius: 4,
@@ -1227,7 +1274,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                     distance: 8,
                     fontSize: 12,
                     fontWeight: 400,
-                    color: '#334155',
+                    color: '#556074',
                     backgroundColor: 'rgba(255,255,255,0.88)',
                     padding: [2, 6],
                     borderRadius: 4,
@@ -1267,7 +1314,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                     symbolSize: symbolSizeForWeight(n.weight, minWeight, maxWeight, isHub),
                     itemStyle: resolveForceNodeStyle(n, hiddenN > 0),
                     label: isHub
-                      ? { fontSize: 13, fontWeight: 700, color: '#0f172a' }
+                      ? { fontSize: 13, fontWeight: 700, color: '#182033' }
                       : undefined,
                     node: n,
                     value: n,
@@ -1278,7 +1325,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                   target: e.target,
                   relation: e.relation,
                   value: e.weight || 1,
-                  label: { show: false, formatter: e.relation, fontSize: 11, color: '#475569' },
+                  label: { show: false, formatter: e.relation, fontSize: 11, color: '#556074' },
                   lineStyle: { width: Math.min(2.8, 1.2 + (e.weight || 1) * 0.45) },
                 })) as any,
                 label: {
@@ -1287,7 +1334,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                   distance: 6,
                   fontSize: 11.5,
                   fontWeight: 500,
-                  color: '#1e293b',
+                  color: '#182033',
                   lineHeight: 15,
                   backgroundColor: 'rgba(255, 255, 255, 0.85)',
                   padding: [2, 5],
@@ -1461,8 +1508,8 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             marginBottom: 10,
             padding: '7px 12px',
             borderRadius: 8,
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--color-bg-subtle)',
+            border: '1px solid var(--color-border)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -1587,6 +1634,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             left={popup.left}
             top={popup.top}
             effectiveMode={effectiveMode}
+            teacherViewStudent={teacherViewStudent}
             showExpandBtn={view === 'force'}
             hiddenNeighborCount={hiddenCountOf(popup.node.id)}
             onExpandNeighbors={expandNodeNeighbors}
@@ -1600,14 +1648,14 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         <Space size={6} wrap>
           {colorMode === 'heat' && effectiveMode === 'teacher'
             ? Object.entries(TEACHER_HEAT_META).map(([k, v]) => (
-                <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#475569' }}>
+                <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--color-text-secondary)' }}>
                   <span style={{ width: 8, height: 8, borderRadius: '50%', background: v.color }} />
                   {v.label}
                 </span>
               ))
             : colorMode === 'heat' && effectiveMode === 'student'
               ? Object.entries(STUDENT_HEAT_META).map(([k, v]) => (
-                  <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#475569' }}>
+                  <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--color-text-secondary)' }}>
                     <span style={{ width: 8, height: 8, borderRadius: '50%', background: v.color }} />
                     {v.label}
                   </span>
@@ -1615,7 +1663,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
               : Object.entries(TYPE_COLORS)
                   .filter(([k]) => graph.nodes.some((n) => (n.type || '其他') === k))
                   .map(([type, color]) => (
-                    <span key={type} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#475569' }}>
+                    <span key={type} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--color-text-secondary)' }}>
                       <span style={{ width: 8, height: 8, borderRadius: '50%', background: color }} />
                       {type}
                     </span>

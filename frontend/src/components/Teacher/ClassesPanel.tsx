@@ -354,7 +354,7 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
         open={createOpen}
         onCancel={() => { setCreateOpen(false); form.resetFields(); }}
         footer={null}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} layout="vertical" onFinish={handleCreate}>
           <Form.Item
@@ -385,7 +385,7 @@ const ClassesPanel: React.FC<ClassesPanelProps> = ({
         okText="确认移出"
         okButtonProps={{ danger: true, loading: busy }}
         cancelText="取消"
-        destroyOnClose
+        destroyOnHidden
       >
         <Alert
           type="warning"

@@ -307,7 +307,7 @@ const WhiteboardModal: React.FC<{
         mask={false}
         centered={false}
         footer={null}
-        destroyOnClose
+        destroyOnHidden
         wrapClassName="whiteboard-float-wrap"
         style={{
           top: pos.y, left: pos.x, margin: 0, position: 'fixed',

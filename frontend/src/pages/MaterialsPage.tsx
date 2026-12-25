@@ -701,7 +701,7 @@ const MaterialsPage: React.FC = () => {
         key={item.subject_id}
         className={'material-subject-card' + (active ? ' is-active' : '')}
         style={{
-          borderTop: `3px solid ${isCourse ? '#3b82f6' : '#10b981'}`,
+          borderTop: `3px solid ${isCourse ? 'var(--color-primary)' : 'var(--color-success)'}`,
         }}
         onClick={() => setSelectedId(item.subject_id)}
       >
@@ -710,15 +710,16 @@ const MaterialsPage: React.FC = () => {
             <div
               className="material-card-icon"
               style={{
-                background: isCourse ? '#eff6ff' : '#ecfdf5',
-                color: isCourse ? '#2563eb' : '#059669',
+                background: isCourse ? 'var(--color-primary-50)' : 'var(--color-success-bg)',
+                color: isCourse ? 'var(--color-primary)' : 'var(--color-success-text)',
+                borderRadius: 8,
               }}
             >
               {isCourse ? <TeamOutlined /> : <FolderOpenOutlined />}
             </div>
             <div className="material-card-title" title={item.name}>{item.name}</div>
           </div>
-          <Tag color={isCourse ? 'blue' : 'green'} style={{ margin: 0, flexShrink: 0 }}>
+          <Tag color={isCourse ? 'geekblue' : 'green'} style={{ margin: 0, flexShrink: 0 }}>
             {isCourse ? '班级资料' : '个人资料'}
           </Tag>
         </div>
@@ -923,9 +924,9 @@ const MaterialsPage: React.FC = () => {
           className="material-detail"
           title={(
             <Space wrap>
-              <DatabaseOutlined style={{ color: selectedCard.source === 'course' ? '#2563eb' : '#059669' }} />
+              <DatabaseOutlined style={{ color: selectedCard.source === 'course' ? 'var(--color-primary)' : 'var(--color-success-text)' }} />
               <Text strong style={{ fontSize: 15 }}>{selectedCard.name}</Text>
-              <Tag color={selectedCard.source === 'course' ? 'blue' : 'green'}>
+              <Tag color={selectedCard.source === 'course' ? 'geekblue' : 'green'}>
                 {selectedCard.source === 'course' ? '班级课程资料（教师维护 · 只读）' : '我的个人资料（可上传/编辑）'}
               </Tag>
             </Space>

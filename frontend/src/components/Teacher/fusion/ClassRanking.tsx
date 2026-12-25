@@ -14,7 +14,7 @@ export interface ClassRankingProps {
 }
 
 const bandColor = (rate: number): string => (
-  rate >= 0.85 ? '#16a34a' : rate >= 0.6 ? '#2563eb' : rate >= 0.4 ? '#d97706' : '#dc2626'
+  rate >= 0.85 ? '#10b981' : rate >= 0.6 ? '#4f46e5' : rate >= 0.4 ? '#f59e0b' : '#ef4444'
 );
 
 /**

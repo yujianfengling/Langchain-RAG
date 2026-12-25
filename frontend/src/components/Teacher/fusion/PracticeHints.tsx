@@ -5,10 +5,12 @@ import './teacherFusion.css';
 export interface PracticeHintsProps {
   /** 分步提示文本数组或换行分隔文本 */
   hints?: string[] | string | null;
+  /** 学生点击查看提示时回调（用于向后端诚实上报 used_hint，避免虚高独立掌握度） */
+  onReveal?: (shownCount: number) => void;
 }
 
 /** 一次一条分步提示（现场补测与讲评引导复用） */
-const PracticeHints: React.FC<PracticeHintsProps> = ({ hints }) => {
+const PracticeHints: React.FC<PracticeHintsProps> = ({ hints, onReveal }) => {
   const [shown, setShown] = useState(0);
   const hintId = useId();
   const lines = Array.isArray(hints)
@@ -29,7 +31,11 @@ const PracticeHints: React.FC<PracticeHintsProps> = ({ hints }) => {
           style={{ paddingLeft: 0 }}
           aria-expanded={shown > 0}
           aria-controls={hintId}
-          onClick={() => setShown((prev) => prev + 1)}
+          onClick={() => {
+            const next = shown + 1;
+            setShown(next);
+            onReveal?.(next);
+          }}
         >
           {shown ? '再看一步提示' : '卡住时看提示'}
         </Button>

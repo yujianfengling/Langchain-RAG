@@ -129,10 +129,10 @@ const App: React.FC = () => {
   // 登录状态校验/失效逻辑仍由 AuthProvider 与 Protected 处理，这里只改呈现。
   if (!user) {
     return (
-      <Layout style={{ height: '100dvh', overflow: 'hidden', display: 'flex', flexDirection: 'column', background: '#f8fafc' }}>
+      <Layout style={{ height: '100dvh', overflow: 'hidden', display: 'flex', flexDirection: 'column', background: 'var(--color-bg)' }}>
         <header style={{
           height: 56, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 11,
-          padding: '0 20px', background: '#fff', borderBottom: '1px solid #eef1f5',
+          padding: '0 20px', background: '#fff', borderBottom: '1px solid var(--color-border-light)',
         }}>
           <div className="app-brand-mark" style={{
             width: 30, height: 30, display: 'flex', alignItems: 'center', justifyContent: 'center',

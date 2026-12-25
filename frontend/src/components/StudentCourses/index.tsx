@@ -15,6 +15,7 @@ import {
 } from '../../api/studentCourses';
 import { submitAnswer } from '../../api/student';
 import { MarkdownBlock } from '../Teacher/common';
+import PracticeHints from '../Teacher/fusion/PracticeHints';
 
 const { Text, Paragraph } = Typography;
 
@@ -55,6 +56,8 @@ const StudentCourses: React.FC<StudentCoursesProps> = ({
   const [lessonPlans, setLessonPlans] = useState<any[] | null>(null);
   const [plansCourse, setPlansCourse] = useState<MyCourse | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [stepTexts, setStepTexts] = useState<Record<string, string>>({});
+  const [hintUsed, setHintUsed] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, any>>({});
   // 提交后的结果小结（作业"完成"与"答对"分开：答错也算完成，并已进入错题/复习）
@@ -140,6 +143,8 @@ const StudentCourses: React.FC<StudentCoursesProps> = ({
   const openAssignmentDetail = useCallback(async (assignment: StudentAssignment) => {
     setResults({});
     setAnswers({});
+    setStepTexts({});
+    setHintUsed({});
     setSubmitResult(null);
     try {
       const res: any = await getAssignment(assignment.id);
@@ -183,11 +188,17 @@ const StudentCourses: React.FC<StudentCoursesProps> = ({
   };
 
   const submitOne = async (q: AssignmentQuestion) => {
-    const picked = answers[q.id];
+    const qType = q.type || q.question_type;
+    const raw = answers[q.id] || '';
+    const picked = qType === 'short_answer' ? raw.trim() : raw;
     if (!picked) {
-      message.warning('请先选择一个答案');
+      message.warning(qType === 'short_answer' ? '请先填写答案' : '请先选择一个答案');
       return;
     }
+    const steps = (stepTexts[q.id] || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     setSubmitting(q.id);
     try {
       const res: any = await submitAnswer({
@@ -196,12 +207,20 @@ const StudentCourses: React.FC<StudentCoursesProps> = ({
         client_token: assignmentToken(String(openAssignment?.id), q.id),
         source_task_id: openAssignment?.my_tasks?.[0]?.id,
         subject_id: openAssignment?.subject_id,
+        used_hint: Boolean(hintUsed[q.id]),
+        ...(steps.length > 0 ? { student_steps: steps } : {}),
       });
       const data = res?.data || {};
       setResults((prev) => ({ ...prev, [q.id]: data }));
       delete tokenCache.current[`${openAssignment?.id}_${q.id}`];   // 成功后轮换
-      message[data.is_correct ? 'success' : 'warning'](
-        data.is_correct ? '回答正确' : `回答错误，正确答案：${data.correct_option_id || '见解析'}`);
+      if (data.grade_status === 'pending_self_eval') {
+        message.info('作答已记录，当前为待评分状态（可由教师复核评分）');
+      } else if (data.grade_status === 'ai_graded') {
+        message.info(data.ai_feedback ? `AI 评判：${data.ai_feedback}` : 'AI 已完成评判');
+      } else {
+        message[data.is_correct ? 'success' : 'warning'](
+          data.is_correct ? '回答正确' : `回答错误，正确答案：${data.correct_option_id || '见解析'}`);
+      }
     } catch (e) {
       message.error(describeCourseError(e));
     } finally {
@@ -448,32 +467,94 @@ const StudentCourses: React.FC<StudentCoursesProps> = ({
             />
             {(openAssignment.questions || []).map((q: AssignmentQuestion, idx: number) => {
               const r = results[q.id];
+              const qType = q.type || q.question_type;
+              const isShort = qType === 'short_answer' || !(q.options && q.options.length > 0);
               return (
-                <Card key={q.id} size="small" type="inner" title={`第 ${idx + 1} 题`}>
+                <Card
+                  key={q.id}
+                  size="small"
+                  type="inner"
+                  title={
+                    <Space size={6} wrap>
+                      <span>{`第 ${idx + 1} 题`}</span>
+                      {q.full_score != null && q.full_score > 0 && <Tag style={{ margin: 0 }}>满分 {q.full_score} 分</Tag>}
+                      {q.textbook_source?.file_name && (
+                        <Tag icon={<BookOutlined />} color="geekblue" style={{ margin: 0 }}>
+                          {q.textbook_source.file_name}
+                          {q.textbook_source.display_page != null ? ` 第 ${q.textbook_source.display_page} 页` : ''}
+                        </Tag>
+                      )}
+                    </Space>
+                  }
+                >
                   <Space direction="vertical" style={{ width: '100%' }}>
                     <Text>{questionText(q)}</Text>
-                    <Radio.Group
-                      value={answers[q.id]}
-                      disabled={!!r}
-                      onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
-                    >
-                      <Space direction="vertical">
-                        {(q.options || []).map((o) => (
-                          <Radio key={o.id} value={o.id}>{o.id}. {o.text}</Radio>
+                    {q.scoring_point_labels && q.scoring_point_labels.length > 0 && (
+                      <Space size={4} wrap>
+                        <Text type="secondary" style={{ fontSize: 12 }}>评分要点：</Text>
+                        {q.scoring_point_labels.map((sp) => (
+                          <Tag key={sp.id} color="purple" style={{ margin: 0 }}>
+                            {sp.label}（{sp.full_score}分）
+                          </Tag>
                         ))}
                       </Space>
-                    </Radio.Group>
+                    )}
+                    {isShort ? (
+                      <>
+                        <Input.TextArea
+                          rows={3}
+                          value={answers[q.id] || ''}
+                          disabled={!!r}
+                          onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
+                          placeholder="请输入你的最终答案"
+                        />
+                        <Input.TextArea
+                          rows={2}
+                          value={stepTexts[q.id] || ''}
+                          disabled={!!r}
+                          onChange={(e) => setStepTexts((p) => ({ ...p, [q.id]: e.target.value }))}
+                          placeholder="解题步骤（选填，每行写一步，便于老师核对步骤分歧与给分点）"
+                        />
+                      </>
+                    ) : (
+                      <Radio.Group
+                        value={answers[q.id]}
+                        disabled={!!r}
+                        onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
+                      >
+                        <Space direction="vertical">
+                          {(q.options || []).map((o) => (
+                            <Radio key={o.id} value={o.id}>{o.id}. {o.text}</Radio>
+                          ))}
+                        </Space>
+                      </Radio.Group>
+                    )}
+                    {!r && q.hints && q.hints.length > 0 && (
+                      <PracticeHints
+                        hints={q.hints}
+                        onReveal={() => setHintUsed((prev) => (prev[q.id] ? prev : { ...prev, [q.id]: true }))}
+                      />
+                    )}
                     {!r ? (
                       <Button size="small" type="primary" loading={submitting === q.id}
                               onClick={() => submitOne(q)}>提交本题</Button>
                     ) : (
                       <Alert
-                        type={r.is_correct ? 'success' : 'error'}
+                        type={r.grade_status === 'pending_self_eval' ? 'info' : (r.is_correct ? 'success' : 'error')}
                         showIcon
                         message={
                           <Space size={6} wrap>
-                            <span>{r.is_correct ? '回答正确' : '回答错误'}</span>
-                            {r.teacher_regraded && <Tag color="blue">教师已改判</Tag>}
+                            <span>
+                              {r.grade_status === 'pending_self_eval'
+                                ? '已提交 · 待评分'
+                                : (r.is_correct ? '回答正确' : '回答错误')}
+                            </span>
+                            {r.score != null && (
+                              <Tag style={{ margin: 0 }}>
+                                {r.score} / {r.full_score ?? q.full_score ?? 1} 分
+                              </Tag>
+                            )}
+                            {r.teacher_regraded && <Tag color="geekblue">教师已改判</Tag>}
                           </Space>
                         }
                         description={

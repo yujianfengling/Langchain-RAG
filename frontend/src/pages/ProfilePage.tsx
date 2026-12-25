@@ -296,7 +296,6 @@ const ProfilePage: React.FC = () => {
     }
   };
 
-  const isTeacher = user?.role === 'teacher' || user?.role === 'admin';
   const summary = feedback?.summary;
   const distribution = summary?.distribution;
   const evaluated = (summary?.total_points ?? 0) - (distribution?.pending ?? 0);
@@ -305,56 +304,112 @@ const ProfilePage: React.FC = () => {
   const kpList = feedback?.knowledge_points || [];
   const forgettingAlerts = feedback?.forgetting_alerts || [];
   const teacherFeedback = feedback?.teacher_feedback || [];
+  const pretestFeedback = feedback?.practice_pretest_feedback || [];
   const errorCauses = feedback?.error_causes || [];
   const progress = feedback?.progress;
   const accDelta = progress?.accuracy_delta;
-  const hasLearningData = totalAttempts > 0 || kpList.length > 0 || wrongs.length > 0 || teacherFeedback.length > 0;
+  const hasLearningData = totalAttempts > 0 || kpList.length > 0 || wrongs.length > 0
+    || teacherFeedback.length > 0 || pretestFeedback.length > 0;
   const currentSubjectName = subjects.find((s) => s.subject_id === currentSubjectId)?.name || '未选学科';
+
+  const pretestJudgeLabel = (kind: string): string => ({
+    correct: '补测通过',
+    mid_wrong: '中间步骤待巩固',
+    combine_wrong: '合并同类项待巩固',
+    transcription_wrong: '誊写符号待留心',
+    final_wrong: '最终结果待巩固',
+    manual: '待继续跟进',
+  }[kind] || kind);
 
   const signalContent = () => {
     if (signalTab === 'teacher') {
-      if (teacherFeedback.length === 0) {
-        return <EmptyBlock description="暂无教师批改或改判评语。作业批改后的评语会自动回流到这里。" />;
+      if (teacherFeedback.length === 0 && pretestFeedback.length === 0) {
+        return <EmptyBlock description="暂无教师批改或现场补测建议。作业批改或课堂补测后的观察建议会自动回流到这里。" />;
       }
       return (
-        <List
-          size="small"
-          dataSource={teacherFeedback.slice(0, 4)}
-          renderItem={(item) => (
-            <List.Item
-              style={{ paddingInline: 0 }}
-              actions={[
-                !item.teacher_is_correct ? (
-                  <Button key="fix" size="small" type="link" style={{ padding: 0 }}
-                          onClick={() => jumpStudy(item.knowledge_point, 'explain')}>
-                    按评语补课
-                  </Button>
-                ) : null,
-              ].filter(Boolean)}
-            >
-              <List.Item.Meta
-                title={
-                  <Space size={4} wrap>
-                    <Tag color={item.teacher_is_correct ? 'success' : 'error'}>
-                      教师判{item.teacher_is_correct ? '对' : '错'}
-                    </Tag>
-                    <Tag color="purple">{item.knowledge_point}</Tag>
-                  </Space>
-                }
-                description={
-                  <div style={{ fontSize: 12 }}>
-                    <Text ellipsis={{ tooltip: item.teacher_reason || item.stem }} style={{ maxWidth: '100%' }}>
-                      {item.teacher_reason || item.stem || '（无附加说明）'}
-                    </Text>
-                    {item.teacher_graded_at && (
-                      <div style={{ color: '#8c8c8c', fontSize: 11 }}>{formatTime(item.teacher_graded_at)}</div>
-                    )}
-                  </div>
-                }
-              />
-            </List.Item>
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          {teacherFeedback.length > 0 && (
+            <List
+              size="small"
+              dataSource={teacherFeedback.slice(0, 4)}
+              renderItem={(item) => (
+                <List.Item
+                  style={{ paddingInline: 0 }}
+                  actions={[
+                    !item.teacher_is_correct ? (
+                      <Button key="fix" size="small" type="link" style={{ padding: 0 }}
+                              onClick={() => jumpStudy(item.knowledge_point, 'explain')}>
+                        按评语补课
+                      </Button>
+                    ) : null,
+                  ].filter(Boolean)}
+                >
+                  <List.Item.Meta
+                    title={
+                      <Space size={4} wrap>
+                        <Tag color={item.teacher_is_correct ? 'success' : 'error'}>
+                          教师判{item.teacher_is_correct ? '对' : '错'}
+                        </Tag>
+                        <Tag color="purple">{item.knowledge_point}</Tag>
+                      </Space>
+                    }
+                    description={
+                      <div style={{ fontSize: 12 }}>
+                        <Text ellipsis={{ tooltip: item.teacher_reason || item.stem }} style={{ maxWidth: '100%' }}>
+                          {item.teacher_reason || item.stem || '（无附加说明）'}
+                        </Text>
+                        {item.teacher_graded_at && (
+                          <div style={{ color: 'var(--color-text-muted)', fontSize: 11 }}>{formatTime(item.teacher_graded_at)}</div>
+                        )}
+                      </div>
+                    }
+                  />
+                </List.Item>
+              )}
+            />
           )}
-        />
+          {pretestFeedback.length > 0 && (
+            <div style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'var(--color-bg-subtle)',
+              border: '1px solid var(--color-border)',
+            }}>
+              <Space size={6} style={{ marginBottom: 4 }} wrap>
+                <Text strong style={{ fontSize: 12 }}>现场补测观察建议</Text>
+                <Tag color="cyan" style={{ margin: 0 }}>练习记录 · 不计入正式成绩</Tag>
+              </Space>
+              <List
+                size="small"
+                dataSource={pretestFeedback.slice(0, 3)}
+                renderItem={(rec) => (
+                  <List.Item style={{ paddingInline: 0, paddingBlock: 6 }}>
+                    <List.Item.Meta
+                      title={
+                        <Space size={4} wrap>
+                          <Tag color={rec.judge_kind === 'correct' ? 'success' : 'warning'} style={{ margin: 0 }}>
+                            {pretestJudgeLabel(rec.judge_kind)}
+                          </Tag>
+                          {rec.knowledge_point_name && (
+                            <Tag color="geekblue" style={{ margin: 0 }}>{rec.knowledge_point_name}</Tag>
+                          )}
+                        </Space>
+                      }
+                      description={
+                        <div style={{ fontSize: 12 }}>
+                          {rec.follow_up && <div>{rec.follow_up}</div>}
+                          {rec.created_at && (
+                            <div style={{ color: 'var(--color-text-muted)', fontSize: 11 }}>{formatTime(rec.created_at)}</div>
+                          )}
+                        </div>
+                      }
+                    />
+                  </List.Item>
+                )}
+              />
+            </div>
+          )}
+        </Space>
       );
     }
 
@@ -425,12 +480,12 @@ const ProfilePage: React.FC = () => {
     return '立即巩固练习';
   };
 
-  // 与知识图谱热力及知识点明细完全一致的四色体系
+  // 与知识图谱热力及知识点明细完全一致的四色体系（统一复用知学设计令牌）
   const distItems = distribution ? [
     { key: 'strong', label: '掌握较好', count: distribution.strong, dot: '#10b981', bg: '#ecfdf5', border: '#a7f3d0', text: '#047857', filter: 'strong' as const },
-    { key: 'medium', label: '巩固中', count: distribution.medium, dot: '#3b82f6', bg: '#eff6ff', border: '#bfdbfe', text: '#1d4ed8', filter: 'focus' as const },
+    { key: 'medium', label: '巩固中', count: distribution.medium, dot: '#6366f1', bg: '#eef2ff', border: '#c7d2fe', text: '#4338ca', filter: 'focus' as const },
     { key: 'weak', label: '薄弱', count: distribution.weak, dot: '#ef4444', bg: '#fef2f2', border: '#fecaca', text: '#b91c1c', filter: 'focus' as const },
-    { key: 'pending', label: '待评估', count: distribution.pending, dot: '#94a3b8', bg: '#f8fafc', border: '#e2e8f0', text: '#475569', filter: 'all' as const },
+    { key: 'pending', label: '待评估', count: distribution.pending, dot: '#737d8f', bg: '#f7f8fa', border: '#e3e6eb', text: '#556074', filter: 'all' as const },
   ] : [];
 
   const diagTone = (() => {
@@ -443,7 +498,7 @@ const ProfilePage: React.FC = () => {
     if ((distribution?.strong || 0) > 0) {
       return { bg: '#ecfdf5', border: '#a7f3d0', accent: '#10b981', text: '#065f46', sub: '#047857', badge: '状态良好' };
     }
-    return { bg: '#eff6ff', border: '#bfdbfe', accent: '#3b82f6', text: '#1e40af', sub: '#1d4ed8', badge: '巩固推进中' };
+    return { bg: '#eef2ff', border: '#c7d2fe', accent: '#4f46e5', text: '#3730a3', sub: '#4338ca', badge: '巩固推进中' };
   })();
 
   return (
@@ -473,13 +528,23 @@ const ProfilePage: React.FC = () => {
                 <Title level={4} style={{ margin: 0, fontSize: 17, lineHeight: 1.3 }}>
                   {displayName} 的个人学情
                 </Title>
-                <Tag color={user?.role === 'admin' ? 'gold' : isTeacher ? 'blue' : 'default'} style={{ margin: 0 }}>
+                <Tag
+                  color={user?.role === 'admin' ? 'gold' : undefined}
+                  style={user?.role === 'admin' ? { margin: 0 } : {
+                    margin: 0,
+                    background: 'var(--color-primary-50)',
+                    borderColor: 'var(--color-primary-200)',
+                    color: 'var(--color-primary)',
+                  }}
+                >
                   {ROLE_LABEL[user?.role || 'student'] || '学生'}
                 </Tag>
               </Space>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                当前学科：{currentSubjectName} · 真实作答、图谱溯因与遗忘曲线统一汇总
-              </Text>
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  当前学科：{currentSubjectName} · 真实作答、图谱溯因与遗忘曲线统一汇总
+                </Text>
+              </div>
             </div>
           </Space>
 
@@ -720,7 +785,7 @@ const ProfilePage: React.FC = () => {
                                 gap: 6,
                                 padding: '3px 10px',
                                 borderRadius: 99,
-                                border: '1px solid #e2e8f0',
+                                border: '1px solid var(--color-border)',
                                 background: '#ffffff',
                                 cursor: 'pointer',
                                 fontSize: 12,
@@ -731,7 +796,7 @@ const ProfilePage: React.FC = () => {
                               }}>
                                 {step.step_no}.{step.phase_label}
                               </span>
-                              <span style={{ fontWeight: 500, color: '#1e293b' }}>{step.concept}</span>
+                              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{step.concept}</span>
                             </button>
                           </Tooltip>
                         </React.Fragment>
@@ -950,7 +1015,9 @@ const ProfilePage: React.FC = () => {
                                       <Space size={4}>
                                         <MessageOutlined />
                                         <span>教师评语</span>
-                                        {teacherFeedback.length > 0 && <Badge count={teacherFeedback.length} color="#2563eb" size="small" />}
+                                        {(teacherFeedback.length + pretestFeedback.length) > 0 && (
+                                          <Badge count={teacherFeedback.length + pretestFeedback.length} color="#4f46e5" size="small" />
+                                        )}
                                       </Space>
                                     ),
                                   },

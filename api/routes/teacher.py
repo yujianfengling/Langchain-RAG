@@ -659,10 +659,12 @@ async def generate_lesson_plan(course_id: str, request: LessonPlanGenerateReques
     """AI 生成教案草稿（含依据资料；证据不足时明确标注）"""
     from services import lesson_plan_service
     try:
-        data = lesson_plan_service.generate_draft(
-            user_id, course_id, topic=request.topic, hours=request.hours,
-            objectives=request.objectives, class_id=request.class_id,
-            material_ids=request.material_ids, model=request.model, title=request.title)
+        data = await run_in_threadpool(
+            lambda: lesson_plan_service.generate_draft(
+                user_id, course_id, topic=request.topic, hours=request.hours,
+                objectives=request.objectives, class_id=request.class_id,
+                material_ids=request.material_ids, model=request.model, title=request.title)
+        )
         return SuccessResponse(data=data, message="教案草稿已生成")
     except TeachingError as e:
         return _err(e)
@@ -810,10 +812,12 @@ async def generate_questions(course_id: str, request: GenerateQuestionsRequest,
     """AI 依据课程资料出题（可挂到草稿作业）"""
     from services import assignment_service
     try:
-        data = assignment_service.generate_questions(
-            user_id, course_id, assignment_id=request.assignment_id,
-            knowledge_points=request.knowledge_points, count=request.count,
-            model=request.model)
+        data = await run_in_threadpool(
+            lambda: assignment_service.generate_questions(
+                user_id, course_id, assignment_id=request.assignment_id,
+                knowledge_points=request.knowledge_points, count=request.count,
+                model=request.model)
+        )
         return SuccessResponse(data=data, message=f"已生成 {data['generated']} 道题")
     except TeachingError as e:
         return _err(e)
@@ -851,7 +855,7 @@ async def publish_assignment(assignment_id: str, user_id: str = Depends(require_
     """发布作业：为在班学生生成任务并写入教师固定截止时间"""
     from services import assignment_service
     try:
-        data = assignment_service.publish(user_id, assignment_id)
+        data = await run_in_threadpool(assignment_service.publish, user_id, assignment_id)
         msg = ("该作业此前已发布" if data.get("already_published")
                else f"已发布给 {len(data.get('created', []))} 名学生")
         return SuccessResponse(data=data, message=msg)
@@ -880,11 +884,12 @@ async def class_analytics_overview(class_id: str, days: int = Query(default=30),
     """班级学情（程序统计；样本不足时 enough_data=false；支持按作业独立统计）"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.class_overview(
+        data = await run_in_threadpool(
+            lambda: class_analytics.class_overview(
                 user_id, class_id, days=days,
-                start=start, end=end, assignment_id=assignment_id),
-            message="获取学情成功")
+                start=start, end=end, assignment_id=assignment_id)
+        )
+        return SuccessResponse(data=data, message="获取学情成功")
     except TeachingError as e:
         return _err(e)
 
@@ -897,10 +902,11 @@ async def analytics_question_students(class_id: str, question_id: str,
     """授权教师下钻：题目 → 本班学生与具体答卷（五状态区分，无记录不按 0 分）"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.question_wrong_students(
-                user_id, class_id, question_id, days=days, assignment_id=assignment_id),
-            message="获取题目作答学生列表成功")
+        data = await run_in_threadpool(
+            lambda: class_analytics.question_wrong_students(
+                user_id, class_id, question_id, days=days, assignment_id=assignment_id)
+        )
+        return SuccessResponse(data=data, message="获取题目作答学生列表成功")
     except TeachingError as e:
         return _err(e)
 
@@ -916,11 +922,12 @@ async def analytics_compare_classes(course_id: str,
     """同课程两班对比（全部有效作答 vs 仅共同题口径）"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.compare_classes(
+        data = await run_in_threadpool(
+            lambda: class_analytics.compare_classes(
                 user_id, course_id, class_a_id, class_b_id,
-                scope=scope, days=days, assignment_id=assignment_id),
-            message="获取两班对比成功")
+                scope=scope, days=days, assignment_id=assignment_id)
+        )
+        return SuccessResponse(data=data, message="获取两班对比成功")
     except TeachingError as e:
         return _err(e)
 
@@ -933,10 +940,11 @@ async def class_student_profile(class_id: str, student_id: str,
     """四分区个人学情档案（正式作业成绩与现场练习记录严格分离）"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.student_profile_detail(
-                user_id, class_id, student_id, days=days, assignment_id=assignment_id),
-            message="获取学生学情档案成功")
+        data = await run_in_threadpool(
+            lambda: class_analytics.student_profile_detail(
+                user_id, class_id, student_id, days=days, assignment_id=assignment_id)
+        )
+        return SuccessResponse(data=data, message="获取学生学情档案成功")
     except TeachingError as e:
         return _err(e)
 
@@ -952,12 +960,13 @@ async def list_course_questions(course_id: str,
     """分页列出课程题库（不含标准答案/参考步骤/解析）"""
     from services import question_bank_service
     try:
-        return SuccessResponse(
-            data=question_bank_service.list_course_questions(
+        data = await run_in_threadpool(
+            lambda: question_bank_service.list_course_questions(
                 user_id, course_id,
                 search=search, qtype=type, knowledge_point=knowledge_point,
-                page=page, page_size=page_size),
-            message="获取题库列表成功")
+                page=page, page_size=page_size)
+        )
+        return SuccessResponse(data=data, message="获取题库列表成功")
     except TeachingError as e:
         return _err(e)
 
@@ -1033,15 +1042,17 @@ async def generate_review_plan(class_id: str, request: ReviewPlanGenerateRequest
     """生成并落库三段论讲评方案（优先讲评 / 暂缓 / 补测观察）"""
     from services import review_plan_service
     try:
-        data = review_plan_service.generate_review_plan(
-            user_id, class_id,
-            assignment_id=request.assignment_id,
-            knowledge_points=request.knowledge_points,
-            strategy=request.strategy,
-            budget=request.budget,
-            days=request.days,
-            include_live_evidence=request.include_live_evidence,
-            persist=request.persist,
+        data = await run_in_threadpool(
+            lambda: review_plan_service.generate_review_plan(
+                user_id, class_id,
+                assignment_id=request.assignment_id,
+                knowledge_points=request.knowledge_points,
+                strategy=request.strategy,
+                budget=request.budget,
+                days=request.days,
+                include_live_evidence=request.include_live_evidence,
+                persist=request.persist,
+            )
         )
         return SuccessResponse(data=data, message="讲评方案已生成")
     except TeachingError as e:
@@ -1067,12 +1078,14 @@ async def publish_review_plan(plan_id: str, request: ReviewPlanPublishRequest,
     """将讲评方案一键发布为补弱作业，回流学生端 learning_tasks"""
     from services import review_plan_service
     try:
-        data = review_plan_service.publish_review_plan_as_assignment(
-            user_id, plan_id,
-            title=request.title,
-            due_date=request.due_date,
-            estimated_minutes=request.estimated_minutes,
-            include_deferred=request.include_deferred,
+        data = await run_in_threadpool(
+            lambda: review_plan_service.publish_review_plan_as_assignment(
+                user_id, plan_id,
+                title=request.title,
+                due_date=request.due_date,
+                estimated_minutes=request.estimated_minutes,
+                include_deferred=request.include_deferred,
+            )
         )
         return SuccessResponse(data=data, message="补弱任务已发布给本班学生")
     except TeachingError as e:
@@ -1131,9 +1144,10 @@ async def knowledge_point_analytics(class_id: str, kp_id: str,
     """知识点下钻：错题（题干与选项，不含答案）+ 相关课程资料 + 建议动作"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.knowledge_point_detail(user_id, class_id, kp_id, days=days),
-            message="获取知识点详情成功")
+        data = await run_in_threadpool(
+            lambda: class_analytics.knowledge_point_detail(user_id, class_id, kp_id, days=days)
+        )
+        return SuccessResponse(data=data, message="获取知识点详情成功")
     except TeachingError as e:
         return _err(e)
 
@@ -1145,9 +1159,10 @@ async def explain_analytics(class_id: str, days: int = Query(default=30),
     """AI 解释学情并给教学建议（仅基于程序算出的汇总数字；样本不足时不调用模型）"""
     from services import class_analytics
     try:
-        return SuccessResponse(
-            data=class_analytics.explain_with_ai(user_id, class_id, days=days, model=model),
-            message="已生成解读")
+        data = await run_in_threadpool(
+            lambda: class_analytics.explain_with_ai(user_id, class_id, days=days, model=model)
+        )
+        return SuccessResponse(data=data, message="已生成解读")
     except TeachingError as e:
         return _err(e)
 
@@ -1158,9 +1173,39 @@ async def class_analytics_graph(class_id: str, days: int = Query(default=30),
     """班级视角知识图谱热力叠加：节点附带班级错误率、样本量与前置薄弱溯因"""
     from services import graph_bridge
     try:
-        return SuccessResponse(
-            data=graph_bridge.build_class_graph_overlay(user_id, class_id, days=days),
-            message="获取班级知识图谱成功")
+        data = await run_in_threadpool(
+            lambda: graph_bridge.build_class_graph_overlay(user_id, class_id, days=days)
+        )
+        return SuccessResponse(data=data, message="获取班级知识图谱成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/students/{student_id}/graph")
+async def class_student_graph(class_id: str, student_id: str,
+                              user_id: str = Depends(require_current_user)):
+    """授权教师查看本班单个学生的认知知识图谱（叠加掌握度/BKT/FSRS/前置溯因，不含私聊）"""
+    from services import graph_bridge, teacher_grading, teaching_access as access, teaching_data as td
+
+    def _build():
+        klass = access.require_class_teacher(user_id, class_id)
+        teacher_grading._require_student_in_class(class_id, student_id)
+        course = td.get_course(klass["course_id"]) or {}
+        subject_id = course.get("subject_id") or ""
+        overlay = graph_bridge.build_student_graph_overlay(student_id, subject_id)
+        pretest_rows = td.list_live_pretest_records(class_id, student_id=student_id, limit=100)
+        practice_counts: dict = {}
+        for rec in pretest_rows:
+            kp_name = (rec.get("knowledge_point_name") or "").strip()
+            if kp_name:
+                practice_counts[kp_name] = practice_counts.get(kp_name, 0) + 1
+        overlay["class_id"] = class_id
+        overlay["student_id"] = student_id
+        overlay["practice_counts_by_kp"] = practice_counts
+        return overlay
+
+    try:
+        return SuccessResponse(data=await run_in_threadpool(_build), message="获取学生认知图谱成功")
     except TeachingError as e:
         return _err(e)
 

@@ -332,30 +332,32 @@ def _class_assignment_list_and_trends(class_id: str, student_ids: List[str],
     ]
     trends: List[Dict[str, Any]] = []
     if student_ids and subject_id:
-        for a in reversed(assigns[:12]):  # 从旧到新，最多最近 12 次
-            qids = qmap.get(a["id"], [])
-            if not qids:
-                continue
+        trend_assigns = [a for a in reversed(assigns[:12]) if qmap.get(a["id"])]
+        if trend_assigns:
             from services import learning_service
-            tmap = learning_service.find_teacher_tasks_multi(student_ids, [a["id"]])
-            tids = [t["id"] for ts in tmap.values() for t in ts]
-            raw = _load_attempt_rows(
-                student_ids, subject_id,
-                assignment_scope={"assignment": a, "question_ids": qids, "task_ids": tids})
-            enriched = _enrich_attempts(raw)
-            latest_any = _latest_attempts_per_question(enriched)
-            ss = _score_summary_and_bands(student_ids, latest_any, expected_qids=qids)["score_summary"]
-            trends.append({
-                "assignment_id": a["id"],
-                "title": a["title"],
-                "purpose": a.get("purpose") or "regular",
-                "date": str(a.get("published_at") or a.get("created_at") or "")[:10],
-                "score_rate": ss["score_rate"],
-                "earned_score": ss["earned_score"],
-                "full_score": ss["full_score"],
-                "answered_students": len({r["user_id"] for r in enriched}),
-                "question_count": len(qids),
-            })
+            tmap_all = learning_service.find_teacher_tasks_multi(
+                student_ids, [a["id"] for a in trend_assigns])
+            for a in trend_assigns:  # 从旧到新，最多最近 12 次
+                qids = qmap.get(a["id"], [])
+                aid = a["id"]
+                tids = [t["id"] for uid in student_ids for t in tmap_all.get((uid, aid), [])]
+                raw = _load_attempt_rows(
+                    student_ids, subject_id,
+                    assignment_scope={"assignment": a, "question_ids": qids, "task_ids": tids})
+                enriched = _enrich_attempts(raw)
+                latest_any = _latest_attempts_per_question(enriched)
+                ss = _score_summary_and_bands(student_ids, latest_any, expected_qids=qids)["score_summary"]
+                trends.append({
+                    "assignment_id": aid,
+                    "title": a["title"],
+                    "purpose": a.get("purpose") or "regular",
+                    "date": str(a.get("published_at") or a.get("created_at") or "")[:10],
+                    "score_rate": ss["score_rate"],
+                    "earned_score": ss["earned_score"],
+                    "full_score": ss["full_score"],
+                    "answered_students": len({r["user_id"] for r in enriched}),
+                    "question_count": len(qids),
+                })
     return assignment_list, trends
 
 
@@ -1452,12 +1454,15 @@ def student_profile_detail(user_id: str, class_id: str, student_id: str,
                if a.get("status") in ("published", "closed")]
     history: List[Dict[str, Any]] = []
     qmap = td.assignment_questions_map([a["id"] for a in assigns]) if assigns else {}
-    for a in assigns:
+    valid_assigns = [a for a in assigns if qmap.get(a["id"])]
+    tmap_batch = (
+        learning_service.find_teacher_tasks_multi(class_members, [a["id"] for a in valid_assigns])
+        if (valid_assigns and class_members) else {}
+    )
+    for a in valid_assigns:
         qids = qmap.get(a["id"], [])
-        if not qids:
-            continue
-        tmap_all = learning_service.find_teacher_tasks_multi(class_members, [a["id"]])
-        all_tids = [t["id"] for ts in tmap_all.values() for t in ts]
+        aid = a["id"]
+        all_tids = [t["id"] for uid in class_members for t in tmap_batch.get((uid, aid), [])]
         arows = _enrich_attempts(_load_attempt_rows(
             class_members, subject_id,
             assignment_scope={"assignment": a, "question_ids": qids, "task_ids": all_tids}))

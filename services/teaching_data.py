@@ -1452,6 +1452,36 @@ def list_live_pretest_records(class_id: str, student_id: Optional[str] = None,
         conn.close()
 
 
+def list_student_live_pretest_feedback(student_id: str, subject_id: Optional[str] = None,
+                                       limit: int = 20) -> List[Dict[str, Any]]:
+    """学生视角脱敏现场补测建议：仅暴露本人观察提示与后续建议，绝不混入正式成绩。"""
+    if not student_id:
+        return []
+    conn = _get_db()
+    try:
+        q = """
+            SELECT r.id, c.title AS course_title, r.knowledge_point_name,
+                   r.judge_kind, r.supports, r.follow_up, r.created_at
+            FROM live_pretest_records r
+            JOIN courses c ON c.id = r.course_id
+            WHERE r.student_id = ?
+        """
+        params: List[Any] = [student_id]
+        if subject_id:
+            q += " AND c.subject_id = ?"
+            params.append(subject_id)
+        q += " ORDER BY r.created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 20), 100)))
+        out: List[Dict[str, Any]] = []
+        for row in conn.execute(q, params).fetchall():
+            d = dict(row)
+            d["is_formal_score"] = False
+            out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
 # ==================== 审计 ====================
 
 def audit(course_id: Optional[str], actor_user_id: Optional[str], action: str,

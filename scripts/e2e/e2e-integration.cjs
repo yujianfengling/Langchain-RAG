@@ -247,7 +247,22 @@ async function shot(page, filename) {
     assert('D5b_live_pretest_saved_and_separated', true);
     await shot(page, '02-student-profile-drawer.png');
 
-    // 从档案打开答卷明细 → 点击有步骤的结构化题目的「步骤 diff」
+    // P1：切换个人学情档案「认知图谱视图」并验证教师授权学生图谱接口 & 学生反馈脱敏回流
+    await page.click('[data-testid="student-profile-drawer"] >> text=认知图谱视图');
+    await page.waitForSelector('[data-testid="student-profile-graph"]', { timeout: 10000 });
+    const stu1Id = regS1.json.data.id;
+    const tStuGraph = await api(`/api/teacher/classes/${classA.id}/students/${stu1Id}/graph`, { token: tokT });
+    const sStuGraphForbidden = await api(`/api/teacher/classes/${classA.id}/students/${stu1Id}/graph`, { token: tokS1 });
+    assert('P1_teacher_student_graph_view_and_auth',
+      tStuGraph.status === 200 && tStuGraph.json?.data?.student_id === stu1Id
+      && (tStuGraph.json?.data?.practice_counts_by_kp?.['整式化简'] || 0) >= 0
+      && sStuGraphForbidden.status === 403,
+      `t=${tStuGraph.status} s=${sStuGraphForbidden.status}`);
+    await shot(page, '02b-student-profile-graph-tab.png');
+    await page.click('[data-testid="student-profile-drawer"] >> text=四分区档案');
+    await page.waitForSelector('[data-testid="student-profile-drawer"] button:has-text("看原答卷")', { timeout: 10000 });
+
+    // 打开答卷明细 → 验证按知识点筛选生效 → 点击有步骤的结构化题目的「步骤 diff」
     await page.click('[data-testid="student-profile-drawer"] button:has-text("看原答卷")');
     await page.waitForSelector('tr:has-text("化简 2(a-b)+2a-5b") button:has-text("步骤 diff")', { timeout: 10000 });
     await page.click('tr:has-text("化简 2(a-b)+2a-5b") button:has-text("步骤 diff")');
@@ -393,6 +408,36 @@ async function shot(page, filename) {
     await stuPage.waitForSelector('text=课程与作业', { timeout: 15000 });
     await shot(stuPage, '05-student-assignments.png');
     assert('E3_student_assignments_page_ok', true);
+
+    // P1：验证学生作业弹窗可渲染结构化满分/评分要点/分步提示/简答步骤框
+    await stuPage.waitForSelector('text=补弱巩固作业', { timeout: 10000 });
+    await stuPage.click('.ant-list-item:has-text("补弱巩固作业") button:has-text("进入作答"), .ant-list-item:has-text("补弱巩固作业") a:has-text("进入作答"), .ant-list-item:has-text("补弱巩固作业") span:has-text("进入作答")');
+    await stuPage.waitForSelector('.ant-modal textarea[placeholder="请输入你的最终答案"]', { timeout: 10000 });
+    await stuPage.waitForSelector('.ant-modal textarea[placeholder*="解题步骤"]', { timeout: 10000 });
+    await stuPage.waitForSelector('.ant-modal >> text=满分 3 分', { timeout: 10000 });
+    await stuPage.waitForSelector('.ant-modal >> text=评分要点', { timeout: 10000 });
+    await stuPage.waitForSelector('.ant-modal button:has-text("卡住时看提示")', { timeout: 10000 });
+    await stuPage.click('.ant-modal button:has-text("卡住时看提示")');
+    await stuPage.waitForSelector('.ant-modal >> text=提示 1：先展开 2(a-b)', { timeout: 10000 });
+    await shot(stuPage, '08-student-structured-quiz.png');
+    assert('P1_student_structured_assignment_ui', true);
+
+    // P1：验证学生个人学情接口含脱敏现场补测建议（不含 teacher_id，标记非正式成绩）
+    const stuFb = await api(`/api/student/feedback?subject_id=${encodeURIComponent(courseRes.json.data.subject_id)}`, { token: tokS1 });
+    const fbPretest = stuFb.json?.data?.practice_pretest_feedback || [];
+    assert('P1_student_pretest_feedback_desensitized',
+      stuFb.status === 200 && fbPretest.length >= 1
+      && fbPretest[0].is_formal_score === false
+      && !('teacher_id' in fbPretest[0]),
+      `status=${stuFb.status} len=${fbPretest.length}`);
+
+    // P1：验证学生 /me 页面能渲染脱敏「现场补测观察建议」及修复后的换行副标题
+    await stuPage.goto(`${BASE}/me`, { waitUntil: 'domcontentloaded' });
+    await stuPage.waitForSelector('text=教师评语', { timeout: 15000 });
+    await stuPage.click('text=教师评语');
+    await stuPage.waitForSelector('text=现场补测观察建议', { timeout: 10000 });
+    await shot(stuPage, '09-student-profile-pretest.png');
+    assert('P1_student_profile_shows_pretest_advice', true);
 
     const unexpectedErrors = consoleErrors.filter((e) => (
       !e.includes('favicon')

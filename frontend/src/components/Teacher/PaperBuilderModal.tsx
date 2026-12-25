@@ -80,7 +80,7 @@ const PaperBuilderModal: React.FC<{
   };
 
   return (
-    <Modal title="智能组卷" open={open} onCancel={onClose} width={860} footer={null} destroyOnClose>
+    <Modal title="智能组卷" open={open} onCancel={onClose} width={860} footer={null} destroyOnHidden>
       <Space wrap style={{ marginBottom: 10 }}>
         <InputNumber min={1} max={50} value={count} onChange={(v) => setCount(Number(v) || 10)}
                      addonBefore="题量" style={{ width: 130 }} />

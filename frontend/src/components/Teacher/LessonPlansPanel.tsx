@@ -467,7 +467,7 @@ const LessonPlansPanel: React.FC<LessonPlansPanelProps> = ({
         cancelText="取消"
         confirmLoading={generating}
         width={620}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={genForm}
@@ -527,7 +527,7 @@ const LessonPlansPanel: React.FC<LessonPlansPanelProps> = ({
         okText="创建"
         cancelText="取消"
         confirmLoading={acting}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={manualForm} layout="vertical" onFinish={handleManualCreate} initialValues={{ hours: 1 }}>
           <Form.Item label="教案名称" name="title" rules={[{ required: true, message: '请填写教案名称' }]}>

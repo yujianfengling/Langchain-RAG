@@ -541,7 +541,7 @@ assignmentId: values.assignment_id,
         cancelText="取消"
         confirmLoading={submitting}
         width={640}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={form}
@@ -598,7 +598,7 @@ assignmentId: values.assignment_id,
         onCancel={() => { setGenOpen(false); setGenResult(null); genForm.resetFields(); }}
         footer={null}
         width={760}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={genForm}

@@ -49,6 +49,21 @@ export interface QuizOption {
   text: string;
 }
 
+export interface ScoringPointLabel {
+  id: string;
+  label: string;
+  full_score: number;
+}
+
+export interface QuestionTextbookSource {
+  doc_id?: string;
+  file_name?: string;
+  page?: number;
+  display_page?: number;
+  printed_page?: string;
+  snippet?: string;
+}
+
 /** 公开题目：不含标准答案（答案只能通过提交作答或显式查看答案获得） */
 export interface PublicQuestion {
   id: string;
@@ -60,6 +75,12 @@ export interface PublicQuestion {
   server_persisted?: boolean;
   /** 题目来源：knowledge_base|note|quiz(你的资料) / web_search(网络资料) / general_knowledge(AI 通用知识) */
   source?: string | null;
+  /** 融合扩展（非答案元数据） */
+  full_score?: number;
+  scoring_point_labels?: ScoringPointLabel[];
+  has_reference_steps?: boolean;
+  hints?: string[];
+  textbook_source?: QuestionTextbookSource | null;
 }
 
 export const ERROR_CAUSE_LABELS: Record<string, string> = {
@@ -401,7 +422,19 @@ export interface StudentFeedbackSummary {
     daily_trend: { date: string; attempts: number; correct: number; wrong: number; accuracy: number | null }[];
   };
   teacher_feedback: TeacherFeedbackItem[];
+  practice_pretest_feedback?: PracticePretestFeedbackItem[];
   has_knowledge_graph: boolean;
+}
+
+export interface PracticePretestFeedbackItem {
+  id: string;
+  course_title?: string | null;
+  knowledge_point_name?: string | null;
+  judge_kind: string;
+  supports?: string | null;
+  follow_up?: string | null;
+  created_at?: string | null;
+  is_formal_score: false;
 }
 
 export interface StudentGraphOverlay {
@@ -452,6 +485,7 @@ export const submitAnswer = async (payload: {
   conversation_id?: string;
   duration_sec?: number;
   used_hint?: boolean;
+  student_steps?: string[];
 }): Promise<ApiResponse<AttemptResult>> => {
   return apiClient.post('/quiz/answer', payload);
 };

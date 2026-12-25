@@ -389,8 +389,8 @@ const LessonPlanEditor: React.FC<LessonPlanEditorProps> = ({ plan, onSaved }) =>
                     <summary style={{ cursor: 'pointer', fontSize: 12, color: '#0f766e' }}>查看原文</summary>
                     <div style={{
                       marginTop: 4, padding: '6px 8px', background: '#fff',
-                      border: '1px solid #e2e8f0', borderRadius: 6, fontSize: 12,
-                      lineHeight: 1.6, color: '#334155', whiteSpace: 'pre-wrap', maxWidth: 720,
+                      border: '1px solid var(--color-border)', borderRadius: 6, fontSize: 12,
+                      lineHeight: 1.6, color: 'var(--color-text-secondary)', whiteSpace: 'pre-wrap', maxWidth: 720,
                     }}>
                       {e.snippet}
                     </div>

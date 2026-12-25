@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Col, Drawer, Empty, List, Row, Space, Spin, Statistic, Table, Tag,
+  Alert, Button, Card, Col, Drawer, Empty, List, Row, Segmented, Space, Spin, Statistic, Table, Tag,
   Typography,
 } from 'antd';
-import { ExperimentOutlined, ReloadOutlined, SolutionOutlined } from '@ant-design/icons';
+import { ExperimentOutlined, NodeIndexOutlined, ReloadOutlined, SolutionOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import {
   describeTeacherError,
   getStudentProfile,
   type StudentProfileDetail,
 } from '../../../api/teacher';
+import type { KnowledgeGraphAction } from '../../KnowledgeGraph';
 import { formatTime } from '../common';
 import LivePretestModal from './LivePretestModal';
 import './teacherFusion.css';
+
+const KnowledgeGraph = React.lazy(() => import('../../KnowledgeGraph'));
 
 const { Text, Title } = Typography;
 
@@ -23,7 +26,7 @@ export interface StudentProfileDrawerProps {
   days?: number;
   assignmentId?: string;
   onClose: () => void;
-  onOpenAttempts: (studentId: string, studentName: string) => void;
+  onOpenAttempts: (studentId: string, studentName: string, kpFilter?: string) => void;
 }
 
 const STATUS_TAG: Record<string, string> = {
@@ -57,6 +60,7 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfile] = useState<StudentProfileDetail | null>(null);
   const [pretestOpen, setPretestOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<'list' | 'graph'>('list');
   const [pretestTarget, setPretestTarget] = useState<{
     kpId?: string | null; kpName?: string | null; questionId?: string | null;
   }>({});
@@ -77,10 +81,22 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
   }, [classId, studentId, days, assignmentId]);
 
   useEffect(() => {
-    if (open) void load();
+    if (open) {
+      setViewMode('list');
+      void load();
+    }
   }, [open, load]);
 
   const dname = profile?.student?.display_name || studentName || studentId;
+
+  const handleGraphAction = useCallback((action: KnowledgeGraphAction) => {
+    if (action.type === 'prereq' || action.type === 'practice' || action.type === 'adaptive_quiz') {
+      setPretestTarget({ kpId: action.kpId, kpName: action.label });
+      setPretestOpen(true);
+      return;
+    }
+    onOpenAttempts(studentId, dname, action.label);
+  }, [dname, onOpenAttempts, studentId]);
 
   return (
     <>
@@ -154,10 +170,45 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
             <Alert
               type="info"
               showIcon
-              style={{ marginBottom: 14 }}
+              style={{ marginBottom: 12 }}
               message={profile.summary.separation_note}
             />
 
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
+              <Segmented
+                value={viewMode}
+                onChange={(v) => setViewMode(v as 'list' | 'graph')}
+                options={[
+                  { value: 'list', label: <Space size={6}><UnorderedListOutlined />四分区档案</Space> },
+                  { value: 'graph', label: <Space size={6}><NodeIndexOutlined />认知图谱视图</Space> },
+                ]}
+              />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {viewMode === 'graph'
+                  ? '单生视角叠加真实掌握度、BKT/FSRS 与前置溯因；点击节点可直达原答卷或发起现场补测'
+                  : '点击知识点「看原答卷」将按知识点筛选答卷与步骤 diff'}
+              </Text>
+            </div>
+
+            {viewMode === 'graph' ? (
+              <div className="tf-profile-section" data-testid="student-profile-graph">
+                {profile.course?.subject_id ? (
+                  <React.Suspense fallback={<Card size="small"><Spin tip="正在加载学生认知图谱…" /></Card>}>
+                    <KnowledgeGraph
+                      subjectId={profile.course.subject_id}
+                      mode="student"
+                      classId={classId}
+                      studentId={studentId}
+                      compact
+                      onAction={handleGraphAction}
+                    />
+                  </React.Suspense>
+                ) : (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前课程尚未绑定学科知识库" />
+                )}
+              </div>
+            ) : (
+              <>
             {/* 分区一：当前考点表现 */}
             <Card size="small" title="① 当前考点表现" className="tf-profile-section">
               {profile.knowledge_points.length === 0 ? (
@@ -190,7 +241,7 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
                       width: 160,
                       render: (_: unknown, r) => (
                         <Space size={0}>
-                          <Button size="small" type="link" onClick={() => onOpenAttempts(studentId, dname)}>
+                          <Button size="small" type="link" onClick={() => onOpenAttempts(studentId, dname, r.knowledge_point)}>
                             看原答卷
                           </Button>
                           <Button
@@ -297,7 +348,7 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
                         description={
                           <div style={{ fontSize: 12 }}>
                             {rec.supports && <div>{rec.supports}</div>}
-                            {rec.follow_up && <div style={{ color: '#475569' }}>建议：{rec.follow_up}</div>}
+                            {rec.follow_up && <div style={{ color: 'var(--color-text-secondary)' }}>建议：{rec.follow_up}</div>}
                           </div>
                         }
                       />
@@ -306,6 +357,8 @@ const StudentProfileDrawer: React.FC<StudentProfileDrawerProps> = ({
                 />
               )}
             </Card>
+              </>
+            )}
           </div>
         )}
       </Drawer>

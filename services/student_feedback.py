@@ -418,6 +418,15 @@ def get_student_feedback_summary(
         user_id, subject_id, graph=graph, learning_map=lmap, max_steps=4,
     )
 
+    practice_pretest_feedback: List[Dict[str, Any]] = []
+    try:
+        from services import teaching_data as td
+        practice_pretest_feedback = td.list_student_live_pretest_feedback(
+            user_id, subject_id=subject_id, limit=10,
+        )
+    except Exception as e:
+        logger.warning(f"读取学生现场补测建议失败（不影响主学情） user={user_id} subject={subject_id}: {e}")
+
     return {
         "subject_id": subject_id,
         "days": days,
@@ -440,6 +449,7 @@ def get_student_feedback_summary(
             "daily_trend": daily_trend,
         },
         "teacher_feedback": teacher_feedback,
+        "practice_pretest_feedback": practice_pretest_feedback,
         "has_knowledge_graph": graph is not None,
     }
 

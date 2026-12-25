@@ -1901,7 +1901,7 @@ const includeNodeSources = useCallback(() => {
         open={graphDrawerOpen}
         onClose={() => setGraphDrawerOpen(false)}
         width={isNarrow ? '100%' : 780}
-        destroyOnClose
+        destroyOnHidden
       >
         {subjectId ? (
           <React.Suspense fallback={<div style={{ padding: 24, textAlign: 'center' }}><Spin /></div>}>

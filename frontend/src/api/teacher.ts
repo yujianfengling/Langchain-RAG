@@ -1268,6 +1268,32 @@ export const getClassAnalyticsGraph = async (
 ): Promise<ApiResponse<ClassGraphOverlay>> =>
   apiClient.get(`/teacher/classes/${classId}/analytics/graph`, { params: { days } });
 
+export interface TeacherStudentGraphOverlay {
+  exists: boolean;
+  class_id: string;
+  student_id: string;
+  subject_id: string;
+  graph: { nodes: any[]; edges: any[]; stats?: any } | null;
+  summary: {
+    total_nodes: number;
+    covered_nodes: number;
+    weak_count: number;
+    developing_count: number;
+    mastered_count: number;
+    forgetting_count: number;
+    unassessed_count: number;
+  };
+  root_causes?: any[];
+  recommended_chain?: any[];
+  practice_counts_by_kp?: Record<string, number>;
+}
+
+export const getTeacherStudentGraph = async (
+  classId: string,
+  studentId: string,
+): Promise<ApiResponse<TeacherStudentGraphOverlay>> =>
+  apiClient.get(`/teacher/classes/${encodeURIComponent(classId)}/students/${encodeURIComponent(studentId)}/graph`);
+
 export interface KnowledgePointDetail {
   class_id: string;
   course_id: string;

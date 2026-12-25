@@ -37,6 +37,19 @@ export interface AssignmentQuestion {
   source?: string | null;
   channel?: string | null;
   channel_label?: string | null;
+  /** 融合扩展（非答案元数据：不含标准答案与参考步骤） */
+  full_score?: number;
+  scoring_point_labels?: { id: string; label: string; full_score: number }[];
+  has_reference_steps?: boolean;
+  hints?: string[];
+  textbook_source?: {
+    doc_id?: string;
+    file_name?: string;
+    page?: number;
+    display_page?: number;
+    printed_page?: string;
+    snippet?: string;
+  } | null;
 }
 
 export interface StudentAssignment {

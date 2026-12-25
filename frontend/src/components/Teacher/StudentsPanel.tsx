@@ -55,7 +55,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   // 作答明细 / 教师改判（2026-10-04）+ 四分区个人档案（融合扩展 2026-12-20）
-  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string } | null>(null);
+  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpFilter?: string } | null>(null);
   const [profileFor, setProfileFor] = useState<{ id: string; name: string; classId: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -326,6 +326,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
         open={!!attemptsFor}
         studentId={attemptsFor?.id || ''}
         studentName={attemptsFor?.name}
+        initialKpFilter={attemptsFor?.kpFilter}
         onClose={() => setAttemptsFor(null)}
         onRegraded={load}
       />
@@ -336,7 +337,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
         studentId={profileFor?.id || ''}
         studentName={profileFor?.name}
         onClose={() => setProfileFor(null)}
-        onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+        onOpenAttempts={(id, name, kpFilter) => setAttemptsFor({ id, name, kpFilter })}
       />
     </div>
   );

@@ -29,12 +29,13 @@ const { Title, Text } = Typography;
 const { TextArea } = Input;
 
 /**
- * 教师工作台五步清晰主流程：
+ * 教师工作台六步清晰主流程：
  * 1. classes     : ① 班级与邀请码（建班、发 6 位班级邀请码、管理在班学生名单）
- * 2. prep        : ② 资料与教案备课（上传/发布课程资料、维护课程知识库、编写 AI 教案）
+ * 2. prep        : ② 资料与教案备课（上传/发布课程资料、维护课程知识库、编写 AI 教案、课程题库与评分点）
  * 3. assignments : ③ 作业布置与批改（AI/题库组卷发布作业、查看完成情况与批改）
- * 4. analytics   : ④ 班级学情与学生画像（班级整体错误率/知识图谱热力 + 学生个体画像/逐题改判）
- * 5. assistant   : ⑤ AI 备课助教（基于当前课程资料库的对话式备课与命题辅助）
+ * 4. analytics   : ④ 班级学情与学生情况（班级整体错误率/知识图谱热力 + 学生个体画像/逐题改判）
+ * 5. review      : ⑤ 讲评方案与补测（三段论讲评方案生成与补弱任务发布）
+ * 6. assistant   : ⑥ AI 备课助教（基于当前课程资料库的对话式备课与命题辅助）
  */
 type SectionKey = 'classes' | 'prep' | 'assignments' | 'analytics' | 'review' | 'assistant';
 type PrepSubTab = 'materials' | 'plans' | 'bank';
@@ -259,7 +260,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <Space size={10} align="center" wrap>
             <div style={{
-              width: 36, height: 36, borderRadius: 10, background: '#eff6ff', color: '#2563eb',
+              width: 36, height: 36, borderRadius: 10, background: 'var(--color-primary-50)', color: 'var(--color-primary)',
               display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18,
             }}>
               <SolutionOutlined />
@@ -267,7 +268,16 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
             <div>
               <Space size={8} align="center">
                 <Title level={4} style={{ margin: 0, fontSize: 17 }}>教师授课工作台</Title>
-                <Tag color="blue" style={{ margin: 0 }}>教师端</Tag>
+                <Tag
+                  style={{
+                    margin: 0,
+                    background: 'var(--color-primary-50)',
+                    borderColor: 'var(--color-primary-200)',
+                    color: 'var(--color-primary)',
+                  }}
+                >
+                  教师端
+                </Tag>
               </Space>
               <div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
@@ -368,8 +378,8 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 hoverable
                 onClick={() => switchSection('classes')}
                 style={{
-                  borderColor: section === 'classes' ? '#3b82f6' : undefined,
-                  background: section === 'classes' ? '#f8faff' : undefined,
+                  borderColor: section === 'classes' ? 'var(--color-primary-light)' : undefined,
+                  background: section === 'classes' ? 'var(--color-primary-soft-bg)' : undefined,
                 }}
                 styles={{ body: { padding: '12px 16px' } }}
               >
@@ -377,7 +387,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   title="① 授课班级"
                   value={currentCourse.class_count ?? 0}
                   suffix="个班"
-                  prefix={<TeamOutlined style={{ color: '#2563eb' }} />}
+                  prefix={<TeamOutlined style={{ color: 'var(--color-primary)' }} />}
                 />
                 <Text type={(currentCourse.class_count ?? 0) === 0 ? 'warning' : 'secondary'} style={{ fontSize: 11 }}>
                   {(currentCourse.class_count ?? 0) === 0 ? '点击新建班级获取入班码 →' : '管理班级邀请码与成员名单'}
@@ -391,8 +401,8 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 hoverable
                 onClick={() => switchSection('prep', { prep: 'materials' })}
                 style={{
-                  borderColor: section === 'prep' ? '#3b82f6' : undefined,
-                  background: section === 'prep' ? '#f8faff' : undefined,
+                  borderColor: section === 'prep' ? 'var(--color-primary-light)' : undefined,
+                  background: section === 'prep' ? 'var(--color-primary-soft-bg)' : undefined,
                 }}
                 styles={{ body: { padding: '12px 16px' } }}
               >
@@ -400,7 +410,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   title="② 课程课件与教案"
                   value={currentCourse.material_count ?? 0}
                   suffix="份课件"
-                  prefix={<BookOutlined style={{ color: '#059669' }} />}
+                  prefix={<BookOutlined style={{ color: 'var(--color-success)' }} />}
                 />
                 <Text type="secondary" style={{ fontSize: 11 }}>
                   教案草稿 {currentCourse.draft_plan_count ?? 0} 份 · 上传与备课
@@ -414,8 +424,8 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 hoverable
                 onClick={() => switchSection('assignments')}
                 style={{
-                  borderColor: section === 'assignments' ? '#3b82f6' : undefined,
-                  background: section === 'assignments' ? '#f8faff' : undefined,
+                  borderColor: section === 'assignments' ? 'var(--color-primary-light)' : undefined,
+                  background: section === 'assignments' ? 'var(--color-primary-soft-bg)' : undefined,
                 }}
                 styles={{ body: { padding: '12px 16px' } }}
               >
@@ -423,7 +433,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   title="③ 作业与练习"
                   value="组卷与批改"
                   valueStyle={{ fontSize: 18, fontWeight: 600 }}
-                  prefix={<FormOutlined style={{ color: '#d97706' }} />}
+                  prefix={<FormOutlined style={{ color: 'var(--color-warning)' }} />}
                 />
                 <Text type="secondary" style={{ fontSize: 11 }}>
                   AI 定向出题、发布截止与简答批改
@@ -437,8 +447,8 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 hoverable
                 onClick={() => switchSection('analytics', { analytics: 'class' })}
                 style={{
-                  borderColor: section === 'analytics' ? '#3b82f6' : undefined,
-                  background: section === 'analytics' ? '#f8faff' : undefined,
+                  borderColor: section === 'analytics' ? 'var(--color-primary-light)' : undefined,
+                  background: section === 'analytics' ? 'var(--color-primary-soft-bg)' : undefined,
                 }}
                 styles={{ body: { padding: '12px 16px' } }}
               >
@@ -446,7 +456,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   title="④ 在班学生与学情"
                   value={currentCourse.student_count ?? 0}
                   suffix="名学生"
-                  prefix={<BarChartOutlined style={{ color: '#7c3aed' }} />}
+                  prefix={<BarChartOutlined style={{ color: 'var(--color-primary-light)' }} />}
                 />
                 <Text type="secondary" style={{ fontSize: 11 }}>
                   查看班级热力、薄弱点与单个学生情况

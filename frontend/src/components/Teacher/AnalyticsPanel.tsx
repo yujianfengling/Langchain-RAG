@@ -71,7 +71,7 @@ function OptionDistributionBars({ items }: { items?: OptionDistributionItem[] })
   const totalSelected = items.reduce((s, x) => s + x.count, 0);
   if (totalSelected === 0) return null;
   return (
-    <div style={{ marginTop: 6, padding: '6px 10px', background: '#f8fafc', borderRadius: 6 }}>
+    <div style={{ marginTop: 6, padding: '6px 10px', background: 'var(--color-bg-subtle)', borderRadius: 6 }}>
       <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 4 }}>
         选项分布（最新一次作答，不含标准答案）：
       </Text>
@@ -88,7 +88,7 @@ function OptionDistributionBars({ items }: { items?: OptionDistributionItem[] })
                 percent={Math.round(opt.ratio * 100)}
                 showInfo={false}
                 size="small"
-                strokeColor={opt.ratio >= 0.4 ? '#f59e0b' : '#3b82f6'}
+                strokeColor={opt.ratio >= 0.4 ? '#f59e0b' : '#6366f1'}
               />
             </div>
           </div>
@@ -170,7 +170,7 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const [explain, setExplain] = useState<ExplainResult | null>(null);
 
   const [tierFilter, setTierFilter] = useState<string>('all');
-  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string } | null>(null);
+  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpFilter?: string } | null>(null);
   const [profileFor, setProfileFor] = useState<{ id: string; name: string } | null>(null);
 
   // 两班对比（全部有效 vs 仅共同题）
@@ -466,7 +466,7 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         type: 'bar',
         barMaxWidth: 32,
         data: bands.map((b) => b.count),
-        itemStyle: { color: '#2563eb', borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: '#4f46e5', borderRadius: [4, 4, 0, 0] },
         label: { show: true, position: 'top', fontSize: 12 },
       }],
     };
@@ -1320,13 +1320,14 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         days={days}
         assignmentId={assignmentId}
         onClose={() => setProfileFor(null)}
-        onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+        onOpenAttempts={(id, name, kpFilter) => setAttemptsFor({ id, name, kpFilter })}
       />
 
       <StudentAttemptsDrawer
         open={!!attemptsFor}
         studentId={attemptsFor?.id || ''}
         studentName={attemptsFor?.name}
+        initialKpFilter={attemptsFor?.kpFilter}
         onClose={() => setAttemptsFor(null)}
         onRegraded={() => load(classId, days, assignmentId)}
       />

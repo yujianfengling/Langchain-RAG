@@ -1,4 +1,4 @@
-/* 教师端融合模块作用域样式（所有选择器以 .tf- 前缀隔离，绝不污染学生端） */
+/* 教师端融合模块作用域样式（所有选择器以 .tf- 前缀隔离，色板统一复用 index.css 全局设计令牌） */
 
 .tf-bc-wrap {
   display: flex;
@@ -12,7 +12,7 @@
   flex-wrap: wrap;
   gap: 12px;
   font-size: 12px;
-  color: #475569;
+  color: var(--color-text-secondary);
 }
 
 .tf-bc-legend-item {
@@ -29,11 +29,11 @@
 }
 
 .tf-bc-swatch.is-a {
-  background: #2563eb;
+  background: var(--color-primary);
 }
 
 .tf-bc-swatch.is-b {
-  background: #0d9488;
+  background: var(--color-teal);
 }
 
 .tf-bc-row {
@@ -43,7 +43,7 @@
   align-items: center;
   padding: 6px 8px;
   border-radius: 6px;
-  border: 1px solid #f1f5f9;
+  border: 1px solid var(--color-border-light);
   background: #fff;
 }
 
@@ -52,14 +52,14 @@
   background: none;
   border: none;
   padding: 0;
-  color: #1e293b;
+  color: var(--color-text);
   font-weight: 500;
   cursor: pointer;
   font-size: 13px;
 }
 
 .tf-bc-kp-btn:hover {
-  color: #2563eb;
+  color: var(--color-primary);
 }
 
 .tf-bc-bars {
@@ -77,7 +77,7 @@
 
 .tf-bc-track {
   height: 12px;
-  background: #f1f5f9;
+  background: var(--color-bg-muted);
   border-radius: 4px;
   overflow: hidden;
   cursor: pointer;
@@ -90,26 +90,26 @@
 }
 
 .tf-bc-fill.is-a {
-  background: #2563eb;
+  background: var(--color-primary);
 }
 
 .tf-bc-fill.is-b {
-  background: #0d9488;
+  background: var(--color-teal);
 }
 
 .tf-bc-val {
   font-size: 12px;
-  color: #334155;
+  color: var(--color-text-secondary);
   white-space: nowrap;
 }
 
 .tf-bc-val.is-muted {
-  color: #94a3b8;
+  color: var(--color-text-faint);
 }
 
 .tf-ranking-bar {
   height: 10px;
-  background: #f1f5f9;
+  background: var(--color-bg-muted);
   border-radius: 5px;
   overflow: hidden;
 }
@@ -134,9 +134,9 @@
   gap: 10px;
   font-size: 12px;
   font-weight: 600;
-  color: #64748b;
+  color: var(--color-text-muted);
   padding: 6px 10px;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid var(--color-border);
 }
 
 .tf-stepdiff-rows {
@@ -155,40 +155,40 @@
   align-items: center;
   padding: 8px 10px;
   border-radius: 6px;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--color-border);
   background: #fff;
   cursor: pointer;
 }
 
 .tf-stepdiff-row.is-match {
-  border-color: #bbf7d0;
-  background: #f0fdf4;
+  border-color: var(--color-success-border);
+  background: var(--color-success-bg);
 }
 
 .tf-stepdiff-row.is-first,
 .tf-stepdiff-row.is-diverge {
-  border-color: #fecaca;
-  background: #fef2f2;
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
 }
 
 .tf-stepdiff-row.is-missing,
 .tf-stepdiff-row.is-extra {
-  border-color: #fde68a;
-  background: #fffbeb;
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
 }
 
 .tf-stepdiff-row.is-after {
   opacity: 0.7;
-  background: #f8fafc;
+  background: var(--color-bg-subtle);
 }
 
 .tf-stepdiff-row.is-active {
-  box-shadow: 0 0 0 2px #2563eb33;
+  box-shadow: 0 0 0 2px var(--color-border-focus);
 }
 
 .tf-stepdiff-idx {
   font-weight: 600;
-  color: #475569;
+  color: var(--color-text-secondary);
   font-size: 12px;
 }
 
@@ -196,15 +196,15 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px;
   word-break: break-word;
-  color: #0f172a;
+  color: var(--color-text);
 }
 
 .tf-stepdiff-hint {
   margin-top: 12px;
   padding: 12px;
   border-radius: 8px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .tf-stepdiff-hint-head {
@@ -225,8 +225,8 @@
 .tf-stepdiff-result-grid > div {
   padding: 10px;
   border-radius: 6px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .tf-status-strip {
@@ -239,10 +239,10 @@
 .tf-practice-hints p {
   margin: 4px 0;
   font-size: 13px;
-  color: #334155;
+  color: var(--color-text-secondary);
   padding: 4px 8px;
-  background: #f8fafc;
-  border-left: 3px solid #2563eb;
+  background: var(--color-bg-subtle);
+  border-left: 3px solid var(--color-primary);
   border-radius: 2px;
 }
 
@@ -279,8 +279,8 @@
   height: 24px;
   margin-top: 4px;
   border-radius: 12px;
-  background: #eff6ff;
-  color: #2563eb;
+  background: var(--color-primary-50);
+  color: var(--color-primary);
   font-size: 12px;
   font-weight: 600;
   display: inline-flex;

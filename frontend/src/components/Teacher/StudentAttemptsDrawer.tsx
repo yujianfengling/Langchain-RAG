@@ -17,6 +17,7 @@ export interface StudentAttemptsDrawerProps {
   open: boolean;
   studentId: string;
   studentName?: string;
+  initialKpFilter?: string | null;
   onClose: () => void;
   /** 改判成功后通知外部刷新（学情/画像会随之变化） */
   onRegraded?: () => void;
@@ -46,16 +47,21 @@ const verdictTag = (v: boolean | null, label?: string) => {
  * 改判后生效判定变化，学情/错题本/掌握度/复习随之更新（后端联动）。
  */
 const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
-  open, studentId, studentName, onClose, onRegraded,
+  open, studentId, studentName, initialKpFilter, onClose, onRegraded,
 }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<StudentAttemptsResult | null>(null);
   const [days, setDays] = useState(30);
+  const [kpFilter, setKpFilter] = useState<string>(initialKpFilter || '');
   const [target, setTarget] = useState<StudentAttempt | null>(null);
   const [diffTarget, setDiffTarget] = useState<StudentAttempt | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
+
+  useEffect(() => {
+    if (open) setKpFilter(initialKpFilter || '');
+  }, [open, initialKpFilter]);
 
   const load = useCallback(async () => {
     if (!studentId) return;
@@ -211,7 +217,7 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
         footer={null}
         width={1180}
         title={`作答明细：${studentName || studentId}`}
-        destroyOnClose
+        destroyOnHidden
       >
         <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }} wrap>
           <Space>
@@ -222,6 +228,14 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
               options={[{ label: '近 7 天', value: 7 }, { label: '近 30 天', value: 30 },
                         { label: '近 90 天', value: 90 }]}
               optionType="button"
+            />
+            <Input
+              size="small"
+              allowClear
+              style={{ width: 200 }}
+              placeholder="按知识点筛选答卷"
+              value={kpFilter}
+              onChange={(e) => setKpFilter(e.target.value)}
             />
             <Text type="secondary" style={{ fontSize: 12 }}>
               改判后：学情、错题本、掌握度、复习任务会同步更新；原判定仍保留
@@ -251,17 +265,30 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
         {data && data.attempts.length === 0 && (
           <Empty description="该学生在所选时间范围内没有作答记录" />
         )}
-        {data && data.attempts.length > 0 && (
-          <Table
-            rowKey="attempt_id"
-            dataSource={data.attempts}
-            columns={columns as any}
-            size="small"
-            pagination={{ pageSize: 10, showSizeChanger: false }}
-            scroll={{ x: 1080 }}
-            className="app-table-scroll"
-          />
-        )}
+        {data && data.attempts.length > 0 && (() => {
+          const kw = kpFilter.trim().toLowerCase();
+          const filtered = kw
+            ? data.attempts.filter((a) => (
+              String(a.knowledge_point_name || '').toLowerCase().includes(kw)
+              || String(a.stem || '').toLowerCase().includes(kw)
+            ))
+            : data.attempts;
+          return filtered.length === 0 ? (
+            <Empty description={`没有匹配「${kpFilter}」的作答记录`}>
+              <Button size="small" onClick={() => setKpFilter('')}>清除筛选</Button>
+            </Empty>
+          ) : (
+            <Table
+              rowKey="attempt_id"
+              dataSource={filtered}
+              columns={columns as any}
+              size="small"
+              pagination={{ pageSize: 10, showSizeChanger: false }}
+              scroll={{ x: 1080 }}
+              className="app-table-scroll"
+            />
+          );
+        })()}
         {data?.sources?.length ? (
           <Text type="secondary" style={{ fontSize: 12 }}>
             数据来源：{data.sources.join('；')}
@@ -277,7 +304,7 @@ const StudentAttemptsDrawer: React.FC<StudentAttemptsDrawerProps> = ({
         okText="确认改判"
         cancelText="取消"
         confirmLoading={submitting}
-        destroyOnClose
+        destroyOnHidden
       >
         <Alert
           type="info"

@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Empty, Input, List, Radio, Space, Tag, Tooltip, Typography, message } from 'antd';
 import {
-  BulbOutlined, EyeOutlined, SendOutlined, CheckCircleOutlined, CloseCircleOutlined,
+  BookOutlined, BulbOutlined, EyeOutlined, SendOutlined, CheckCircleOutlined, CloseCircleOutlined,
 } from '@ant-design/icons';
 import {
   PublicQuestion, AttemptResult, submitAnswer, revealAnswer, selfEvaluate,
   reportErrorCause, generateVariant, ERROR_CAUSE_LABELS,
 } from '../../api/student';
 import { isLoggedIn } from '../../api/auth';
+import PracticeHints from '../Teacher/fusion/PracticeHints';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -38,6 +39,8 @@ export interface QuizListProps {
 type QState = {
   choice?: string;
   text?: string;
+  steps?: string;
+  usedHint?: boolean;
   submitting?: boolean;
   result?: AttemptResult;
   answer?: { correct_option_id?: string | null; reference_answer?: string | null; explanation?: string | null };
@@ -120,6 +123,10 @@ export const QuizList: React.FC<QuizListProps> = ({
       message.warning(q.type === 'short_answer' ? '请先填写答案' : '请先选择一个选项');
       return;
     }
+    const steps = (st.steps || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     patch(q.id, { submitting: true, error: undefined });
     try {
       const res = await submitAnswer({
@@ -129,6 +136,8 @@ export const QuizList: React.FC<QuizListProps> = ({
         client_token: makeToken(q.id, tokenCache.current),
         source_task_id: sourceTaskId,
         conversation_id: conversationId,
+        used_hint: Boolean(st.usedHint),
+        ...(steps.length > 0 ? { student_steps: steps } : {}),
       });
       const data = (res as any)?.data as AttemptResult | undefined;
       if (data) {
@@ -228,6 +237,15 @@ export const QuizList: React.FC<QuizListProps> = ({
             <div style={{ width: '100%' }}>
               <div style={{ marginBottom: 8 }}>
                 <Tag color={typeColor(q.type)}>{typeLabel(q.type)}</Tag>
+                {q.full_score != null && q.full_score > 0 && (
+                  <Tag>满分 {q.full_score} 分</Tag>
+                )}
+                {q.textbook_source?.file_name && (
+                  <Tag icon={<BookOutlined />} color="geekblue">
+                    {q.textbook_source.file_name}
+                    {q.textbook_source.display_page != null ? ` 第 ${q.textbook_source.display_page} 页` : ''}
+                  </Tag>
+                )}
                 {q.source && SOURCE_META[q.source] && (
                   <Tooltip title={SOURCE_META[q.source].tip}>
                     <Tag color={SOURCE_META[q.source].color}>{SOURCE_META[q.source].label}</Tag>
@@ -258,15 +276,47 @@ export const QuizList: React.FC<QuizListProps> = ({
                 </Radio.Group>
               )}
 
+              {q.scoring_point_labels && q.scoring_point_labels.length > 0 && (
+                <Space size={4} wrap style={{ marginBottom: 8 }}>
+                  <Text type="secondary" style={{ fontSize: 12 }}>评分要点：</Text>
+                  {q.scoring_point_labels.map((sp) => (
+                    <Tag key={sp.id} color="purple" style={{ margin: 0 }}>
+                      {sp.label}（{sp.full_score}分）
+                    </Tag>
+                  ))}
+                </Space>
+              )}
+
               {q.type === 'short_answer' && (
-                <TextArea
-                  rows={compact ? 2 : 3}
-                  value={st.text}
-                  onChange={(e) => patch(q.id, { text: e.target.value })}
-                  disabled={answered || st.submitting}
-                  placeholder="请作答（简答题提交后由 AI 评判，你仍可自行改判）"
-                  style={{ marginBottom: 8 }}
-                />
+                <>
+                  <TextArea
+                    rows={compact ? 2 : 3}
+                    value={st.text}
+                    onChange={(e) => patch(q.id, { text: e.target.value })}
+                    disabled={answered || st.submitting}
+                    placeholder="请作答（简答题提交后由 AI 评判，你仍可自行改判）"
+                    style={{ marginBottom: 8 }}
+                  />
+                  <TextArea
+                    rows={2}
+                    value={st.steps}
+                    onChange={(e) => patch(q.id, { steps: e.target.value })}
+                    disabled={answered || st.submitting}
+                    placeholder="解题步骤（选填，每行写一步，便于核对步骤分歧）"
+                    style={{ marginBottom: 8 }}
+                  />
+                </>
+              )}
+
+              {!answered && q.hints && q.hints.length > 0 && (
+                <div style={{ marginBottom: 8 }}>
+                  <PracticeHints
+                    hints={q.hints}
+                    onReveal={() => {
+                      if (!st.usedHint) patch(q.id, { usedHint: true });
+                    }}
+                  />
+                </div>
               )}
 
               {/* 未入库题目：明确提示不可判分，不静默假装能提交 */}
