@@ -172,24 +172,29 @@ def _tool_get_learning_state(user_id: str, subject_id: str, **_) -> Dict[str, An
     budget = plan_adjustment.analyze_plan_budget(user_id, subject_id)
 
     # 只挑证据相关的知识点，避免把整份画像塞给模型。
-    # 2026-10-05 口径修复：当前掌握 = 每题最新一次有效作答（与学生面板一致）；
+    # 当前掌握 = 独立作答锚点 + 每题最新一次有效复习（与学生面板一致）；
     # 历史累计另列，避免"刚答错但累计仍高"被 Agent 误判为已掌握。
     def _current_level(p):
         lv = p.get("latest_view") or {}
-        lvl = lv.get("latest_mastery_level")
-        return lvl if lvl is not None else p.get("mastery_level")
+        if "latest_mastery_level" in lv:
+            return lv.get("latest_mastery_level")
+        return p.get("mastery_level")
 
     def _latest_wrong(p):
         return (p.get("latest_view") or {}).get("latest_independent_wrong") or 0
+
+    def _latest_review_wrong(p):
+        return (p.get("latest_view") or {}).get("latest_review_wrong") or 0
 
     # "需要关注"：当前掌握偏低（<40%），**或**最近有独立答错且尚未回到 70%。
     # 后者保证"刚答错、但历史累计仍高"的知识点不会被 Agent 忽略（2026-10-05 口径修复）。
     weak = [p for p in points
             if _current_level(p) is not None
-            and (_current_level(p) < 0.4 or _latest_wrong(p) >= 1)]
+            and (_current_level(p) < 0.4 or _latest_wrong(p) >= 1 or _latest_review_wrong(p) >= 1)]
     # 只有"跨天间隔复现"才算长期巩固；密集连对不算（与教学策略、复习调度一致）
     advanced = [p for p in points
                 if p.get("consolidated")
+                and not _latest_review_wrong(p)
                 and mastery_service.is_spaced_consolidation(
                     p.get("first_correct_at"), p.get("last_correct_at"))]
     # 融合知识图谱前置薄弱溯因、FSRS 遗忘预警、错因画像与推荐拓扑学习链
@@ -220,7 +225,7 @@ def _tool_get_learning_state(user_id: str, subject_id: str, **_) -> Dict[str, An
         logger.debug(f"Agent 读取扩展学情与图谱链跳过: {e}")
 
     return {
-        "mastery_basis": "当前掌握=每题最新一次有效作答（与学生面板一致）；history_mastery_level 为历史累计",
+        "mastery_basis": "当前掌握=独立锚点+每题最新有效复习（与学生面板一致）；history_mastery_level 为历史累计",
         "mastery": {
             "distribution": summary["distribution"],
             "accuracy": summary["accuracy"],
@@ -228,7 +233,8 @@ def _tool_get_learning_state(user_id: str, subject_id: str, **_) -> Dict[str, An
         },
         "weak_points": [{"knowledge_point": p["knowledge_point"],
                          "reason": (f"最近独立答错 {_latest_wrong(p)} 次" if _latest_wrong(p)
-                                    else "当前掌握低于 40%"),
+                                    else (f"最近复习答错 {_latest_review_wrong(p)} 次"
+                                          if _latest_review_wrong(p) else "当前掌握低于 40%")),
                          "mastery_level": _current_level(p),
                          "latest_mastery_level": (p.get("latest_view") or {}).get("latest_mastery_level"),
                          "history_mastery_level": p.get("mastery_level"),

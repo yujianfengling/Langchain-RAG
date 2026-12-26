@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert, Badge, Button, Card, Col, Input, List, Progress, Row, Segmented, Select, Space,
   Table, Tabs, Tag, Tooltip, Typography, message,
@@ -16,6 +16,7 @@ import {
   StudentFeedbackPoint, StudentFeedbackSummary, WrongQuestion,
   getQuizStats, getStudentFeedback, getWrongQuestions,
 } from '../api/student';
+import type { RecommendedLearningAction } from '../api/student';
 import { listArtifacts } from '../api/tutor';
 import { MemoryItem, getEffectiveMemory } from '../api/planAgent';
 import { useCourse } from '../context/CourseContext';
@@ -25,6 +26,11 @@ import { EmptyBlock, ErrorAlert, LoadingBlock, formatTime } from '../components/
 import PersonalizationSettings from '../components/PersonalizationSettings';
 import SystemStatusPanel from '../components/SystemStatusPanel';
 import EChart from '../components/EChart';
+import LearningEvidence from '../components/LearningEvidence';
+import type { GraphNode, KnowledgeGraphAction } from '../components/KnowledgeGraph';
+import {
+  getKnowledgePointLinks, pickPrimaryKnowledgePointLink,
+} from '../components/KnowledgeGraph/learningState';
 
 const KnowledgeGraph = React.lazy(() => import('../components/KnowledgeGraph'));
 
@@ -65,6 +71,27 @@ const STAGE_COLOR: Record<string, string> = {
   pending: 'default',
 };
 
+const PROFILE_TABS = ['overview', 'graph', 'assets', 'account'] as const;
+type ProfileTab = typeof PROFILE_TABS[number];
+type StudentUiAction = 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan';
+
+function toStudentUiAction(raw?: string | null): StudentUiAction | null {
+  if (raw === 'explain' || raw === 'practice' || raw === 'prereq' || raw === 'review' || raw === 'adaptive_quiz' || raw === 'plan') return raw;
+  return null;
+}
+
+function errorText(error: unknown, fallback: string): string {
+  const e = error as { response?: { data?: { detail?: string; message?: string } }; message?: string };
+  return e?.response?.data?.detail || e?.response?.data?.message || e?.message || fallback;
+}
+
+/** 把后端布尔/0-1 数值统一成 boolean|null（避免 React 把数字 0 直接渲染成文字「0」）。 */
+function normalizeIsCorrect(value: unknown): boolean | null {
+  if (value === true || value === 1 || value === '1' || value === 'true') return true;
+  if (value === false || value === 0 || value === '0' || value === 'false') return false;
+  return null;
+}
+
 /**
  * 个人学情首页（登录默认首屏）
  *
@@ -81,8 +108,29 @@ const ProfilePage: React.FC = () => {
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
-  const [days, setDays] = useState(30);
-  const [activeTab, setActiveTab] = useState('overview');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const updateQuery = useCallback((patch: Record<string, string | null | undefined>, options?: { replace?: boolean }) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      Object.entries(patch).forEach(([key, value]) => {
+        if (value == null || value === '') next.delete(key);
+        else next.set(key, value);
+      });
+      return next;
+    }, { replace: options?.replace ?? false });
+  }, [setSearchParams]);
+  // URL 状态：tab=overview|graph|assets|account & subject & days & node=<graphNodeId> & kp=<kpId>
+  const tabParam = searchParams.get('tab');
+  const activeTab: ProfileTab = (PROFILE_TABS as readonly string[]).includes(tabParam || '') ? (tabParam as ProfileTab) : 'overview';
+  const daysParamRaw = Number(searchParams.get('days'));
+  const days = [7, 30, 90].includes(daysParamRaw) ? daysParamRaw : 30;
+  const urlSubject = searchParams.get('subject') || '';
+  const graphNodeId = searchParams.get('node') || null;
+  const graphKpId = searchParams.get('kp') || null;
+  const setActiveTab = useCallback((next: string) => {
+    updateQuery({ tab: next === 'overview' ? null : next });
+  }, [updateQuery]);
+  const setDays = useCallback((next: number) => updateQuery({ days: String(next) }), [updateQuery]);
   const [feedView, setFeedView] = useState<'focus' | 'kps'>('focus');
   const [chartView, setChartView] = useState<'trend' | 'causes'>('trend');
   const [feedExpanded, setFeedExpanded] = useState(false);
@@ -99,8 +147,57 @@ const ProfilePage: React.FC = () => {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [graphNodes, setGraphNodes] = useState<GraphNode[]>([]);
+  // 图谱是否已完成一次加载（含空图/失败回调）：用于区分「正在定位」与「原节点已失效」。
+  const [graphLoaded, setGraphLoaded] = useState(false);
+  const [graphRefreshTick, setGraphRefreshTick] = useState(0);
+  // P1-2b：URL node/kp 矛盾/失效时的纠正提示（node 权威；无节点时校验 kp 归属）
+  const [urlNotice, setUrlNotice] = useState<{ kind: 'node-kp-mismatch' | 'kp-invalid'; message: string } | null>(null);
+  const evidencePanelRef = useRef<HTMLDivElement>(null);
+  // 移动端「查看证据」定位：等证据异步内容撑高后再次 scrollIntoView，避免只滚到加载中的小面板。
+  const [evidenceLoaded, setEvidenceLoaded] = useState(false);
+  const [evidenceScrollRequest, setEvidenceScrollRequest] = useState(0);
+  const evidenceScrollPendingRef = useRef(false);
+  const handleEvidenceLoaded = useCallback(() => setEvidenceLoaded(true), []);
+  const dataSeqRef = useRef(0);
+  const subjectInitRef = useRef(false);
+  const pendingSubjectRef = useRef<string | null>(null);
 
   const loggedIn = isLoggedIn();
+  // URL 的 subject 是首屏真源；数据/请求一律使用 effectiveSubjectId。
+  const subjectValid = !urlSubject || subjects.length === 0 || subjects.some((s) => s.subject_id === urlSubject);
+  const effectiveSubjectId = (urlSubject && subjectValid) ? urlSubject : (currentSubjectId || undefined);
+
+  // 首屏：URL 指定学科则同步到全局课程上下文；无 URL subject 时用当前学科补全 URL。
+  useEffect(() => {
+    if (subjectInitRef.current || !subjects.length) return;
+    subjectInitRef.current = true;
+    if (urlSubject && subjects.some((s) => s.subject_id === urlSubject)) {
+      if (urlSubject !== currentSubjectId) {
+        pendingSubjectRef.current = urlSubject;
+        const course = courses.find((c) => c.subject_id === urlSubject);
+        if (course) select(course.course_id); else selectSubject(urlSubject);
+      }
+    } else if (urlSubject) {
+      updateQuery({ subject: currentSubjectId || null, node: null, kp: null }, { replace: true });
+    } else if (currentSubjectId) {
+      updateQuery({ subject: currentSubjectId }, { replace: true });
+    }
+  }, [subjects, courses, urlSubject, currentSubjectId, select, selectSubject, updateQuery]);
+
+  // 全局学科（顶栏）被切换时 → 同步 URL 并清空不再属于新学科的 node/kp（首次由 URL 同步上下文时不干扰深链）。
+  useEffect(() => {
+    if (!subjectInitRef.current) return;
+    if (pendingSubjectRef.current) {
+      if (currentSubjectId === pendingSubjectRef.current) pendingSubjectRef.current = null;
+      return;
+    }
+    if (!currentSubjectId) return;
+    if (urlSubject !== currentSubjectId) {
+      updateQuery({ subject: currentSubjectId, node: null, kp: null }, { replace: true });
+    }
+  }, [currentSubjectId, urlSubject, updateQuery]);
 
   const loadUser = useCallback(async () => {
     if (!isLoggedIn()) { setUser(null); setUserLoading(false); return; }
@@ -116,22 +213,31 @@ const ProfilePage: React.FC = () => {
   }, []);
 
   const loadData = useCallback(async () => {
-    if (!isLoggedIn() || !currentSubjectId) {
+    const seq = ++dataSeqRef.current;
+    if (!isLoggedIn() || !effectiveSubjectId) {
       setFeedback(null); setQuizStats(null);
       setWrongs([]); setArtifacts([]); setMemories([]);
-      setDataError(null); setDataLoading(false);
+      setDataError(null); setFeedbackError(null); setDataLoading(false);
       return;
     }
     setDataLoading(true);
     setDataError(null);
+    setFeedbackError(null);
+    const sid = effectiveSubjectId;
     const [fb, q, w, a, mem] = await Promise.allSettled([
-      getStudentFeedback(currentSubjectId, days),
-      getQuizStats(currentSubjectId),
-      getWrongQuestions(currentSubjectId),
-      listArtifacts(currentSubjectId),
-      getEffectiveMemory(currentSubjectId),
+      getStudentFeedback(sid, days),
+      getQuizStats(sid),
+      getWrongQuestions(sid),
+      listArtifacts(sid),
+      getEffectiveMemory(sid),
     ]);
+    if (seq !== dataSeqRef.current) return; // 旧响应不覆盖新学科/新周期
     if (fb.status === 'fulfilled') setFeedback(fb.value?.data ?? null);
+    else {
+      // 反馈失败必须明确报错，不能把空反馈当『未评估 / 没有证据』；其他已加载数据保留
+      setFeedback(null);
+      setFeedbackError(errorText(fb.reason, '学情反馈加载失败，请稍后重试'));
+    }
     if (q.status === 'fulfilled') setQuizStats((q.value?.data as QuizStats) ?? null);
     if (w.status === 'fulfilled') setWrongs(w.value?.data ?? []);
     if (a.status === 'fulfilled') setArtifacts(Array.isArray(a.value) ? a.value as ArtifactItem[] : []);
@@ -140,35 +246,191 @@ const ProfilePage: React.FC = () => {
       setDataError('学习数据加载失败，请稍后重试');
     }
     setDataLoading(false);
-  }, [currentSubjectId, days]);
+  }, [effectiveSubjectId, days]);
+
+  const refreshAll = useCallback(() => {
+    setGraphRefreshTick((n) => n + 1);
+    void loadData();
+  }, [loadData]);
 
   useEffect(() => { loadUser(); }, [loadUser]);
   useEffect(() => { loadData(); }, [loadData]);
 
+  // 学科切换时旧图谱节点不可复用（防止把旧学科的节点映射/证据当作新学科结果）。
+  useEffect(() => {
+    setGraphNodes([]);
+    setGraphLoaded(false);
+  }, [effectiveSubjectId]);
+
+  const handleGraphLoaded = useCallback((nodes: GraphNode[]) => {
+    setGraphNodes(nodes);
+    setGraphLoaded(true);
+  }, []);
+
   // 切换学科或时间周期时折叠回精简重点流，避免一次性摊开过多内容
   useEffect(() => {
     setFeedExpanded(false);
-  }, [currentSubjectId, days]);
+  }, [effectiveSubjectId, days]);
 
   const jumpStudy = useCallback((
     kp: string,
     action: 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan',
     nodeId?: string | null,
+    opts?: { graphNodeId?: string | null; kpId?: string | null },
   ) => {
-    if (!currentSubjectId) return;
+    if (!effectiveSubjectId) return;
     const qs = new URLSearchParams();
-    qs.set('subject', currentSubjectId);
+    qs.set('subject', effectiveSubjectId);
     if (kp) qs.set('kp', kp);
     if (nodeId) qs.set('node', nodeId);
     qs.set('action', action);
+    qs.set('days', String(days));
+    if (opts?.graphNodeId) qs.set('graphNode', opts.graphNodeId);
+    if (opts?.kpId) qs.set('kpId', opts.kpId);
     navigate(`/student?${qs.toString()}`);
-  }, [currentSubjectId, navigate]);
+  }, [effectiveSubjectId, days, navigate]);
 
   const handleSubjectChange = (sid: string) => {
+    setUrlNotice(null);
+    updateQuery({ subject: sid, node: null, kp: null });
     const course = courses.find((c) => c.subject_id === sid);
     if (course) select(course.course_id);
     else selectSubject(sid);
   };
+
+  // ==================== 图谱选中 ↔ URL ↔ 证据面板（同一 selectNode 逻辑） ====================
+  const selectedGraphNode = useMemo(
+    () => (graphNodeId ? graphNodes.find((n) => n.id === graphNodeId) || null : null),
+    [graphNodeId, graphNodes],
+  );
+  const graphNodeMissing = Boolean(graphLoaded && graphNodeId && !selectedGraphNode && graphNodes.length > 0);
+  const selectedGraphLabel = selectedGraphNode?.label
+    || (!graphNodeId
+      ? '尚未选择节点'
+      : !graphLoaded
+        ? '正在定位所选节点…'
+        : graphNodes.length > 0
+          ? '原选中节点已失效'
+          : '暂无图谱节点');
+  const selectedNodeLinks = getKnowledgePointLinks(selectedGraphNode?.learning_state);
+  const selectedNodeHasLinks = selectedNodeLinks.length > 0;
+  const primaryNodeKp = pickPrimaryKnowledgePointLink(selectedNodeLinks);
+  const graphKpMatchesNode = Boolean(graphKpId && selectedNodeLinks.some((l) => l.knowledge_point_id === graphKpId));
+  const nodePending = Boolean(graphNodeId && !graphLoaded);
+  // P1-2b：节点存在且带 KP 链路时以节点为准；URL kp 与节点链不一致则用节点主 KP（同时纠正 URL 并提示）。
+  // 不再出现“高亮去括号、右侧展示整式化简并标外部选中”。多点节点内的合法 kp 切换继续保留。
+  const selectedKpId = nodePending
+    ? null
+    : selectedGraphNode && selectedNodeHasLinks
+      ? (graphKpMatchesNode ? graphKpId : (primaryNodeKp?.knowledge_point_id || null))
+      : (graphKpId || primaryNodeKp?.knowledge_point_id || null);
+  const selectedKpName = selectedKpId
+    ? (selectedNodeLinks.find((l) => l.knowledge_point_id === selectedKpId)?.knowledge_point
+       || feedback?.knowledge_points?.find((p) => p.knowledge_point_id === selectedKpId)?.knowledge_point
+       || null)
+    : null;
+  const nodeKpMismatch = Boolean(graphLoaded && selectedGraphNode && selectedNodeHasLinks && graphKpId && !graphKpMatchesNode);
+
+  useEffect(() => { setEvidenceLoaded(false); }, [selectedKpId, selectedGraphNode?.id]);
+  useEffect(() => {
+    if (!evidenceScrollPendingRef.current || !evidenceLoaded) return;
+    const timer = window.setTimeout(() => {
+      evidencePanelRef.current?.scrollIntoView({ block: 'start' });
+      evidenceScrollPendingRef.current = false;
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [evidenceScrollRequest, evidenceLoaded]);
+
+  // 链接纠错：① node↔kp 矛盾（node 权威，自动 replace 纠正 kp 并提示）② 无 node 时 kp 不属于本学科（清除并提示）。
+  useEffect(() => {
+    if (nodeKpMismatch) {
+      const correctedKp = primaryNodeKp?.knowledge_point_id || null;
+      const correctedName = primaryNodeKp?.knowledge_point || selectedGraphNode?.label || '';
+      updateQuery({ tab: 'graph', kp: correctedKp }, { replace: true });
+      setUrlNotice({
+        kind: 'node-kp-mismatch',
+        message: `链接中的知识点与所选图谱节点不一致，已按所选图谱节点纠正为「${correctedName}」的证据。`,
+      });
+      return;
+    }
+    if (graphLoaded && !graphNodeId && graphKpId && feedback && !feedbackError) {
+      const known = (feedback.knowledge_points || []).some((p) => p.knowledge_point_id === graphKpId)
+        || graphNodes.some((n) => getKnowledgePointLinks(n.learning_state).some((l) => l.knowledge_point_id === graphKpId));
+      if (!known) {
+        updateQuery({ kp: null }, { replace: true });
+        setUrlNotice({ kind: 'kp-invalid', message: '链接中的知识点不存在或不属于当前学科，已清除该定位并保留当前学科。' });
+      }
+    }
+  }, [nodeKpMismatch, primaryNodeKp, selectedGraphNode, graphLoaded, graphNodeId, graphKpId, feedback, feedbackError, graphNodes, updateQuery]);
+
+  const selectGraphNode = useCallback((nodeId: string | null, kpId?: string | null) => {
+    setUrlNotice(null);
+    if (!nodeId) { updateQuery({ node: null, kp: kpId ?? null }); return; }
+    const node = graphNodes.find((n) => n.id === nodeId) || null;
+    const primaryKp = pickPrimaryKnowledgePointLink(getKnowledgePointLinks(node?.learning_state))?.knowledge_point_id || null;
+    updateQuery({ tab: 'graph', node: nodeId, kp: kpId === undefined ? primaryKp : kpId });
+  }, [graphNodes, updateQuery]);
+
+  const handleNodeSelect = useCallback((node: GraphNode | null) => {
+    setUrlNotice(null);
+    if (!node) { updateQuery({ node: null, kp: null }); return; }
+    const primary = pickPrimaryKnowledgePointLink(getKnowledgePointLinks(node.learning_state));
+    updateQuery({ tab: 'graph', node: node.id, kp: primary?.knowledge_point_id || null });
+  }, [updateQuery]);
+
+  const selectKp = useCallback((kpId: string) => {
+    if (!kpId) return;
+    setUrlNotice(null);
+    const hit = graphNodes.find((n) => getKnowledgePointLinks(n.learning_state).some((l) => l.knowledge_point_id === kpId));
+    if (hit) updateQuery({ tab: 'graph', node: hit.id, kp: kpId });
+    else updateQuery({ tab: 'graph', kp: kpId });
+  }, [graphNodes, updateQuery]);
+
+  const openGraphForPoint = useCallback((point: {
+    graphNodeId?: string | null; kpId?: string | null; kpName?: string | null;
+  }) => {
+    setUrlNotice(null);
+    const kpName = point.kpName || null;
+    let node = point.graphNodeId ? graphNodes.find((n) => n.id === point.graphNodeId) || null : null;
+    if (!node && point.kpId) {
+      node = graphNodes.find((n) => getKnowledgePointLinks(n.learning_state).some((l) => l.knowledge_point_id === point.kpId)) || null;
+    }
+    // 只有完全没有 kpId 的旧入口才允许按名称兜底；有 kpId 但图谱未确认关联（如 contained 候选）
+    // 时不再按名称自动高亮节点，避免把待确认候选冒充成已绑定。
+    if (!node && !point.kpId && kpName) node = graphNodes.find((n) => n.label === kpName) || null;
+    let kp = point.kpId || null;
+    if (!kp && node) {
+      const links = getKnowledgePointLinks(node.learning_state);
+      kp = links.find((l) => l.knowledge_point === kpName)?.knowledge_point_id
+        || pickPrimaryKnowledgePointLink(links)?.knowledge_point_id || null;
+    }
+    updateQuery({ tab: 'graph', node: point.graphNodeId || node?.id || null, kp });
+  }, [graphNodes, updateQuery]);
+
+  const handleGraphAction = useCallback((action: KnowledgeGraphAction) => {
+    const target = toStudentUiAction(action.type);
+    if (!target || !effectiveSubjectId) return;
+    const kpName = action.kpName || action.label || '';
+    const point = (feedback?.knowledge_points || []).find((p) => p.knowledge_point === kpName);
+    jumpStudy(kpName, target, action.nodeId || null, {
+      graphNodeId: action.graphNodeId || point?.graph_node_id || null,
+      kpId: action.kpId || point?.knowledge_point_id || null,
+    });
+  }, [effectiveSubjectId, feedback, jumpStudy]);
+
+  const handleEvidenceAction = useCallback((rec: RecommendedLearningAction) => {
+    if (!effectiveSubjectId) return;
+    const target = toStudentUiAction(rec.type) || 'practice';
+    const kpName = rec.concept || '';
+    const point = (feedback?.knowledge_points || []).find(
+      (p) => (rec.knowledge_point_id && p.knowledge_point_id === rec.knowledge_point_id) || (kpName && p.knowledge_point === kpName),
+    );
+    const sameAsSelected = Boolean(kpName && selectedKpName && kpName === selectedKpName);
+    const graphNodeId = rec.graph_node_id || (sameAsSelected ? selectedGraphNode?.id : null) || point?.graph_node_id || null;
+    const kpId = rec.knowledge_point_id || (sameAsSelected ? selectedKpId : null) || point?.knowledge_point_id || null;
+    const mapNodeId = rec.map_node_id || (sameAsSelected ? (selectedGraphNode?.learning_state?.map_node_id || null) : null);
+    jumpStudy(kpName || selectedKpName || '', target, mapNodeId, { graphNodeId, kpId });
+  }, [effectiveSubjectId, feedback, selectedGraphNode, selectedKpId, selectedKpName, jumpStudy]);
 
   const trendOption = useMemo<EChartsOption>(() => {
     const rows = feedback?.progress?.daily_trend || [];
@@ -311,7 +573,51 @@ const ProfilePage: React.FC = () => {
   const accDelta = progress?.accuracy_delta;
   const hasLearningData = totalAttempts > 0 || kpList.length > 0 || wrongs.length > 0
     || teacherFeedback.length > 0 || pretestFeedback.length > 0;
-  const currentSubjectName = subjects.find((s) => s.subject_id === currentSubjectId)?.name || '未选学科';
+  const currentSubjectName = subjects.find((s) => s.subject_id === effectiveSubjectId)?.name || '未选学科';
+
+  // 主卡优先目标：后端 priority_target 是唯一权威；缺失时回退 weakest/next_action/首个知识点（不硬编码示例）
+  const priorityTarget: StudentFeedbackPoint | null = feedback?.priority_target
+    || kpList.find((p) => p.stage === 'weak' || p.stage === 'forgetting')
+    || (feedback?.next_action
+      ? kpList.find((p) => p.knowledge_point === feedback.next_action?.concept
+        || Boolean(feedback.next_action?.knowledge_point_id && p.knowledge_point_id === feedback.next_action?.knowledge_point_id))
+      : undefined)
+    || kpList[0]
+    || null;
+  const priorityStatusLabel = priorityTarget ? (priorityTarget.display_status_label || priorityTarget.stage_label || '') : '';
+  const priorityStatusTone = priorityTarget ? (priorityTarget.display_status || priorityTarget.stage || '') : '';
+  const priorityTagColor = ({ weak: 'error', forgetting: 'warning', developing: 'processing', mastered: 'success' } as Record<string, string>)[priorityStatusTone] || 'default';
+  const recentEvidenceSource = (priorityTarget?.recent_evidence?.length ? priorityTarget : kpList.find((p) => (p.recent_evidence?.length || 0) > 0)) || null;
+  const recentEvidence = recentEvidenceSource?.recent_evidence || [];
+
+  const openGraphForPriority = () => {
+    if (priorityTarget) {
+      openGraphForPoint({
+        graphNodeId: priorityTarget.graph_node_id,
+        kpId: priorityTarget.knowledge_point_id,
+        kpName: priorityTarget.knowledge_point,
+      });
+      return;
+    }
+    const na = feedback?.next_action;
+    if (na) {
+      openGraphForPoint({ graphNodeId: na.graph_node_id, kpId: na.knowledge_point_id, kpName: na.concept });
+      return;
+    }
+    setActiveTab('graph');
+  };
+
+  // 主 CTA 永远执行 next_action（甲：先补前置：去括号）；主卡标题/优先标签/查看图谱/最近证据用 priority_target（甲：整式化简）
+  const runPrimaryAction = () => {
+    const na = feedback?.next_action;
+    if (!na) return;
+    const point = kpList.find((p) => (na.knowledge_point_id && p.knowledge_point_id === na.knowledge_point_id)
+      || p.knowledge_point === na.concept);
+    jumpStudy(na.concept, toStudentUiAction(na.kind) || 'practice', na.map_node_id || null, {
+      graphNodeId: na.graph_node_id || point?.graph_node_id || null,
+      kpId: na.knowledge_point_id || point?.knowledge_point_id || null,
+    });
+  };
 
   const pretestJudgeLabel = (kind: string): string => ({
     correct: '补测通过',
@@ -375,7 +681,7 @@ const ProfilePage: React.FC = () => {
           />
         )}
         {visiblePretest.length > 0 && (
-          <div style={{
+          <div data-testid="profile-practice-feedback" style={{
             padding: '10px 12px',
             borderRadius: 8,
             background: 'var(--color-bg-subtle)',
@@ -442,6 +748,9 @@ const ProfilePage: React.FC = () => {
     onPrimary?: () => void;
     secondaryLabel?: string;
     onSecondary?: () => void;
+    graphNodeId?: string | null;
+    kpId?: string | null;
+    kpName?: string;
   }
 
   const unifiedFeed: FeedEntry[] = (() => {
@@ -449,7 +758,8 @@ const ProfilePage: React.FC = () => {
     kpList
       .filter((p) => p.stage === 'weak' || p.stage === 'developing')
       .forEach((p) => {
-        const pre = p.prerequisite_diagnosis?.weak_prerequisites?.[0]?.concept;
+        const preEntry = p.prerequisite_diagnosis?.weak_prerequisites?.[0];
+        const pre = preEntry?.concept;
         const pct = p.mastery_level == null ? null : Math.round(p.mastery_level * 100);
         const isWeak = p.stage === 'weak';
         out.push({
@@ -468,14 +778,24 @@ const ProfilePage: React.FC = () => {
           statLine: `独立对 ${p.correct_count} · 错 ${p.wrong_count}`,
           retrievabilityPct: p.retrievability != null ? Math.round(p.retrievability * 100) : null,
           primaryLabel: pre ? `先补「${pre}」` : 'AI 精讲',
-          onPrimary: () => jumpStudy(pre || p.knowledge_point, pre ? 'prereq' : 'explain'),
+          onPrimary: () => jumpStudy(pre || p.knowledge_point, pre ? 'prereq' : 'explain', undefined, {
+            graphNodeId: pre ? null : p.graph_node_id,
+            kpId: pre ? (preEntry?.kp_id || null) : p.knowledge_point_id,
+          }),
           secondaryLabel: '定制练',
-          onSecondary: () => jumpStudy(p.knowledge_point, 'adaptive_quiz'),
+          onSecondary: () => jumpStudy(p.knowledge_point, 'adaptive_quiz', null, {
+            graphNodeId: p.graph_node_id,
+            kpId: p.knowledge_point_id,
+          }),
+          graphNodeId: p.graph_node_id,
+          kpId: p.knowledge_point_id,
+          kpName: p.knowledge_point,
         });
       });
 
     forgettingAlerts.forEach((a) => {
       const retPct = a.retrievability != null ? Math.round(a.retrievability * 100) : null;
+      const alertGraphNodeId = (a as typeof a & { graph_node_id?: string | null }).graph_node_id || null;
       out.push({
         key: `fg-${a.knowledge_point}`,
         tag: a.overdue ? '已到期复测' : '遗忘预警',
@@ -486,7 +806,10 @@ const ProfilePage: React.FC = () => {
         detail: '已接近艾宾浩斯遗忘临界点，趁还记得住花 3 分钟做 1–2 题复测即可大幅拉长记忆间隔',
         retrievabilityPct: retPct,
         primaryLabel: '立即复测',
-        onPrimary: () => jumpStudy(a.knowledge_point, 'review'),
+        onPrimary: () => jumpStudy(a.knowledge_point, 'review', null, { kpId: a.knowledge_point_id || null }),
+        graphNodeId: alertGraphNodeId,
+        kpId: a.knowledge_point_id || null,
+        kpName: a.knowledge_point,
       });
     });
 
@@ -523,19 +846,6 @@ const ProfilePage: React.FC = () => {
     { key: 'weak', label: '薄弱', count: distribution.weak, dot: '#ef4444', bg: '#fef2f2', border: '#fecaca', text: '#b91c1c', filter: 'focus' as const },
     { key: 'pending', label: '待评估', count: distribution.pending, dot: '#737d8f', bg: '#f7f8fa', border: '#e3e6eb', text: '#556074', filter: 'all' as const },
   ] : [];
-
-  const diagTone = (() => {
-    if ((feedback?.root_causes?.length || 0) > 0 || (distribution?.weak || 0) > 0) {
-      return { bg: '#fef2f2', border: '#fecaca', accent: '#ef4444', text: '#991b1b', sub: '#b91c1c', badge: '需优先巩固' };
-    }
-    if (forgettingAlerts.length > 0) {
-      return { bg: '#fffbeb', border: '#fde68a', accent: '#f59e0b', text: '#92400e', sub: '#b45309', badge: '遗忘预警' };
-    }
-    if ((distribution?.strong || 0) > 0) {
-      return { bg: '#ecfdf5', border: '#a7f3d0', accent: '#10b981', text: '#065f46', sub: '#047857', badge: '状态良好' };
-    }
-    return { bg: '#eef2ff', border: '#c7d2fe', accent: '#4f46e5', text: '#3730a3', sub: '#4338ca', badge: '巩固推进中' };
-  })();
 
   return (
     <div className="app-page app-page-wide">
@@ -588,7 +898,7 @@ const ProfilePage: React.FC = () => {
             <Select
               style={{ width: 200 }}
               placeholder={subjects.length ? '选择学科' : '还没有学科'}
-              value={currentSubjectId || undefined}
+              value={effectiveSubjectId || undefined}
               onChange={handleSubjectChange}
               options={subjects.map((s) => ({ value: s.subject_id, label: s.name }))}
               notFoundContent="先加入或创建课程"
@@ -607,7 +917,7 @@ const ProfilePage: React.FC = () => {
               进入 AI 伴学
             </Button>
             <Tooltip title="刷新数据">
-              <Button icon={<ReloadOutlined />} onClick={loadData} loading={dataLoading} />
+              <Button icon={<ReloadOutlined />} onClick={refreshAll} loading={dataLoading} />
             </Tooltip>
             <Tooltip title="系统设置">
               <Button icon={<SettingOutlined />} onClick={() => navigate('/settings')} />
@@ -616,11 +926,13 @@ const ProfilePage: React.FC = () => {
         </div>
       </Card>
 
-      {dataError && <div style={{ marginBottom: 12 }}><ErrorAlert message={dataError} onRetry={loadData} /></div>}
+      {dataError && <div style={{ marginBottom: 12 }}><ErrorAlert message={dataError} onRetry={refreshAll} /></div>}
 
-      {dataLoading ? (
+      {/* 仅首次加载 / 切换学科时用整页 loading 占位；同一学科切换 7/30/90 天时保留已挂载的页签与图谱，
+          避免无意义卸载重建公共图谱、ECharts 与证据面板（只刷新近期动态相关数据）。 */}
+      {dataLoading && !(feedback && feedback.subject_id === effectiveSubjectId) ? (
         <Card><LoadingBlock tip="正在汇总学情反馈…" /></Card>
-      ) : !currentSubjectId ? (
+      ) : !effectiveSubjectId ? (
         <Card>
           <EmptyBlock description="还没有选择学科。先加入课程或上传个人资料，学情反馈与知识图谱会自动生效。">
             <Space>
@@ -632,12 +944,23 @@ const ProfilePage: React.FC = () => {
       ) : (
         <>
           {/* 第 1 层：统一首屏主卡（左：此刻最值得先做与攻克顺序｜右：紧凑 2×2 掌握快照与占比条，不散成多块也不留空） */}
+          <div data-testid="profile-priority-card">
           <Card
             size="small"
             style={{ marginBottom: 14 }}
             styles={{ body: { padding: '16px 20px' } }}
           >
-            {!hasLearningData ? (
+            {feedbackError && !feedback ? (
+              <div data-testid="profile-feedback-error">
+                <Alert
+                  type="error"
+                  showIcon
+                  message="学情反馈加载失败"
+                  description={`${feedbackError}（没有把失败当作无证据；其他已加载数据仍保留）`}
+                  action={<Button size="small" onClick={refreshAll}>重试</Button>}
+                />
+              </div>
+            ) : !hasLearningData ? (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
                 <div>
                   <Text strong style={{ fontSize: 15 }}>还没有作答记录</Text>
@@ -647,7 +970,10 @@ const ProfilePage: React.FC = () => {
                     </Text>
                   </div>
                 </div>
-                <Button type="primary" onClick={() => navigate('/student')}>开始学习</Button>
+                <Space>
+                  <Button type="primary" onClick={() => navigate('/student')}>开始学习</Button>
+                  <Button icon={<ApiOutlined />} data-testid="profile-open-graph" onClick={() => setActiveTab('graph')}>在图谱中查看</Button>
+                </Space>
               </div>
             ) : (
               <Row gutter={[20, 14]} align="middle">
@@ -657,85 +983,164 @@ const ProfilePage: React.FC = () => {
                     <div>
                       <Space size={8} align="center" style={{ marginBottom: 6 }} wrap>
                         <BulbOutlined style={{ color: 'var(--color-primary)' }} />
-                        <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>此刻最值得先做</Text>
-                        <span style={{
-                          fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 99,
-                          background: diagTone.bg, color: diagTone.sub, border: `1px solid ${diagTone.border}`,
-                        }}>
-                          {diagTone.badge}
-                        </span>
+                        <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>当前最值得学</Text>
+                        {priorityTarget && (
+                          <Tag color={priorityTagColor} style={{ margin: 0 }} data-testid="profile-priority-status">
+                            {priorityStatusLabel || '待评估'}
+                          </Tag>
+                        )}
                       </Space>
-                      <div style={{ fontSize: 16.5, fontWeight: 650, color: 'var(--color-text)', lineHeight: 1.45 }}>
-                        {feedback?.headline || '按当前节奏稳步巩固中'}
+                      <div data-testid="profile-priority-kp" style={{ fontSize: 19, fontWeight: 700, color: 'var(--color-text)', lineHeight: 1.45 }}>
+                        {priorityTarget?.knowledge_point || feedback?.headline || '按当前节奏稳步巩固中'}
                       </div>
-                      {feedback?.next_action?.reason && (
-                        <div style={{ fontSize: 13, color: 'var(--color-text-secondary)', marginTop: 4 }}>
-                          {feedback.next_action.reason}
+                      {feedback?.headline && priorityTarget && (
+                        <div style={{ fontSize: 14, color: 'var(--color-text)', marginTop: 2 }}>
+                          {feedback.headline}
+                        </div>
+                      )}
+                      {priorityTarget?.status_reason && (
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', marginTop: 2 }}>
+                          {priorityTarget.status_reason}
                         </div>
                       )}
                     </div>
+                    {feedback?.next_action && (
+                      <div style={{ fontSize: 13, color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                        <Text strong style={{ fontSize: 13 }}>下一步：</Text>
+                        {feedback.next_action.label || actionBtnText(feedback.next_action.kind)}
+                        {feedback.next_action.reason ? ` — ${feedback.next_action.reason}` : ''}
+                      </div>
+                    )}
 
                     <Space size={8} wrap>
                       {feedback?.next_action && (
                         <Button
                           type="primary"
-                          onClick={() => jumpStudy(
-                            feedback.next_action!.concept,
-                            (feedback.next_action!.kind as 'explain' | 'practice' | 'prereq' | 'review') || 'practice',
-                          )}
+                          data-testid="profile-primary-action"
+                          onClick={runPrimaryAction}
                         >
-                          {actionBtnText(feedback.next_action.kind)}
+                          {feedback.next_action.label || actionBtnText(feedback.next_action.kind)}
                         </Button>
                       )}
                       <Button
                         icon={<FormOutlined />}
-                        onClick={() => jumpStudy(
-                          feedback?.learning_chain?.[0]?.concept
-                          || feedback?.next_action?.concept
-                          || kpList[0]?.knowledge_point
-                          || '',
-                          'adaptive_quiz',
-                        )}
+                        data-testid="profile-custom-practice"
+                        onClick={() => {
+                          const target = priorityTarget || kpList[0];
+                          jumpStudy(
+                            target?.knowledge_point || feedback?.next_action?.concept || '',
+                            'adaptive_quiz',
+                            null,
+                            { graphNodeId: target?.graph_node_id || null, kpId: target?.knowledge_point_id || null },
+                          );
+                        }}
                       >
                         定制练题
                       </Button>
+                      <Button icon={<ApiOutlined />} data-testid="profile-open-graph" onClick={openGraphForPriority}>
+                        在图谱中查看
+                      </Button>
                       <Button
                         icon={<RobotOutlined />}
+                        data-testid="profile-plan"
                         onClick={() => jumpStudy('', 'plan')}
                       >
                         学习规划
                       </Button>
                     </Space>
 
+                    {recentEvidence.length > 0 && (
+                      <div className="profile-recent-evidence" data-testid="profile-recent-evidence">
+                        <div className="profile-recent-head">
+                          <strong>最近真实作答依据</strong>
+                          <span>
+                            {recentEvidenceSource?.knowledge_point ? `「${recentEvidenceSource.knowledge_point}」· ` : ''}
+                            最近 {Math.min(recentEvidence.length, 3)} 条真实作答
+                          </span>
+                        </div>
+                        {recentEvidence.slice(0, 3).map((ev) => {
+                          const evOk = normalizeIsCorrect(ev.is_correct);
+                          return (
+                          <div
+                            key={ev.attempt_id}
+                            className="profile-recent-item"
+                            data-testid="profile-recent-evidence-item"
+                            data-attempt-id={ev.attempt_id}
+                          >
+                            <span className={`profile-ev-verdict ${evOk === true ? 'is-ok' : evOk === false ? 'is-bad' : 'is-pending'}`}>
+                              {evOk === true ? '对' : evOk === false ? '错' : '待判'}
+                            </span>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="profile-recent-stem" title={ev.stem}>{ev.stem}</div>
+                              <div className="profile-recent-meta">
+                                <span>本人作答：{ev.user_answer_text || ev.user_answer || '（未作答）'}</span>
+                                {ev.teacher_regraded && <Tag color="purple" style={{ marginInlineEnd: 0 }}>教师改判</Tag>}
+                                {ev.error_label && <Tag color="orange" style={{ marginInlineEnd: 0 }}>{ev.error_label}</Tag>}
+                                <span>{formatTime(ev.created_at)}</span>
+                              </div>
+                            </div>
+                          </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {(feedback?.learning_chain?.length || 0) > 0 && (
                       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 12, paddingTop: 2 }}>
                         <Text type="secondary">建议顺序：</Text>
-                        {feedback!.learning_chain!.map((step, idx) => (
+                        {feedback!.learning_chain!.map((step, idx) => {
+                          const stepAction = toStudentUiAction(step.action) || 'explain';
+                          return (
                           <React.Fragment key={step.step_no}>
                             {idx > 0 && <RightOutlined style={{ fontSize: 10, color: 'var(--color-text-faint)' }} />}
-                            <Tooltip title={`${step.reason}（点击立即执行：${step.action_label}）`}>
-                              <button
-                                type="button"
-                                onClick={() => jumpStudy(step.concept, (step.action as any) || 'explain', step.node_id)}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 5,
-                                  padding: '2px 10px',
-                                  borderRadius: 99,
-                                  border: '1px solid var(--color-border)',
-                                  background: 'var(--color-bg-subtle)',
-                                  color: 'var(--color-text)',
-                                  cursor: 'pointer',
-                                  fontSize: 12,
-                                }}
-                              >
-                                <span style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{step.step_no}.</span>
-                                <span>{step.concept}</span>
-                              </button>
-                            </Tooltip>
+                            <span className="profile-chain-step">
+                              <Tooltip title={`${step.reason}（点击立即执行：${step.action_label}）`}>
+                                <button
+                                  type="button"
+                                  data-testid="profile-chain-step"
+                                  data-kp-id={step.knowledge_point_id || ''}
+                                  onClick={() => jumpStudy(step.concept, stepAction, step.map_node_id || step.node_id || null, {
+                                    graphNodeId: step.graph_node_id || null,
+                                    kpId: step.knowledge_point_id || null,
+                                  })}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 5,
+                                    padding: '2px 10px',
+                                    borderRadius: 99,
+                                    border: '1px solid var(--color-border)',
+                                    background: 'var(--color-bg-subtle)',
+                                    color: 'var(--color-text)',
+                                    cursor: 'pointer',
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  <span style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{step.step_no}.</span>
+                                  <span>{step.concept}</span>
+                                </button>
+                              </Tooltip>
+                              <Tooltip title="在图谱中查看这个知识点">
+                                <button
+                                  type="button"
+                                  className="profile-chain-graph"
+                                  aria-label={`在图谱中查看 ${step.concept}`}
+                                  data-testid="profile-point-graph-button"
+                                  data-source="chain"
+                                  data-kp-id={step.knowledge_point_id || ''}
+                                  onClick={() => openGraphForPoint({
+                                    graphNodeId: step.graph_node_id || null,
+                                    kpId: step.knowledge_point_id || null,
+                                    kpName: step.concept,
+                                  })}
+                                >
+                                  <ApiOutlined />
+                                </button>
+                              </Tooltip>
+                            </span>
                           </React.Fragment>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </Space>
@@ -860,6 +1265,7 @@ const ProfilePage: React.FC = () => {
               </Row>
             )}
           </Card>
+          </div>
 
           {/* 第 2 层：清晰 4 视角（学情反馈 = 左主线行动流 + 右伴随动态/走势栏，有节奏不稀疏也不拼盘） */}
           <Card size="small" styles={{ body: { padding: '8px 18px 18px' } }}>
@@ -876,6 +1282,17 @@ const ProfilePage: React.FC = () => {
                     </Space>
                   ),
                   children: (
+                    feedbackError && !feedback ? (
+                      <div data-testid="profile-overview-error" style={{ padding: '10px 0' }}>
+                        <Alert
+                          type="error"
+                          showIcon
+                          message="学情反馈加载失败，暂时无法展示诊断与知识点"
+                          description={`${feedbackError}（未把失败当作无证据；错题、成果等其他已加载数据仍保留）`}
+                          action={<Button size="small" onClick={refreshAll}>重试</Button>}
+                        />
+                      </div>
+                    ) : (
                     <Row gutter={[18, 16]} align="top">
                       {/* 左侧主线（15/24）：重点反馈流 / 全部知识点 */}
                       <Col xs={24} lg={15}>
@@ -945,6 +1362,20 @@ const ProfilePage: React.FC = () => {
                                       {item.secondaryLabel && item.onSecondary && (
                                         <Button size="small" type="link" style={{ paddingInline: 6 }} onClick={item.onSecondary}>
                                           {item.secondaryLabel}
+                                        </Button>
+                                      )}
+                                      {(item.kpId || item.graphNodeId || item.kpName) && (
+                                        <Button
+                                          size="small"
+                                          type="link"
+                                          icon={<ApiOutlined />}
+                                          style={{ paddingInline: 6 }}
+                                          data-testid="profile-point-graph-button"
+                                          data-source="focus"
+                                          data-kp-id={item.kpId || ''}
+                                          onClick={() => openGraphForPoint({ graphNodeId: item.graphNodeId, kpId: item.kpId, kpName: item.kpName || item.title })}
+                                        >
+                                          在图谱中查看
                                         </Button>
                                       )}
                                     </Space>
@@ -1085,24 +1516,37 @@ const ProfilePage: React.FC = () => {
                                   },
                                   {
                                     title: '行动',
-                                    width: 165,
+                                    width: 230,
                                     render: (_: unknown, r: StudentFeedbackPoint) => {
-                                      const pre = r.prerequisite_diagnosis?.weak_prerequisites?.[0]?.concept;
+                                      const preEntry = r.prerequisite_diagnosis?.weak_prerequisites?.[0];
+                                      const pre = preEntry?.concept;
                                       return (
                                         <Space size={2}>
                                           {pre && (
                                             <Button size="small" type="link" danger style={{ padding: '0 4px' }}
-                                                    onClick={() => jumpStudy(pre, 'prereq')}>
+                                                    onClick={() => jumpStudy(pre, 'prereq', null, { kpId: preEntry?.kp_id || null })}>
                                               补前置
                                             </Button>
                                           )}
                                           <Button size="small" type="link" icon={<BookOutlined />} style={{ padding: '0 4px' }}
-                                                  onClick={() => jumpStudy(r.knowledge_point, 'explain')}>
+                                                  onClick={() => jumpStudy(r.knowledge_point, 'explain', null, { graphNodeId: r.graph_node_id, kpId: r.knowledge_point_id })}>
                                             精讲
                                           </Button>
                                           <Button size="small" type="link" icon={<FormOutlined />} style={{ padding: '0 4px' }}
-                                                  onClick={() => jumpStudy(r.knowledge_point, 'adaptive_quiz')}>
+                                                  onClick={() => jumpStudy(r.knowledge_point, 'adaptive_quiz', null, { graphNodeId: r.graph_node_id, kpId: r.knowledge_point_id })}>
                                             定制练
+                                          </Button>
+                                          <Button
+                                            size="small"
+                                            type="link"
+                                            icon={<ApiOutlined />}
+                                            style={{ padding: '0 4px' }}
+                                            data-testid="profile-point-graph-button"
+                                            data-source="kps"
+                                            data-kp-id={r.knowledge_point_id || ''}
+                                            onClick={() => openGraphForPoint({ graphNodeId: r.graph_node_id, kpId: r.knowledge_point_id, kpName: r.knowledge_point })}
+                                          >
+                                            图谱
                                           </Button>
                                         </Space>
                                       );
@@ -1183,6 +1627,7 @@ const ProfilePage: React.FC = () => {
                         </Space>
                       </Col>
                     </Row>
+                    )
                   ),
                 },
                 {
@@ -1190,7 +1635,7 @@ const ProfilePage: React.FC = () => {
                   label: (
                     <Space size={6}>
                       <ApiOutlined />
-                      <span>知识图谱热力</span>
+                      <span data-testid="profile-graph-tab">知识图谱热力</span>
                       {(feedback?.root_causes?.length || 0) > 0 && (
                         <Badge count={feedback!.root_causes!.length} size="small" />
                       )}
@@ -1198,7 +1643,119 @@ const ProfilePage: React.FC = () => {
                   ),
                   children: (
                     <React.Suspense fallback={<LoadingBlock tip="加载知识图谱…" />}>
-                      <KnowledgeGraph subjectId={currentSubjectId} mode="student" />
+                      <div className="profile-graph-layout" data-testid="profile-graph-view">
+                        <Row gutter={[16, 16]} align="top">
+                          <Col xs={24} lg={15}>
+                            <div className="profile-graph-toolbar">
+                              <div
+                                className="profile-selected-node"
+                                data-testid="graph-selected-node"
+                                data-node-id={selectedGraphNode?.id || ''}
+                              >
+                                <span className="profile-selected-label">当前选中节点</span>
+                                <strong data-testid="graph-selected-node-label">{selectedGraphLabel}</strong>
+                                {selectedKpName && <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>{selectedKpName}</Tag>}
+                                {(selectedGraphNode?.learning_state?.display_status_label || selectedGraphNode?.learning_state?.status_label) && (
+                                  <Tag style={{ marginInlineEnd: 0 }}>
+                                    {selectedGraphNode?.learning_state?.display_status_label || selectedGraphNode?.learning_state?.status_label}
+                                  </Tag>
+                                )}
+                              </div>
+                              <div className="profile-graph-toolbar-actions">
+                                {(graphNodeId || selectedKpId) && (
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    ghost
+                                    data-testid="profile-view-evidence"
+                                    onClick={() => {
+                                      evidenceScrollPendingRef.current = true;
+                                      evidencePanelRef.current?.scrollIntoView({ block: 'start' });
+                                      setEvidenceScrollRequest((n) => n + 1);
+                                    }}
+                                  >
+                                    查看证据
+                                  </Button>
+                                )}
+                                <label className="profile-node-select-label">
+                                  <span>切换节点</span>
+                                  <select
+                                    data-testid="profile-graph-node-select"
+                                    aria-label="选择要查看证据的图谱节点"
+                                    value={graphNodeId || ''}
+                                    onChange={(event) => selectGraphNode(event.target.value || null)}
+                                    disabled={graphNodes.length === 0}
+                                  >
+                                    <option value="">未选择节点</option>
+                                    {graphNodes.map((n) => (
+                                      <option key={n.id} value={n.id}>{n.label}</option>
+                                    ))}
+                                  </select>
+                                </label>
+                              </div>
+                            </div>
+                            {urlNotice && (
+                              <Alert
+                                data-testid="profile-url-notice"
+                                data-kind={urlNotice.kind}
+                                type="warning"
+                                showIcon
+                                style={{ marginBottom: 10 }}
+                                message={urlNotice.kind === 'node-kp-mismatch' ? '链接定位不一致，已自动纠正' : '链接中的知识点已失效'}
+                                description={urlNotice.message}
+                              />
+                            )}
+                            {graphNodeMissing && (
+                              <Alert
+                                data-testid="graph-node-missing"
+                                type="warning"
+                                showIcon
+                                style={{ marginBottom: 10 }}
+                                message="原选中的图谱节点已失效（图谱可能已更新）"
+                                description="已保留该知识点的证据；请重新选择节点查看新的图谱关系与学习状态。"
+                                action={(
+                                  <Button
+                                    size="small"
+                                    data-testid="graph-node-clear-stale"
+                                    onClick={() => updateQuery({ node: null })}
+                                  >
+                                    清除失效定位
+                                  </Button>
+                                )}
+                              />
+                            )}
+                            <KnowledgeGraph
+                              subjectId={effectiveSubjectId}
+                              mode="student"
+                              focusedGraphNodeId={graphNodeId}
+                              hidePopup
+                              onNodeSelect={handleNodeSelect}
+                              onAction={handleGraphAction}
+                              refreshToken={graphRefreshTick}
+                              onGraphLoaded={handleGraphLoaded}
+                            />
+                          </Col>
+                          <Col xs={24} lg={9}>
+                            <div
+                              className="profile-evidence-panel"
+                              data-testid="profile-evidence-panel"
+                              ref={evidencePanelRef}
+                              tabIndex={-1}
+                            >
+                              <LearningEvidence
+                                mode="student"
+                                subjectId={effectiveSubjectId}
+                                node={selectedGraphNode}
+                                selectedKpId={selectedKpId}
+                                onSelectKp={selectKp}
+                                onAction={handleEvidenceAction}
+                                refreshToken={`${graphRefreshTick}|${graphNodeId || ''}|${graphKpId || ''}`}
+                                onLoaded={handleEvidenceLoaded}
+                              />
+                            </div>
+                          </Col>
+                        </Row>
+                      </div>
                     </React.Suspense>
                   ),
                 },

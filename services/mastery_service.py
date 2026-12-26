@@ -17,6 +17,7 @@ from config.path_config import get_data_dir
 import json
 import os
 import sqlite3
+from datetime import date, datetime, timedelta
 from typing import Dict, Any, List, Optional
 
 from utils.logger import logger
@@ -277,6 +278,83 @@ def _mastery_reason(ind_correct: int, ind_wrong: int, rev_correct: int, rev_wron
     )
 
 
+
+
+# ============ 可计入资格 / 最新有效证据选择（P1-1 返工，唯一来源） ============
+
+def _truthy_correct(value: Any) -> bool:
+    if value is None or value == "":
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no")
+    return bool(value)
+
+
+def is_countable_mastery_attempt(
+    attempt_kind: Optional[str],
+    is_correct: Any,
+    grade_status: Optional[str] = None,
+) -> bool:
+    """作答是否具备计入「最新有效证据」的资格（mastery_service 与 learning_evidence 共用）。
+
+    先判资格、再按 (attempt_no,rowid) 取每题最新：
+    - is_correct 为空（待评分）→ 不可计入；
+    - after_reveal 等 excluded 性质（只看答案后的作答）→ 不可计入；
+    - 自评「答对」不采信（单向从严）→ 不可计入；
+    - 自评「答错」采信、有效零分、independent / review 权重照旧 → 可计入。
+    """
+    if is_correct is None or is_correct == "":
+        return False
+    kind = attempt_kind or "independent"
+    if (kind not in MASTERY_RULES["independent_kinds"]
+            and kind not in MASTERY_RULES["review_kinds"]):
+        return False
+    if grade_status == GRADE_SELF_EVALUATED and _truthy_correct(is_correct):
+        return False
+    return True
+
+
+def _attempt_field(row: Any, key: str) -> Any:
+    """兼容 dict 与 sqlite3.Row 的字段读取（缺失返回 None）。"""
+    if isinstance(row, dict):
+        return row.get(key)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def latest_countable_attempts(rows: Any) -> List[Any]:
+    """选择独立证据锚点与每题最新一条有效复习，供所有 latest 视图共用。
+
+    不可计入的 after_reveal / 自评对 / 待评分先排除。独立作答是能力证据，
+    不会被后续 review 顶掉；普通复习只反映当前表现，每题最多选择一条，
+    因而连续重练既不会刷分，也不会无限累罚。
+    """
+    anchors: List[Any] = []
+    latest_reviews: Dict[str, Any] = {}
+    for r in rows or []:
+        kind = _attempt_field(r, "attempt_kind")
+        is_correct = _attempt_field(r, "is_correct")
+        grade = _attempt_field(r, "grade_status")
+        if not is_countable_mastery_attempt(kind, is_correct, grade):
+            continue
+        kind = kind or "independent"
+        if kind in MASTERY_RULES["independent_kinds"]:
+            anchors.append(r)
+            continue
+        qid = _attempt_field(r, "question_id")
+        if qid is None or qid == "":
+            rid = _attempt_field(r, "id")
+            qid = ("row_%s" % rid) if rid else ("row_%d" % (len(latest_reviews) + 1))
+        key = (int(_attempt_field(r, "attempt_no") or 0),
+               int(_attempt_field(r, "_rowid") or 0))
+        prev = latest_reviews.get(qid)
+        if prev is None or key >= prev[0]:
+            latest_reviews[qid] = (key, r)
+    return anchors + [v[1] for v in latest_reviews.values()]
+
+
 def record_evidence(
     user_id: str,
     subject_id: str,
@@ -307,8 +385,8 @@ def record_evidence(
     if not user_id or not subject_id or not knowledge_point_name:
         return {"counted": False, "reason": "缺少必要参数"}
 
-    independent = attempt_kind in MASTERY_RULES["independent_kinds"]
-    review = attempt_kind in MASTERY_RULES["review_kinds"]
+    countable = is_countable_mastery_attempt(attempt_kind, is_correct)
+    independent = countable and attempt_kind in MASTERY_RULES["independent_kinds"]
     conn = _get_db()
     try:
         kp_id = ensure_knowledge_point(subject_id, knowledge_point_name, source="mastery")
@@ -321,6 +399,25 @@ def record_evidence(
             if not begin_step(conn, "mastery.record_evidence",
                               f"{user_id}:{source_attempt_id}", created_at=now):
                 conn.rollback()
+                # 重试/重复投递：不重复累加增量，但必须按当前作答记录重算校准。
+                # 否则首次调用若已在增量提交后、rebuild 前失败，重试将永远停在
+                # 增量脏值（而非 latest_view 口径）。
+                reconciled = rebuild_point_from_attempts(
+                    user_id, subject_id, knowledge_point_name)
+                if reconciled.get("rebuilt"):
+                    return {"counted": False, "already_counted": True,
+                            "reason": "该作答已计入掌握证据；已按当前作答记录重算校准",
+                            "mastery_status": reconciled["mastery_status"],
+                            "mastery_level": reconciled["mastery_level"],
+                            "consolidation_status": reconciled["consolidation_status"],
+                            "consolidated": reconciled["consolidation_status"] == CONSOLIDATION_CONSOLIDATED,
+                            "evidence_count": reconciled["evidence_count"],
+                            "independent_correct": reconciled["independent_correct"],
+                            "independent_wrong": reconciled["independent_wrong"],
+                            "review_correct": reconciled["review_correct"],
+                            "review_wrong": reconciled["review_wrong"],
+                            "excluded_count": reconciled["excluded_count"],
+                            "reason": reconciled["reason"]}
                 return {"counted": False, "already_counted": True,
                         "reason": "该作答已计入掌握证据，跳过重复累加",
                         "mastery_status": row["mastery_status"],
@@ -336,16 +433,16 @@ def record_evidence(
         first_correct_at = row["first_correct_at"]
         last_correct_at = row["last_correct_at"]
 
-        if not (independent or review):
+        if not countable:
             # 看过答案 / 待自评：只留痕，不计任何掌握证据
             excluded += 1
             reason = (f"本次作答（{attempt_kind}）不计入掌握证据："
                       f"已排除 {excluded} 次；独立证据仍为 {ind_correct + ind_wrong} 次")
             conn.execute(
                 """UPDATE knowledge_mastery
-                   SET excluded_count=?, mastery_reason=?, last_evidence_at=?, updated_at=?
+                   SET excluded_count=?, mastery_reason=?, updated_at=?
                    WHERE id=?""",
-                (excluded, reason, now, now, row["id"]))
+                (excluded, reason, now, row["id"]))
             conn.commit()
             return {"counted": False, "mastery_status": row["mastery_status"],
                     "mastery_level": row["mastery_level"],
@@ -388,10 +485,7 @@ def record_evidence(
              first_correct_at, last_correct_at, consolidation,
              evidence_count, ind_correct, now, now, reason, now, row["id"]))
         conn.commit()
-        logger.info(f"记录作答证据: user={user_id}, kp={knowledge_point_name}, "
-                    f"correct={is_correct}, kind={attempt_kind}, level={level}, "
-                    f"consolidation={consolidation}")
-        return {"counted": True, "mastery_status": status, "mastery_level": level,
+        result = {"counted": True, "mastery_status": status, "mastery_level": level,
                 "consolidation_status": consolidation,
                 "consolidated": consolidation == CONSOLIDATION_CONSOLIDATED,
                 "evidence_count": evidence_count,
@@ -400,6 +494,27 @@ def record_evidence(
                 "excluded_count": excluded,
                 "recheck_count": row["recheck_count"] if "recheck_count" in row.keys() else 0,
                 "reason": reason, "source_attempt_id": source_attempt_id}
+        # 真实作答已有 question_id / attempt_no，可立即按统一 latest 口径物化；
+        # 没有对应作答行的旧调用保留增量汇总，由 rebuild 的兼容分支读取。
+        rebuilt = rebuild_point_from_attempts(user_id, subject_id, knowledge_point_name)
+        if rebuilt.get("rebuilt"):
+            result.update({
+                "mastery_status": rebuilt["mastery_status"],
+                "mastery_level": rebuilt["mastery_level"],
+                "consolidation_status": rebuilt["consolidation_status"],
+                "consolidated": rebuilt["consolidation_status"] == CONSOLIDATION_CONSOLIDATED,
+                "evidence_count": rebuilt["evidence_count"],
+                "independent_correct": rebuilt["independent_correct"],
+                "independent_wrong": rebuilt["independent_wrong"],
+                "review_correct": rebuilt["review_correct"],
+                "review_wrong": rebuilt["review_wrong"],
+                "excluded_count": rebuilt["excluded_count"],
+                "reason": rebuilt["reason"],
+            })
+        logger.info(f"记录作答证据: user={user_id}, kp={knowledge_point_name}, "
+                    f"correct={is_correct}, kind={attempt_kind}, level={result['mastery_level']}, "
+                    f"consolidation={result['consolidation_status']}")
+        return result
     except sqlite3.Error as e:
         try:
             conn.rollback()
@@ -448,51 +563,67 @@ def rebuild_point_from_attempts(
         from services import learning_data as _learning_data
         lconn = _learning_data._get_db()
         try:
-            attempts = lconn.execute(
-                """SELECT attempt_kind, is_correct, grade_status, created_at
-                   FROM quiz_attempts
-                   WHERE user_id=? AND subject_id=? AND is_correct IS NOT NULL
-                     AND (knowledge_point_id=? OR knowledge_point_name=?)
-                   ORDER BY created_at ASC, rowid ASC""",
-                (user_id, subject_id, kp_id, knowledge_point_name)).fetchall()
+            if kp_id:
+                attempts = lconn.execute(
+                    """SELECT rowid AS _rowid, id, question_id, attempt_no,
+                              attempt_kind, is_correct, grade_status, created_at
+                       FROM quiz_attempts
+                       WHERE user_id=? AND subject_id=?
+                         AND (knowledge_point_id=?
+                              OR ((knowledge_point_id IS NULL OR knowledge_point_id='')
+                                  AND knowledge_point_name=?))
+                       ORDER BY attempt_no ASC, rowid ASC""",
+                    (user_id, subject_id, kp_id, knowledge_point_name)).fetchall()
+            else:
+                attempts = lconn.execute(
+                    """SELECT rowid AS _rowid, id, question_id, attempt_no,
+                              attempt_kind, is_correct, grade_status, created_at
+                       FROM quiz_attempts
+                       WHERE user_id=? AND subject_id=?
+                         AND knowledge_point_name=?
+                       ORDER BY attempt_no ASC, rowid ASC""",
+                    (user_id, subject_id, knowledge_point_name)).fetchall()
         finally:
             lconn.close()
 
-        ind_correct = ind_wrong = rev_correct = rev_wrong = excluded = 0
-        evidence_count = 0
-        first_correct_at = None
-        last_correct_at = None
-        for a in attempts:
-            kind = a["attempt_kind"] or "independent"
-            correct = bool(a["is_correct"])
-            grade = a["grade_status"]
-            at = a["created_at"]
-
-            # 单向从严（2026-10-02）：学生自己点「我答对了」不采信——否则可以刷分；
-            # 「我答错了」采信——承认不会，是有效证据。
-            # 效果：AI 判对 → 改判错，能把掌握度拉回"错"；
-            #       AI 判错 → 改判对，撤不掉那条错误证据。
-            if grade == GRADE_SELF_EVALUATED and correct:
-                continue
-
-            if kind in MASTERY_RULES["independent_kinds"]:
-                evidence_count += 1
-                if correct:
-                    ind_correct += 1
-                    last_correct_at = at
-                    if not first_correct_at:
-                        first_correct_at = at
-                else:
-                    ind_wrong += 1
-            elif kind in MASTERY_RULES["review_kinds"]:
-                if correct:
-                    rev_correct += 1
-                else:
-                    rev_wrong += 1
-            else:
-                excluded += 1
-
-        level = _compute_level(ind_correct, ind_wrong, rev_correct, rev_wrong)
+        judged_attempts = [a for a in attempts
+                           if _attempt_field(a, "is_correct") is not None
+                           and _attempt_field(a, "is_correct") != ""]
+        if attempts:
+            # 有源作答行就必须以当前资格重算；即使全部 pending / excluded，
+            # 也不能把此前的分数当成仍然有效。只有完全无源行才走旧汇总兼容。
+            view = build_latest_view_from_rows(judged_attempts)
+            ind_correct = view["latest_independent_correct"]
+            ind_wrong = view["latest_independent_wrong"]
+            rev_correct = view["latest_review_correct"]
+            rev_wrong = view["latest_review_wrong"]
+            evidence_count = view["latest_evidence_count"]
+            first_correct_at = view["latest_first_correct_at"]
+            last_correct_at = view["latest_last_correct_at"]
+            last_eligible_at = view["latest_last_evidence_at"]
+            level = view["latest_mastery_level"]
+            # 仅「已判分但不可计入」的 after_reveal / 自评答对计入 excluded；
+            # 待评分/未作答不是"被排除的证据"，只在 source_attempt_count 中披露。
+            excluded = sum(
+                1 for a in attempts
+                if _attempt_field(a, "is_correct") not in (None, "")
+                and not is_countable_mastery_attempt(
+                    _attempt_field(a, "attempt_kind"), _attempt_field(a, "is_correct"),
+                    _attempt_field(a, "grade_status"))
+            )
+        else:
+            # 早期调用允许只写 knowledge_mastery 而没有 quiz_attempts。
+            # 没有可重放记录时保留这份旧汇总；新行本身即为 pending，不伪造分数。
+            ind_correct = row["independent_correct_count"] or 0
+            ind_wrong = row["independent_wrong_count"] or 0
+            rev_correct = row["review_correct_count"] or 0
+            rev_wrong = row["review_wrong_count"] or 0
+            excluded = row["excluded_count"] or 0
+            evidence_count = row["evidence_count"] or 0
+            first_correct_at = row["first_correct_at"]
+            last_correct_at = row["last_correct_at"]
+            last_eligible_at = row["last_evidence_at"]
+            level = row["mastery_level"]
         status = MASTERY_ESTIMATED if level is not None else MASTERY_PENDING
         consolidation = _consolidation(ind_correct, first_correct_at, last_correct_at)
         behavior_count = row["behavior_count"] or 0
@@ -512,13 +643,14 @@ def rebuild_point_from_attempts(
             (level, status, evidence_count,
              ind_correct, ind_wrong, rev_correct, rev_wrong, excluded,
              first_correct_at, last_correct_at, consolidation,
-             evidence_count, ind_correct, now, now, reason, now, row["id"]))
+             evidence_count, ind_correct, now, last_eligible_at, reason, now, row["id"]))
         conn.commit()
         logger.info(f"按作答记录重算掌握度: user={user_id}, kp={knowledge_point_name}, "
                     f"attempts={len(attempts)}, level={level}, consolidation={consolidation}")
         return {
             "rebuilt": True,
-            "attempts_replayed": len(attempts),
+            "attempts_replayed": len(judged_attempts),
+            "source_attempt_count": len(attempts),
             "mastery_status": status, "mastery_level": level,
             "consolidation_status": consolidation,
             "evidence_count": evidence_count,
@@ -566,74 +698,504 @@ def mark_recheck_scheduled(user_id: str, subject_id: str,
         conn.close()
 
 
-def compute_latest_evidence_mastery(user_id: str, subject_id: str,
-                                    knowledge_point_name: str) -> Dict[str, Any]:
-    """读取侧口径（2026-10-04，Design C）：掌握度 = **每题最新一次有效作答**。
+def build_latest_view_from_rows(rows: Any) -> Dict[str, Any]:
+    """从同一知识点的作答行计算 latest 有效证据视图（唯一纯计算实现）。
 
-    只读、不写库、不改 schema。复用已验证正确的"按 (attempt_no, rowid) 取每题最新"选择
-    逻辑；「单向从严」保持不变（学生自评答对不采信）。返回最新证据视图 + 历史累计，
-    供界面并列展示"当前掌握 / 历史（用于复习与趋势）"。
+    行来自 SQLite（attempt_no,rowid 排序）或 list_attempts 等 dict；本函数只读不写库：
+    - 先过滤可计入资格，再保留独立锚点与每题最新一条有效 review；
+    - history_* 统计全部已判分作答（含 after_reveal），仅用于历史趋势；
+    - latest_* 与 latest_last_evidence_at / first/last_correct_at 只来自最新有效作答。
     """
-    empty = {"latest_mastery_level": None, "latest_evidence_count": 0,
-             "history_attempt_count": 0, "history_wrong_count": 0,
-             "history_correct_count": 0, "basis": "每题最新一次有效作答（读取侧计算）"}
-    if not user_id or not subject_id or not knowledge_point_name:
-        return dict(empty)
-
-    from services import learning_data as _ld
-    conn = _ld._get_db()
-    try:
-        rows = conn.execute(
-            """SELECT rowid AS _rowid, question_id, attempt_no, attempt_kind,
-                      is_correct, grade_status
-               FROM quiz_attempts
-               WHERE user_id=? AND subject_id=? AND is_correct IS NOT NULL
-                 AND knowledge_point_name=?
-               ORDER BY attempt_no ASC, rowid ASC""",
-            (user_id, subject_id, knowledge_point_name)).fetchall()
-    finally:
-        conn.close()
-
-    latest: Dict[str, Any] = {}
+    rows = list(rows or [])
     history_attempt = history_wrong = history_correct = 0
+    judged = []
     for r in rows:
+        is_correct = _attempt_field(r, "is_correct")
+        if is_correct is None or is_correct == "":
+            continue
+        judged.append(r)
         history_attempt += 1
-        if r["is_correct"]:
+        if _truthy_correct(is_correct):
             history_correct += 1
         else:
             history_wrong += 1
-        key = r["question_id"] or "row_%d" % history_attempt
-        prev = latest.get(key)
-        if prev is None or ((r["attempt_no"] or 0, r["_rowid"] or 0)
-                            >= (prev["attempt_no"] or 0, prev["_rowid"] or 0)):
-            latest[key] = r
+
+    # 先过滤可计入资格，再每题最新（与 learning_evidence.latest_effective 同一选择函数）
+    latest = latest_countable_attempts(judged)
 
     ind_correct = ind_wrong = rev_correct = rev_wrong = 0
-    for r in latest.values():
-        if r["grade_status"] == GRADE_SELF_EVALUATED and r["is_correct"]:
-            continue          # 单向从严：自评答对不采信（防刷分）
-        kind = r["attempt_kind"] or "independent"
+    latest_first_correct_at = latest_last_correct_at = None
+    latest_last_evidence_at = None
+    for r in latest:
+        kind = _attempt_field(r, "attempt_kind") or "independent"
+        correct = _truthy_correct(_attempt_field(r, "is_correct"))
+        at = _attempt_field(r, "created_at")
+        if at and (latest_last_evidence_at is None or at > latest_last_evidence_at):
+            latest_last_evidence_at = at
         if kind in MASTERY_RULES["independent_kinds"]:
-            if r["is_correct"]:
+            if correct:
                 ind_correct += 1
+                if at:
+                    if latest_first_correct_at is None or at < latest_first_correct_at:
+                        latest_first_correct_at = at
+                    if latest_last_correct_at is None or at > latest_last_correct_at:
+                        latest_last_correct_at = at
             else:
                 ind_wrong += 1
-        elif kind in MASTERY_RULES["review_kinds"]:
-            if r["is_correct"]:
+        else:  # 可计入且非独立 → review（资格判定已排除其余类型）
+            if correct:
                 rev_correct += 1
             else:
                 rev_wrong += 1
 
+    latest_level = _compute_level(ind_correct, ind_wrong, rev_correct, rev_wrong)
+    # 最新一次复习答错时，不能仍宣称"已跨天巩固/间隔复测已满足"（独立锚点结果
+    # 仍保留在 independent_* 计数中，可由后续复习答对恢复最新表现）。
+    review_failed = rev_wrong > 0
+    latest_consolidated = (not review_failed) and _consolidation(
+        ind_correct, latest_first_correct_at, latest_last_correct_at) == CONSOLIDATION_CONSOLIDATED
+    latest_spaced = (not review_failed) and is_spaced_consolidation(
+        latest_first_correct_at, latest_last_correct_at)
     return {
-        "latest_mastery_level": _compute_level(ind_correct, ind_wrong, rev_correct, rev_wrong),
+        "latest_mastery_level": latest_level,
         "latest_evidence_count": ind_correct + ind_wrong,
         "latest_independent_correct": ind_correct,
         "latest_independent_wrong": ind_wrong,
+        "latest_review_correct": rev_correct,
+        "latest_review_wrong": rev_wrong,
+        "latest_first_correct_at": latest_first_correct_at,
+        "latest_last_correct_at": latest_last_correct_at,
+        "latest_last_evidence_at": latest_last_evidence_at,
+        "latest_consolidated": latest_consolidated,
+        "latest_spaced_review": latest_spaced,
         "history_attempt_count": history_attempt,
         "history_wrong_count": history_wrong,
         "history_correct_count": history_correct,
-        "basis": "每题最新一次有效作答（读取侧计算，不写库）",
+        "source_attempt_count": len(rows),
+        "basis": "独立作答锚点 + 每题最新一次有效复习（读取侧计算，不写库）",
     }
+
+
+def _query_subject_attempt_rows(conn: Any, user_id: str, subject_id: str) -> List[Any]:
+    """一次查询取出本学科全部已判分作答（批量 latest 的共享数据源）。"""
+    return conn.execute(
+        """SELECT rowid AS _rowid, question_id, knowledge_point_id, knowledge_point_name,
+                  attempt_no, attempt_kind, is_correct, grade_status, created_at
+           FROM quiz_attempts
+           WHERE user_id=? AND subject_id=?
+           ORDER BY attempt_no ASC, rowid ASC""",
+        (user_id, subject_id)).fetchall()
+
+
+def _rows_for_mastery_point(all_rows: Any, kp_id: Optional[str], kp_name: Optional[str]) -> List[Any]:
+    """与 compute_latest_evidence_mastery 的 SQL 过滤完全一致：
+    kp_id 精确匹配；仅旧行 kp_id 为空时允许完整名称精确回退；无 kp_id 时按完整名称。
+    """
+    name = str(kp_name or "")
+    if kp_id:
+        return [r for r in (all_rows or [])
+                if _attempt_field(r, "knowledge_point_id") == kp_id
+                or ((not _attempt_field(r, "knowledge_point_id"))
+                    and _attempt_field(r, "knowledge_point_name") == name)]
+    return [r for r in (all_rows or [])
+            if _attempt_field(r, "knowledge_point_name") == name]
+
+
+def compute_latest_evidence_mastery_batch(
+    user_id: str,
+    subject_id: str,
+    specs: Any,
+    *,
+    rows: Any = None,
+) -> List[Dict[str, Any]]:
+    """按请求批量计算多个知识点的 latest 视图：一次 SELECT，结果与逐点函数逐字段一致。
+
+    specs 为 [{"kp_id": ..., "kp_name": ...}]（亦兼容 knowledge_point_id/knowledge_point）；
+    返回与 specs 顺序对齐的 latest 视图列表。调用方传入 rows 可复用已加载的作答行。
+    """
+    specs = list(specs or [])
+    if not specs:
+        return []
+    if not user_id or not subject_id:
+        return [build_latest_view_from_rows([]) for _ in specs]
+    if rows is None:
+        from services import learning_data as _ld
+        conn = _ld._get_db()
+        try:
+            rows = _query_subject_attempt_rows(conn, user_id, subject_id)
+        finally:
+            conn.close()
+    out: List[Dict[str, Any]] = []
+    for spec in specs:
+        kp_id = spec.get("kp_id") or spec.get("knowledge_point_id")
+        kp_name = (spec.get("kp_name") or spec.get("knowledge_point")
+                   or spec.get("name") or "")
+        out.append(build_latest_view_from_rows(
+            _rows_for_mastery_point(rows, kp_id, kp_name)))
+    return out
+
+
+def compute_latest_evidence_mastery(user_id: str, subject_id: str,
+                                    knowledge_point_name: str,
+                                    kp_id: Optional[str] = None) -> Dict[str, Any]:
+    """读取侧口径：独立作答锚点 + 每题最新一次有效复习。
+
+    只读、不写库、不改 schema。review 不替换独立锚点，每题只取最新一条有效 review；
+    「单向从严」保持不变（学生自评答对不采信）。返回最新证据视图 + 历史累计，
+    供界面并列展示"当前掌握 / 历史（用于复习与趋势）"。
+
+    P1-1 返工：必须先过滤「可计入资格」（is_correct 为空 / after_reveal 等 excluded /
+    自评答对），再在同一题的可计入作答里按 (attempt_no, rowid) 取最新；
+    after_reveal 只进入 history 计数，不参与 latest、不更新 latest_last_evidence_at。
+    P1-5：计算部分提取为纯函数 build_latest_view_from_rows，批量入口共用同一实现。
+    """
+    if not user_id or not subject_id or not knowledge_point_name:
+        return build_latest_view_from_rows([])
+
+    from services import learning_data as _ld
+    conn = _ld._get_db()
+    try:
+        # 精确按知识点 ID 过滤；仅旧行 knowledge_point_id 为空时允许完整名称精确回退。
+        if kp_id:
+            rows = conn.execute(
+                """SELECT rowid AS _rowid, question_id, attempt_no, attempt_kind,
+                          is_correct, grade_status, created_at
+                   FROM quiz_attempts
+                   WHERE user_id=? AND subject_id=?
+                     AND (knowledge_point_id=?
+                          OR ((knowledge_point_id IS NULL OR knowledge_point_id='')
+                              AND knowledge_point_name=?))
+                   ORDER BY attempt_no ASC, rowid ASC""",
+                (user_id, subject_id, kp_id, knowledge_point_name)).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT rowid AS _rowid, question_id, attempt_no, attempt_kind,
+                          is_correct, grade_status, created_at
+                   FROM quiz_attempts
+                   WHERE user_id=? AND subject_id=?
+                     AND knowledge_point_name=?
+                   ORDER BY attempt_no ASC, rowid ASC""",
+                (user_id, subject_id, knowledge_point_name)).fetchall()
+    finally:
+        conn.close()
+    return build_latest_view_from_rows(rows)
+
+
+# ============ 统一展示判定（阶段一：档案 × 图谱唯一来源） ============
+# 档案 stage 与图谱 status 是两个历史字段，但必须映射到同一 display_status、
+# 同一判定与同一文案。其他模块（student_feedback / graph_bridge / class_analytics /
+# learning_evidence）一律调用这里，禁止再复制阈值。
+
+DISPLAY_UNASSESSED = "unassessed"
+DISPLAY_WEAK = "weak"
+DISPLAY_FORGETTING = "forgetting"
+DISPLAY_DEVELOPING = "developing"
+DISPLAY_MASTERED = "mastered"
+
+DISPLAY_STATUS_LABELS: Dict[str, str] = {
+    DISPLAY_UNASSESSED: "未评估",
+    DISPLAY_WEAK: "优先巩固",
+    DISPLAY_FORGETTING: "待复习",
+    DISPLAY_DEVELOPING: "巩固中",
+    DISPLAY_MASTERED: "已巩固",
+}
+
+# 档案 stage 兼容值 ↔ 统一 display_status
+DISPLAY_STATUS_TO_STAGE: Dict[str, str] = {
+    DISPLAY_UNASSESSED: "pending",
+    DISPLAY_WEAK: "weak",
+    DISPLAY_FORGETTING: "forgetting",
+    DISPLAY_DEVELOPING: "developing",
+    DISPLAY_MASTERED: "consolidated",
+}
+STAGE_TO_DISPLAY_STATUS: Dict[str, str] = {v: k for k, v in DISPLAY_STATUS_TO_STAGE.items()}
+
+# 集中阈值（契约 §1：0.78 保持率 / 2 天内到期）
+REVIEW_RETRIEVABILITY_THRESHOLD = 0.78
+REVIEW_DUE_WITHIN_DAYS = 2
+WEAK_MASTERY_THRESHOLD = 0.5
+WEAK_WITH_WRONG_MASTERY_THRESHOLD = 0.65
+MASTERED_MASTERY_THRESHOLD = 0.7
+
+DEVELOPING_REASON = "近期表现良好，仍需间隔复测确认是否真正掌握。"
+
+
+def _coerce_today(today: Any = None) -> date:
+    if today is None:
+        return date.today()
+    if isinstance(today, datetime):
+        return today.date()
+    if isinstance(today, date):
+        return today
+    try:
+        return date.fromisoformat(str(today)[:10])
+    except (TypeError, ValueError):
+        return date.today()
+
+
+def _as_date(raw: Any) -> Optional[date]:
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def is_review_due(
+    retrievability: Any,
+    due_date: Any,
+    mastery_level: Any,
+    *,
+    today: Any = None,
+) -> bool:
+    """集中判定「是否该复习」：保持率 < 0.78 或 2 天内（含逾期）到期。
+
+    这是 0.78 / 2 天阈值的唯一来源；feedback、图谱 overlay、证据详情、
+    学情规划均调用本函数，不允许各自再写一份比较。
+    """
+    today_d = _coerce_today(today)
+    if retrievability is not None:
+        try:
+            if float(retrievability) < REVIEW_RETRIEVABILITY_THRESHOLD:
+                return True
+        except (TypeError, ValueError):
+            pass
+    due_d = _as_date(due_date)
+    if due_d is not None:
+        try:
+            level_ok = mastery_level is None or float(mastery_level) >= WEAK_MASTERY_THRESHOLD
+        except (TypeError, ValueError):
+            level_ok = False
+        if level_ok and due_d <= today_d + timedelta(days=REVIEW_DUE_WITHIN_DAYS):
+            return True
+    return False
+
+
+def effective_learning_metrics(point: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """统一读取侧有效口径：latest_view 存在即使用，缺失才回退旧累计。
+
+    latest_view 的 0.0 是合法掌握度（全错）；None 表示没有独立锚点、待评估，
+    不能再回退累计视图制造一个分数。只有没有 latest_view 的旧数据才回退累计字段。
+    返回契约 §1 要求的全部键。
+    """
+    point = point or {}
+    latest = point.get("latest_view") or {}
+    source_count = latest.get("source_attempt_count") if isinstance(latest, dict) else None
+    try:
+        has_source_rows = source_count is None or int(source_count or 0) > 0
+    except (TypeError, ValueError):
+        has_source_rows = True
+    has_latest = (
+        isinstance(latest, dict)
+        and "latest_mastery_level" in latest
+        and (latest.get("latest_mastery_level") is not None or has_source_rows)
+    )
+    if has_latest:
+        raw_latest = latest.get("latest_mastery_level")
+        lvl = float(raw_latest) if raw_latest is not None else None
+        ev = int(latest.get("latest_evidence_count") or 0)
+        correct = int(latest.get("latest_independent_correct") or 0)
+        wrong = int(latest.get("latest_independent_wrong") or 0)
+        review_correct = int(latest.get("latest_review_correct") or 0)
+        review_wrong = int(latest.get("latest_review_wrong") or 0)
+        has_times = ("latest_first_correct_at" in latest
+                     or "latest_last_correct_at" in latest)
+        if has_times:
+            first = latest.get("latest_first_correct_at")
+            last = latest.get("latest_last_correct_at")
+        else:
+            first = point.get("first_correct_at")
+            last = point.get("last_correct_at")
+        last_evidence = latest.get("latest_last_evidence_at")
+        if last_evidence is None:
+            last_evidence = point.get("last_evidence_at")
+        if "latest_consolidated" in latest:
+            consolidated = bool(latest.get("latest_consolidated"))
+        elif has_times:
+            consolidated = (
+                _consolidation(correct, first, last) == CONSOLIDATION_CONSOLIDATED
+            )
+        else:
+            consolidated = bool(point.get("consolidated")) or (
+                point.get("consolidation_status") == CONSOLIDATION_CONSOLIDATED
+            )
+        if "latest_spaced_review" in latest:
+            spaced = bool(latest.get("latest_spaced_review"))
+        else:
+            spaced = is_spaced_consolidation(first, last)
+        return {
+            "mastery_level": lvl,
+            "evidence_count": ev,
+            "correct_count": correct,
+            "wrong_count": wrong,
+            "review_correct_count": review_correct,
+            "review_wrong_count": review_wrong,
+            "consolidated": consolidated,
+            "spaced_review": spaced,
+            "first_correct_at": first,
+            "last_correct_at": last,
+            "last_evidence_at": last_evidence,
+            "source": "latest_view",
+        }
+
+    raw = point.get("mastery_level")
+    lvl = float(raw) if raw is not None else None
+    ev = int(point.get("evidence_count") or 0)
+    correct = int(point.get("independent_correct_count") or 0)
+    wrong = int(point.get("independent_wrong_count") or 0)
+    review_correct = int(point.get("review_correct_count") or 0)
+    review_wrong = int(point.get("review_wrong_count") or 0)
+    first = point.get("first_correct_at")
+    last = point.get("last_correct_at")
+    if "consolidated" in point:
+        consolidated = bool(point.get("consolidated"))
+    elif "consolidation_status" in point:
+        consolidated = point.get("consolidation_status") == CONSOLIDATION_CONSOLIDATED
+    else:
+        consolidated = _consolidation(correct, first, last) == CONSOLIDATION_CONSOLIDATED
+    spaced = point.get("spaced_review")
+    if spaced is None:
+        spaced = is_spaced_consolidation(first, last)
+    return {
+        "mastery_level": lvl,
+        "evidence_count": ev,
+        "correct_count": correct,
+        "wrong_count": wrong,
+        "review_correct_count": review_correct,
+        "review_wrong_count": review_wrong,
+        "consolidated": consolidated,
+        "spaced_review": bool(spaced),
+        "first_correct_at": first,
+        "last_correct_at": last,
+        "last_evidence_at": point.get("last_evidence_at"),
+        "source": "cumulative",
+    }
+
+
+def _is_weak_metrics(mastery_level: Optional[float], wrong_count: int) -> bool:
+    if mastery_level is None:
+        return False
+    return mastery_level < WEAK_MASTERY_THRESHOLD or (
+        wrong_count > 0 and mastery_level < WEAK_WITH_WRONG_MASTERY_THRESHOLD
+    )
+
+
+def classify_learning_state(
+    metrics: Optional[Dict[str, Any]],
+    *,
+    is_forgetting: bool = False,
+    has_unassessed_children: bool = False,
+    unassessed_children_count: int = 0,
+) -> Dict[str, Any]:
+    """把有效指标 + 遗忘信号 + 子项完整性统一分类为唯一 display_status。
+
+    规则（契约 §1，档案与图谱共用）：
+    - 无证据 → unassessed；
+    - 薄弱（<0.5，或答错过且 <0.65）→ weak；
+    - 遗忘信号 → forgetting；
+    - 存在未评估子项 → developing（不得判已巩固，并在 status_reason 说明）；
+    - 全部子项有证据、均跨天巩固且 ≥0.7 → mastered；
+    - 其余 → developing（同日答对也必须在此，且给出「近期表现良好…」原因）。
+    """
+    metrics = metrics or {}
+    if "latest_view" in metrics:
+        metrics = effective_learning_metrics(metrics)
+    lvl_raw = metrics.get("mastery_level")
+    try:
+        lvl = float(lvl_raw) if lvl_raw is not None else None
+    except (TypeError, ValueError):
+        lvl = None
+    ev = int(metrics.get("evidence_count") or 0)
+    wrong = int(metrics.get("wrong_count") or 0)
+    review_wrong = int(metrics.get("review_wrong_count") or 0)
+    consolidated = bool(metrics.get("consolidated"))
+    spaced = bool(metrics.get("spaced_review"))
+    try:
+        unassessed = max(0, int(unassessed_children_count or 0))
+    except (TypeError, ValueError):
+        unassessed = 0
+    has_unassessed = bool(has_unassessed_children or unassessed > 0)
+    if has_unassessed and unassessed <= 0:
+        unassessed = 1
+
+    def _result(status: str, reason: str, long_term: bool = False) -> Dict[str, Any]:
+        return {
+            "display_status": status,
+            "display_status_label": DISPLAY_STATUS_LABELS[status],
+            "status_reason": reason,
+            "long_term_confirmed": bool(long_term),
+        }
+
+    if lvl is None or ev <= 0:
+        return _result(DISPLAY_UNASSESSED, "暂无独立作答证据，尚未评估。")
+    if _is_weak_metrics(lvl, wrong + review_wrong):
+        reason = (f"掌握估计 {round(lvl * 100)}%，独立答错 {wrong} 次，建议优先巩固基础。"
+                  if wrong else
+                  f"掌握估计 {round(lvl * 100)}%，最近复习答错 {review_wrong} 次，建议优先巩固基础。")
+        return _result(
+            DISPLAY_WEAK,
+            reason,
+        )
+    if is_forgetting:
+        return _result(
+            DISPLAY_FORGETTING,
+            "记忆保持率下降或已到复测期，建议及时复习巩固。",
+        )
+    if review_wrong:
+        return _result(
+            DISPLAY_DEVELOPING,
+            f"最近复习仍有 {review_wrong} 次答错，掌握尚不稳定，建议继续巩固后再复测。",
+        )
+    if has_unassessed:
+        return _result(
+            DISPLAY_DEVELOPING,
+            f"仍有 {unassessed} 个未评估子项，暂不判定为已巩固，请先完成相关检测。",
+        )
+    if lvl >= MASTERED_MASTERY_THRESHOLD and consolidated and spaced:
+        return _result(
+            DISPLAY_MASTERED,
+            "已通过跨天间隔复测，长期掌握得到确认。",
+            long_term=True,
+        )
+    if consolidated and spaced:
+        return _result(
+            DISPLAY_DEVELOPING,
+            f"已通过间隔复测，但掌握估计 {round(lvl * 100)}% 仍有提升空间，建议变式练习。",
+        )
+    return _result(DISPLAY_DEVELOPING, DEVELOPING_REASON)
+
+
+def get_mastery_row_for_point(
+    user_id: str,
+    subject_id: str,
+    knowledge_point_id: Optional[str] = None,
+    knowledge_point_name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """只读读取单点 mastery 行（_row_to_mastery 结构，不含 latest_view）。
+
+    P1-5 单点证据专用：不 list 全课、不创建任何行、不算 latest；无行返回 None。
+    """
+    conn = _get_db()
+    try:
+        row = None
+        if knowledge_point_id:
+            row = conn.execute(
+                "SELECT * FROM knowledge_mastery WHERE user_id=? AND subject_id=? "
+                "AND knowledge_point_id=?",
+                (user_id, subject_id, knowledge_point_id)).fetchone()
+        if row is None and knowledge_point_name:
+            row = conn.execute(
+                "SELECT * FROM knowledge_mastery WHERE user_id=? AND subject_id=? "
+                "AND knowledge_point=?",
+                (user_id, subject_id, knowledge_point_name)).fetchone()
+        return _row_to_mastery(row) if row else None
+    finally:
+        conn.close()
 
 
 def get_mastery(user_id: str, subject_id: str, knowledge_point_name: str) -> Dict[str, Any]:
@@ -644,14 +1206,14 @@ def get_mastery(user_id: str, subject_id: str, knowledge_point_name: str) -> Dic
             "SELECT * FROM knowledge_mastery WHERE user_id=? AND subject_id=? AND knowledge_point=?",
             (user_id, subject_id, knowledge_point_name)).fetchone()
         if not row:
+            kp_id = ensure_knowledge_point(subject_id, knowledge_point_name,
+                                           source="mastery")
             _empty_view = compute_latest_evidence_mastery(
-                user_id, subject_id, knowledge_point_name) \
-                if "compute_latest_evidence_mastery" in globals() else {}
+                user_id, subject_id, knowledge_point_name, kp_id=kp_id)
             return {
                 "latest_view": _empty_view,
                 "knowledge_point": knowledge_point_name,
-                "knowledge_point_id": ensure_knowledge_point(subject_id, knowledge_point_name,
-                                                              source="mastery"),
+                "knowledge_point_id": kp_id,
                 "mastery_status": MASTERY_PENDING,
                 "mastery_level": None,
                 "evidence_count": 0,
@@ -664,12 +1226,13 @@ def get_mastery(user_id: str, subject_id: str, knowledge_point_name: str) -> Dic
         out = _row_to_mastery(row)
         try:
             out["latest_view"] = compute_latest_evidence_mastery(
-                user_id, subject_id, knowledge_point_name)
+                user_id, subject_id, knowledge_point_name,
+                kp_id=row["knowledge_point_id"])
         except Exception as e:      # 读取侧失败不影响既有字段
             logger.debug(f"读取侧掌握度视图计算失败: {e}")
             out["latest_view"] = {"latest_mastery_level": None,
                                   "error": str(e)[:120],
-                                  "basis": "每题最新一次有效作答（读取侧计算）"}
+                                  "basis": "独立作答锚点 + 每题最新一次有效复习"}
         return out
     finally:
         conn.close()
@@ -735,41 +1298,63 @@ def _row_to_mastery(row) -> Dict[str, Any]:
 
 
 def list_mastery(user_id: str, subject_id: str) -> List[Dict[str, Any]]:
-    """列出学科下所有知识点的掌握情况（个人统计的唯一数据来源）"""
+    """列出学科下所有知识点的掌握情况（个人统计的唯一数据来源）。
+
+    P1-5：latest 视图按请求批量计算——同一连接一次取出本学科全部已判分作答，
+    再按统一纯函数 build_latest_view_from_rows 分组计算；不再逐知识点新开连接。
+    """
     conn = _get_db()
     try:
         rows = conn.execute(
             "SELECT * FROM knowledge_mastery WHERE user_id=? AND subject_id=? "
             "ORDER BY updated_at DESC",
             (user_id, subject_id)).fetchall()
+        if not rows:
+            return []
         # 并列附带读取侧最新证据视图（Design C）：界面据此区分
-        # 「当前掌握（每题最新有效作答）」与「历史（用于复习与趋势）」。
-        # 逐点一次查询；失败不影响既有字段。
-        out = []
-        for r in rows:
-            item = _row_to_mastery(r)
+        # 「当前掌握（独立锚点 + 每题最新复习）」与「历史（用于复习与趋势）」。
+        try:
+            # mastery 在画像库、quiz_attempts 在学习闭环库：用 learning_data 的连接批量取作答
+            # （仍只开 1 次连接；不能拿画像库 conn 去查 quiz_attempts）。
+            from services import learning_data as _ld
+            lconn = _ld._get_db()
             try:
-                item["latest_view"] = compute_latest_evidence_mastery(
-                    user_id, subject_id, r["knowledge_point"])
-            except Exception as e:
-                logger.debug(f"读取侧掌握度视图计算失败: {e}")
-                item["latest_view"] = {"latest_mastery_level": None,
-                                       "basis": "每题最新一次有效作答（读取侧计算）"}
+                attempts = _query_subject_attempt_rows(lconn, user_id, subject_id)
+            finally:
+                lconn.close()
+            specs = [{"kp_id": r["knowledge_point_id"],
+                      "kp_name": r["knowledge_point"]} for r in rows]
+            views = compute_latest_evidence_mastery_batch(
+                user_id, subject_id, specs, rows=attempts)
+        except Exception as e:
+            logger.debug(f"批量读取侧掌握度视图计算失败: {e}")
+            views = [None] * len(rows)
+        out = []
+        for r, view in zip(rows, views):
+            item = _row_to_mastery(r)
+            if view is None:
+                view = {"latest_mastery_level": None,
+                        "basis": "独立作答锚点 + 每题最新一次有效复习"}
+            item["latest_view"] = view
             out.append(item)
         return out
     finally:
         conn.close()
 
 
-def summarize_mastery(user_id: str, subject_id: str) -> Dict[str, Any]:
+def summarize_mastery(user_id: str, subject_id: str, *,
+                     items: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """
     掌握度汇总（个人统计与课程整体统计保持一致的口径）。
 
     - pending: 待评估（无独立证据）
     - strong / medium / weak: 已有证据的分布
     - accuracy: 独立作答正确率（无证据时为 None）
+    - items: 调用方已用 list_mastery 取到的同一份列表时可直接传入，避免重复读库
+      （P1-5：学生反馈不再 summarize + list_mastery 各取一遍）。
     """
-    items = list_mastery(user_id, subject_id)
+    if items is None:
+        items = list_mastery(user_id, subject_id)
     strong = medium = weak = pending = 0
     ev = correct = wrong = 0
     behavior = 0
@@ -811,6 +1396,21 @@ def summarize_mastery(user_id: str, subject_id: str) -> Dict[str, Any]:
 
 __all__ = [
     "MASTERY_RULES",
+    "DISPLAY_UNASSESSED",
+    "DISPLAY_WEAK",
+    "DISPLAY_FORGETTING",
+    "DISPLAY_DEVELOPING",
+    "DISPLAY_MASTERED",
+    "DISPLAY_STATUS_LABELS",
+    "DISPLAY_STATUS_TO_STAGE",
+    "STAGE_TO_DISPLAY_STATUS",
+    "is_review_due",
+    "effective_learning_metrics",
+    "is_countable_mastery_attempt",
+    "latest_countable_attempts",
+    "build_latest_view_from_rows",
+    "compute_latest_evidence_mastery_batch",
+    "classify_learning_state",
     "rebuild_point_from_attempts",
     "CONSOLIDATION_UNVERIFIED",
     "CONSOLIDATION_CONSOLIDATED",
@@ -820,6 +1420,7 @@ __all__ = [
     "record_behavior",
     "record_evidence",
     "get_mastery",
+    "get_mastery_row_for_point",
     "list_mastery",
     "summarize_mastery",
 ]

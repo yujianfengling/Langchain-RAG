@@ -1431,7 +1431,7 @@ def create_live_pretest_record(
 
 def list_live_pretest_records(class_id: str, student_id: Optional[str] = None,
                               knowledge_point_id: Optional[str] = None,
-                              limit: int = 100) -> List[Dict[str, Any]]:
+                              limit: Optional[int] = 100) -> List[Dict[str, Any]]:
     conn = _get_db()
     try:
         q = "SELECT * FROM live_pretest_records WHERE class_id=?"
@@ -1440,8 +1440,12 @@ def list_live_pretest_records(class_id: str, student_id: Optional[str] = None,
             q += " AND student_id=?"; params.append(student_id)
         if knowledge_point_id:
             q += " AND knowledge_point_id=?"; params.append(knowledge_point_id)
-        q += " ORDER BY created_at DESC LIMIT ?"
-        params.append(max(1, min(int(limit or 100), 500)))
+        if limit is None:
+            # 显式传 None：返回该班/该生全部现场补测记录（用于聚合，不截断）
+            q += " ORDER BY created_at DESC"
+        else:
+            q += " ORDER BY created_at DESC LIMIT ?"
+            params.append(max(1, min(int(limit or 100), 500)))
         out = []
         for r in conn.execute(q, params).fetchall():
             d = dict(r)
@@ -1453,14 +1457,15 @@ def list_live_pretest_records(class_id: str, student_id: Optional[str] = None,
 
 
 def list_student_live_pretest_feedback(student_id: str, subject_id: Optional[str] = None,
-                                       limit: int = 20) -> List[Dict[str, Any]]:
+                                       limit: Optional[int] = 20) -> List[Dict[str, Any]]:
     """学生视角脱敏现场补测建议：仅暴露本人观察提示与后续建议，绝不混入正式成绩。"""
     if not student_id:
         return []
     conn = _get_db()
     try:
         q = """
-            SELECT r.id, c.title AS course_title, r.knowledge_point_name,
+            SELECT r.id, c.title AS course_title, r.knowledge_point_id,
+                   r.knowledge_point_name,
                    r.judge_kind, r.supports, r.follow_up, r.created_at
             FROM live_pretest_records r
             JOIN courses c ON c.id = r.course_id
@@ -1470,8 +1475,11 @@ def list_student_live_pretest_feedback(student_id: str, subject_id: Optional[str
         if subject_id:
             q += " AND c.subject_id = ?"
             params.append(subject_id)
-        q += " ORDER BY r.created_at DESC LIMIT ?"
-        params.append(max(1, min(int(limit or 20), 100)))
+        if limit is None:
+            q += " ORDER BY r.created_at DESC"
+        else:
+            q += " ORDER BY r.created_at DESC LIMIT ?"
+            params.append(max(1, min(int(limit or 20), 100)))
         out: List[Dict[str, Any]] = []
         for row in conn.execute(q, params).fetchall():
             d = dict(row)

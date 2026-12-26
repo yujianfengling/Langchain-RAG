@@ -1184,8 +1184,20 @@ async def class_analytics_graph(class_id: str, days: int = Query(default=30),
 @router.get("/teacher/classes/{class_id}/students/{student_id}/graph")
 async def class_student_graph(class_id: str, student_id: str,
                               user_id: str = Depends(require_current_user)):
-    """授权教师查看本班单个学生的认知知识图谱（叠加掌握度/BKT/FSRS/前置溯因，不含私聊）"""
-    from services import graph_bridge, teacher_grading, teaching_access as access, teaching_data as td
+    """授权教师查看本班单个学生的认知知识图谱（叠加掌握度/BKT/FSRS/前置溯因，不含私聊）
+
+    阶段一：使用该班该生**全部**现场补测记录聚合（累计，不按 100 条截断）：
+    保留 practice_counts_by_kp（按名称兼容），新增 practice_summary_by_kp（按知识点 ID）、
+    practice_counts_by_kp_id、practice_unlinked_count、practice_scope。
+    """
+    from services import (
+        graph_bridge,
+        learning_data,
+        learning_evidence,
+        teacher_grading,
+        teaching_access as access,
+        teaching_data as td,
+    )
 
     def _build():
         klass = access.require_class_teacher(user_id, class_id)
@@ -1193,19 +1205,38 @@ async def class_student_graph(class_id: str, student_id: str,
         course = td.get_course(klass["course_id"]) or {}
         subject_id = course.get("subject_id") or ""
         overlay = graph_bridge.build_student_graph_overlay(student_id, subject_id)
-        pretest_rows = td.list_live_pretest_records(class_id, student_id=student_id, limit=100)
-        practice_counts: dict = {}
-        for rec in pretest_rows:
-            kp_name = (rec.get("knowledge_point_name") or "").strip()
-            if kp_name:
-                practice_counts[kp_name] = practice_counts.get(kp_name, 0) + 1
+        # 全量现场补测记录（不截断）→ 按知识点 ID 聚合
+        pretest_rows = td.list_live_pretest_records(
+            class_id, student_id=student_id, limit=None)
+        kp_rows = learning_data.list_knowledge_points(subject_id) if subject_id else []
+        overlay.update(learning_evidence.aggregate_practice_records(pretest_rows, kp_rows))
         overlay["class_id"] = class_id
         overlay["student_id"] = student_id
-        overlay["practice_counts_by_kp"] = practice_counts
+        overlay["course_id"] = course.get("id") or klass.get("course_id")
         return overlay
 
     try:
         return SuccessResponse(data=await run_in_threadpool(_build), message="获取学生认知图谱成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.get("/teacher/classes/{class_id}/students/{student_id}/knowledge-points/{kp_id}/evidence")
+async def class_student_knowledge_point_evidence(
+    class_id: str,
+    student_id: str,
+    kp_id: str,
+    limit: int = Query(default=10),
+    user_id: str = Depends(require_current_user),
+):
+    """教师授权视角：按稳定知识点 ID 读取该学生完整证据（含参考步骤/评分点/现场补测）。"""
+    from services import learning_evidence
+    try:
+        data = await run_in_threadpool(
+            learning_evidence.get_teacher_knowledge_point_evidence,
+            user_id, class_id, student_id, kp_id, limit,
+        )
+        return SuccessResponse(data=data, message="获取学生知识点证据成功")
     except TeachingError as e:
         return _err(e)
 

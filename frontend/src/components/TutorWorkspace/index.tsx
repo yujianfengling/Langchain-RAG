@@ -5,7 +5,7 @@ import {
   Tag, Tooltip, Typography, message as antdMessage,
 } from 'antd';
 import {
-  ApiOutlined, AudioOutlined, BookOutlined, BulbOutlined, CheckCircleOutlined, CloseOutlined, DatabaseOutlined,
+  ApiOutlined, ArrowLeftOutlined, AudioOutlined, BookOutlined, BulbOutlined, CheckCircleOutlined, CloseOutlined, DatabaseOutlined,
   DownOutlined, FileTextOutlined, FormOutlined, HighlightOutlined, HistoryOutlined,
   MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, MoreOutlined,
   PartitionOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SendOutlined,
@@ -71,6 +71,54 @@ export interface TutorWorkspaceProps {
   initialAbility?: string;
   role?: 'student' | 'teacher';
   greeting?: string;
+  /** 从学情档案/图谱带 action 进入时的针对性练习状态机视图（loading/error/empty/exhausted/ready/review…） */
+  targetedPractice?: TargetedPracticeView | null;
+  /** 返回学情档案的站内地址；仅接受 /me 或 /student 路径，其余忽略 */
+  returnTo?: string | null;
+  /** 路线节点不可信/未找到等提示（如实呈现，不假装已定位） */
+  initialNotice?: string | null;
+}
+
+export type TargetedPracticeState = 'idle' | 'loading' | 'error' | 'empty' | 'exhausted' | 'ready' | 'review' | 'invalid_kp' | 'ambiguous_kp';
+
+export interface TargetedPracticeView {
+  state: TargetedPracticeState;
+  action: string | null;
+  actionLabel?: string | null;
+  kpName?: string | null;
+  kpId?: string | null;
+  mode: 'answerable' | 'review';
+  questions: PracticeQuestion[];
+  history: PracticeQuestion[];
+  counts: { total: number; answerable: number; history: number };
+  warnings: string[];
+  error?: string | null;
+  errorStatus?: number | null;
+  /** 仅用户显式点击“生成变式练习（AI）”时使用 */
+  generatePrompt: string;
+  onRetry: () => void;
+  onStartReview: () => void;
+  onBackAnswerable: () => void;
+}
+
+function toCorrectFlag(value: unknown): boolean | null {
+  if (value === true || value === 1 || value === '1' || value === 'true') return true;
+  if (value === false || value === 0 || value === '0' || value === 'false') return false;
+  return null;
+}
+
+/** returnTo 白名单：只允许站内 /me 或 /student 路径（防开放重定向）。 */
+function sanitizeReturnTo(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const url = new URL(raw, base);
+    if (url.origin !== base) return null;
+    if (url.pathname !== '/me' && url.pathname !== '/student') return null;
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return null;
+  }
 }
 
 interface ChatMessage {
@@ -123,6 +171,7 @@ const historyToMessages = (rows: any[]): ChatMessage[] => {
 
 const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   initialSubjectId, initialDocIds, initialNodeId, initialPrompt, initialAbility, role = 'student', greeting,
+  targetedPractice, returnTo, initialNotice,
 }) => {
   const ctx = useCourse();
   const navigate = useNavigate();
@@ -168,6 +217,16 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [nodeDetail, setNodeDetail] = useState<any>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const safeReturnTo = useMemo(() => sanitizeReturnTo(returnTo), [returnTo]);
+  const tp = targetedPractice || null;
+  const hasTargeted = Boolean(tp && tp.state !== 'idle');
+  const [targetedAnswered, setTargetedAnswered] = useState(0);
+  // 本轮作答回执：只有 answerPractice 成功返回才置位（区分 待判分 / 已判分）；未作答不得声称已记录。
+  const [answerReceipt, setAnswerReceipt] = useState<{ pending: boolean; verdict: 'correct' | 'wrong' | 'pending' } | null>(null);
+  // 新一轮练习（切到重练/返回可答题/重新查询）时，重置本页“已答计数”。
+  useEffect(() => {
+    setTargetedAnswered(0);
+  }, [tp?.state, tp?.mode, tp?.questions]);
   // 历史记录（2026-10-03）：后端一直有 /tutor/turns，但学生端此前没有任何入口，
   // 关掉页面就再也找不回之前的讲解。这里补上列表与回看。
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1003,6 +1062,9 @@ const includeNodeSources = useCallback(() => {
     } else if (action.type === 'prereq') {
       setAbility('explain');
       void send(`知识图谱显示我的前置概念「${action.label}」薄弱，请先帮我通俗讲清「${action.label}」，再给 1 道检查题。`, 'explain');
+    } else if (action.type === 'review') {
+      setAbility('practice');
+      void send(`我到了「${action.label}」的遗忘复测节点，请结合我的学情档案出 2 道针对性复测题，我作答后由系统判分。`, 'practice');
     } else {
       setAbility('explain');
       void send(`请结合课程资料和知识图谱关系，系统讲解「${action.label}」的核心概念、公式与易错点。`, 'explain');
@@ -1154,6 +1216,60 @@ const includeNodeSources = useCallback(() => {
   const allSelected = selectedDocs.length === 0;
 
   const isCurrentCourseSubj = ctx.isCourseSubject(subjectId);
+
+  // ==================== 针对性练习状态机 + 作答回执（P1-3 / P1-4） ====================
+  /** 只有 /tutor/practice/answer 成功返回才调用：据此显示“已记录”，并区分待判分/已判分。 */
+  const recordAnswerReceipt = (data: any, countTargeted = false) => {
+    const attempt = data?.attempt || data || {};
+    const ok = toCorrectFlag(attempt.is_correct);
+    const gs = String(attempt.grade_status || '');
+    const pending = ok == null || gs === 'pending_self_eval' || gs === 'pending_grade' || attempt.result_status === 'pending_grade';
+    setAnswerReceipt({ pending, verdict: pending ? 'pending' : (ok ? 'correct' : 'wrong') });
+    if (countTargeted) setTargetedAnswered((n) => n + 1);
+    if (currentNode) void loadNode(subjectId, currentNode);
+    void loadMap(subjectId);
+  };
+
+  const generateTargetedAi = () => {
+    if (!tp) return;
+    // 仅用户显式点击时才会发起 /api/tutor/stream；查询失败/空库/题耗尽绝不自动触发。
+    setAbility('practice');
+    void send(tp.generatePrompt, 'practice');
+  };
+
+  const renderTargetedHistory = (items: PracticeQuestion[], label = '历史作答（只读）') => {
+    if (!items.length) return null;
+    return (
+      <div className="tutor-targeted-history" data-testid="targeted-history">
+        <div className="tutor-targeted-subtitle">{label} · {items.length} 题（仅回看，不再提交）</div>
+        {items.map((q) => {
+          const a: any = (q as any).latest_attempt || q.attempt || {};
+          const ok = toCorrectFlag(a.is_correct);
+          return (
+            <div key={q.id} className="tutor-history-item" data-testid="targeted-history-item" data-question-id={q.id}>
+              <div className="tutor-history-stem">{q.question}</div>
+              <div className="tutor-history-meta">
+                <Tag color={ok === true ? 'success' : ok === false ? 'warning' : 'default'} style={{ marginInlineEnd: 0 }}>
+                  {ok === true ? '答对' : ok === false ? '答错' : '待判分'}
+                </Tag>
+                <span>我的作答：{a.user_answer_text || a.user_answer || '（未作答）'}</span>
+                {a.created_at && <span>{String(a.created_at).replace('T', ' ').slice(0, 16)}</span>}
+                {a.attempt_kind === 'review' && <Tag style={{ marginInlineEnd: 0 }}>复测</Tag>}
+                {a.attempt_kind === 'after_reveal' && <Tag color="orange" style={{ marginInlineEnd: 0 }}>看答案后重练</Tag>}
+                {a.error_label && <Tag color="orange" style={{ marginInlineEnd: 0 }}>{a.error_label}</Tag>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const allTargetedAnswered = Boolean(
+    tp && tp.state === 'ready' && tp.questions.length > 0
+    && targetedAnswered >= tp.questions.length
+    && tp.counts.answerable <= tp.questions.length,
+  );
 
   const leftPanel = (
     <div className="tutor-left">
@@ -1362,7 +1478,7 @@ const includeNodeSources = useCallback(() => {
         </aside>
       )}
 
-      <main className={'tutor-main' + (messages.length === 0 ? ' is-empty' : '')}>
+      <main className={'tutor-main' + (messages.length === 0 && !hasTargeted ? ' is-empty' : '')}>
         <div className="tutor-main-head">
           <div className="tutor-main-title">
             <div className="tutor-main-title-main">AI 伴学</div>
@@ -1437,6 +1553,188 @@ const includeNodeSources = useCallback(() => {
           stickToBottomRef.current = near;
           setAtBottom(near);
         }}>
+          {safeReturnTo && (
+            <div
+              className="tutor-return-bar"
+              data-testid="tutor-return-bar"
+              data-record-status={answerReceipt ? (answerReceipt.pending ? 'pending' : 'graded') : 'idle'}
+            >
+              <Button icon={<ArrowLeftOutlined />} data-testid="tutor-return-profile" onClick={() => navigate(safeReturnTo)}>
+                返回学情档案
+              </Button>
+              <span className="tutor-return-status" data-testid="tutor-return-record-status">
+                {!answerReceipt
+                  ? '尚未提交本轮作答；未提交内容不会记入学习证据'
+                  : answerReceipt.pending
+                    ? '本次作答已记录，待判分；返回后可查看最新状态'
+                    : `本次作答已记录（已判分：${answerReceipt.verdict === 'correct' ? '答对' : '答错'}）；返回后可查看更新后的证据`}
+              </span>
+              {answerReceipt && (
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<ArrowLeftOutlined />}
+                  data-testid="tutor-return-profile-after"
+                  onClick={() => navigate(safeReturnTo)}
+                >
+                  返回查看更新
+                </Button>
+              )}
+            </div>
+          )}
+          {initialNotice && (
+            <Alert type="info" showIcon message="学习路线提示" description={initialNotice} style={{ marginBottom: 10 }} data-testid="tutor-route-notice" />
+          )}
+          {tp && tp.state === 'loading' && (
+            <div className="tutor-targeted" data-testid="targeted-loading" data-action={tp.action || ''} data-kp={tp.kpName || ''}>
+              <div className="tutor-targeted-state">
+                <Spin size="small" />
+                <span>正在读取「{tp.kpName || '该知识点'}」的题目…</span>
+              </div>
+            </div>
+          )}
+          {tp && hasTargeted && tp.state !== 'loading' && (
+            <div
+              className="tutor-targeted"
+              data-testid="targeted-practice"
+              data-state={tp.state}
+              data-action={tp.action || ''}
+              data-kp={tp.kpName || ''}
+              data-kp-id={tp.kpId || ''}
+              data-mode={tp.mode}
+            >
+              <div className="tutor-targeted-head">
+                <Space size={6} wrap>
+                  <Tag color="geekblue" style={{ margin: 0 }}>针对性练习</Tag>
+                  {tp.actionLabel && <Tag color="blue" style={{ margin: 0 }}>{tp.actionLabel}</Tag>}
+                  {tp.kpName && <Text strong>「{tp.kpName}」</Text>}
+                  {tp.state === 'ready' && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      优先显示可答题；已做过的题在下方单列（只读）
+                    </Text>
+                  )}
+                </Space>
+              </div>
+              {(tp.state === 'ready' || tp.state === 'exhausted' || tp.state === 'review' || tp.state === 'empty') && (
+                <div className="tutor-targeted-counts" data-testid="targeted-counts">
+                  可答 {Math.max(0, tp.counts.answerable)} · 历史 {Math.max(0, tp.counts.history)} · 共 {Math.max(0, tp.counts.total)}
+                </div>
+              )}
+              {tp.state === 'error' && (
+                <Alert
+                  data-testid="targeted-error"
+                  type="error"
+                  showIcon
+                  message="题目查询失败"
+                  description={`${tp.error || '题目服务暂时不可用'}。查询失败不等于没有题目，也不会自动调用 AI 生成；请重试。`}
+                  action={<Button size="small" type="primary" data-testid="targeted-retry" onClick={tp.onRetry}>重试</Button>}
+                />
+              )}
+              {tp.state === 'invalid_kp' && (
+                <Alert
+                  data-testid="targeted-invalid-kp"
+                  type="warning"
+                  showIcon
+                  message="链接中的知识点已失效"
+                  description="该知识点不存在或不属于当前学科；不会按名称改取其他知识点的题。请返回学情档案重新选择知识点。"
+                />
+              )}
+              {tp.state === 'ambiguous_kp' && (
+                <Alert
+                  data-testid="targeted-ambiguous-kp"
+                  type="warning"
+                  showIcon
+                  message="旧链接缺少知识点 ID，且名称不能唯一匹配"
+                  description={`${tp.warnings?.length ? tp.warnings.join(' ') : '请从学情档案重新进入，系统会带上准确的知识点 ID。'} 为避免取错题，本次不加载任何题目，也不会自动调用 AI。`}
+                />
+              )}
+              {tp.state === 'empty' && (
+                <div className="tutor-targeted-state-block" data-testid="targeted-empty">
+                  <div className="tutor-targeted-title">该知识点暂无可用题目</div>
+                  <div className="tutor-targeted-desc">
+                    题库里还没有「{tp.kpName || '该知识点'}」的题；系统不会自动调用 AI。你可以明确选择生成一份变式练习，或返回学情档案。
+                  </div>
+                  <Space size={8} wrap>
+                    <Button type="primary" data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
+                      生成变式练习（AI）
+                    </Button>
+                  </Space>
+                </div>
+              )}
+              {tp.state === 'exhausted' && (
+                <div className="tutor-targeted-state-block" data-testid="targeted-exhausted">
+                  <div className="tutor-targeted-title">「{tp.kpName || '该知识点'}」的题目已全部作答</div>
+                  <div className="tutor-targeted-desc">
+                    没有未作答的新题了。你可以重练已做过的题（按复测记录，不冒充独立首次作答），或让 AI 生成新的变式练习；系统不会自动调用 AI。
+                  </div>
+                  <Space size={8} wrap>
+                    <Button type="primary" data-testid="targeted-review-start" onClick={tp.onStartReview}>
+                      重练已做过的题
+                    </Button>
+                    <Button data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
+                      生成变式练习（AI）
+                    </Button>
+                  </Space>
+                </div>
+              )}
+              {tp.state === 'ready' && (
+                <div data-testid="targeted-ready">
+                  <PracticeCard
+                    questions={tp.questions}
+                    subjectId={subjectId}
+                    nodeId={currentNode || null}
+                    onAnswered={(data) => recordAnswerReceipt(data, true)}
+                    onAskExplain={() => startNodeActivity('learn')}
+                    onPracticeMore={() => startNodeActivity('practice')}
+                    onFixPrereq={(concept) => {
+                      setAbility('explain');
+                      void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
+                    }}
+                  />
+                  {allTargetedAnswered && (
+                    <div className="tutor-targeted-state-block" data-testid="targeted-all-done">
+                      <div className="tutor-targeted-title">本页可答题已全部作答</div>
+                      <div className="tutor-targeted-desc">可以重练已做过的题（按复测记录，不冒充独立首次作答），或让 AI 生成新的变式练习；系统不会自动调用 AI。</div>
+                      <Space size={8} wrap>
+                        <Button type="primary" data-testid="targeted-review-start" onClick={tp.onStartReview}>
+                          重练已做过的题
+                        </Button>
+                        <Button data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
+                          生成变式练习（AI）
+                        </Button>
+                      </Space>
+                    </div>
+                  )}
+                </div>
+              )}
+              {tp.state === 'review' && (
+                <div data-testid="targeted-review-ready">
+                  <div className="tutor-targeted-review-note" data-testid="targeted-review-note">
+                    重练模式：本次提交由服务端标记为复测 / 查看答案后的重练，不计为独立首次证据；完成后返回档案可查看更新。
+                  </div>
+                  <PracticeCard
+                    questions={tp.questions}
+                    subjectId={subjectId}
+                    nodeId={currentNode || null}
+                    reviewMode
+                    onAnswered={(data) => recordAnswerReceipt(data, false)}
+                    onAskExplain={() => startNodeActivity('learn')}
+                    onPracticeMore={() => startNodeActivity('practice')}
+                    onFixPrereq={(concept) => {
+                      setAbility('explain');
+                      void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
+                    }}
+                  />
+                  <div className="tutor-targeted-review-actions">
+                    <Button size="small" data-testid="targeted-back-answerable" onClick={tp.onBackAnswerable}>
+                      查看可答题
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {tp.state !== 'review' && renderTargetedHistory(tp.history, tp.state === 'exhausted' ? '历史作答（只读）' : '已做过的题（只读）')}
+            </div>
+          )}
           {lastPosition?.knowledge_point && nodeDetail?.label !== lastPosition.knowledge_point && (
             <div style={{ marginBottom: 8 }}>
               <Button size="small" type="primary" ghost onClick={continueLast}>
@@ -1452,7 +1750,7 @@ const includeNodeSources = useCallback(() => {
                    style={{ marginBottom: 12 }} />
           )}
           <AnimatePresence initial={false}>
-            {messages.length === 0 && (
+            {messages.length === 0 && !hasTargeted && (
               <motion.div className="tutor-welcome"
                           initial={reduceMotion ? { opacity: 1 } : { opacity: 0, y: 6 }}
                           animate={{ opacity: 1, y: 0 }}
@@ -1618,10 +1916,7 @@ const includeNodeSources = useCallback(() => {
                     <PracticeCard questions={msg.payload.quiz as PracticeQuestion[]}
                                   subjectId={subjectId} nodeId={currentNode || null}
                                   adaptation={msg.payload?.profile_adaptation || null}
-                                  onAnswered={() => {
-                                    loadNode(subjectId, currentNode);
-                                    loadMap(subjectId);
-                                  }}
+                                  onAnswered={(data) => recordAnswerReceipt(data, false)}
                                   onAskExplain={() => startNodeActivity('learn')}
                                   onPracticeMore={() => startNodeActivity('practice')}
                                   onFixPrereq={(concept) => {

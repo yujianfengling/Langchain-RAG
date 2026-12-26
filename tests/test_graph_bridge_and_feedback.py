@@ -90,20 +90,30 @@ class TestGraphBridgeAndFeedback(unittest.TestCase):
             self.graph_path.unlink()
 
     def test_alignment_and_prerequisite_root_cause(self):
-        # 欧拉公式薄弱，且前置「柔度」薄弱 → 应识别 prerequisite_gap
+        # P1-2a：先修诊断只接受图谱/路线节点名的严格同名（exact/normalized）；
+        # 旧名「欧拉公式应用」只是「欧拉公式」的 contained 弱候选，不得据此自动先修。
         metrics_gap = {
-            "欧拉公式应用": {"mastery_level": 0.35, "evidence_count": 2, "wrong_count": 2},
-            "柔度计算": {"mastery_level": 0.33, "evidence_count": 2, "wrong_count": 2},
+            "欧拉公式": {"mastery_level": 0.35, "evidence_count": 2, "wrong_count": 2},
+            "柔度": {"mastery_level": 0.33, "evidence_count": 2, "wrong_count": 2},
             "惯性矩": {"mastery_level": 0.85, "evidence_count": 3, "wrong_count": 0},
         }
-        diag = graph_bridge.diagnose_prerequisites(
+        diag_contained = graph_bridge.diagnose_prerequisites(
             "欧拉公式应用", metrics_gap, subject_id=self.subject_id, mode="student",
+        )
+        self.assertFalse(diag_contained["has_graph_links"])
+        self.assertEqual(diag_contained["root_cause_type"], "no_graph_link")
+        self.assertEqual(diag_contained["weak_prerequisites"], [])
+
+        # 严格同名时，欧拉公式薄弱且前置「柔度」薄弱 → 应识别 prerequisite_gap
+        diag = graph_bridge.diagnose_prerequisites(
+            "欧拉公式", metrics_gap, subject_id=self.subject_id, mode="student",
         )
         self.assertTrue(diag["has_graph_links"])
         self.assertEqual(diag["root_cause_type"], "prerequisite_gap")
         weak_names = [p["concept"] for p in diag["weak_prerequisites"]]
         self.assertIn("柔度", weak_names)
         self.assertIn("柔度", diag["summary"])
+        self.assertEqual(weak_names, ["柔度"])
 
         # 前置均稳固 → 归因为 application_or_error
         metrics_solid = {

@@ -246,16 +246,17 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
         hist_wrong = bd.get("independent_wrong", 0)
         hist_correct = bd.get("independent_correct", 0)
         hist_sample = hist_wrong + hist_correct
-        # 当前掌握口径与学生面板一致：每题最新一次有效作答（Design C）。
+        # 当前掌握口径与学生面板一致：独立锚点与每题最新有效复习（Design C）。
         # 2026-10-05 修复：此前这里读累计 mastery_level，出现"学生刚答错、面板已降到
         # 低分，Agent/讲解却仍按累计高分走"的口径分裂；没有最新证据时回退累计并标注 basis。
         latest_mastery = latest.get("latest_mastery_level")
         latest_wrong = latest.get("latest_independent_wrong")
         latest_correct = latest.get("latest_independent_correct")
         latest_sample = latest.get("latest_evidence_count")
+        has_latest = "latest_mastery_level" in latest
         wrong = latest_wrong if latest_wrong is not None else hist_wrong
         correct = latest_correct if latest_correct is not None else hist_correct
-        sample = latest_sample if latest_sample else hist_sample
+        sample = latest_sample if latest_sample is not None else hist_sample
         # 是否"跨天间隔复现"（而不是同一段时间内连续答对）。
         # 长期掌握只认跨天复现；密集答对（fast path）不能被说成"已通过间隔复现"。
         from services import mastery_service
@@ -265,10 +266,9 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
         signals = {
             "knowledge_point": point.get("knowledge_point"),
             "knowledge_point_id": point.get("knowledge_point_id"),
-            # 当前（每题最新有效作答，与学生面板一致）
-            "mastery_level": (latest_mastery if latest_mastery is not None
-                              else point.get("mastery_level")),
-            "mastery_basis": "每题最新一次有效作答（与学生面板一致）",
+            # 当前（独立锚点与每题最新复习，与学生面板一致）
+            "mastery_level": latest_mastery if has_latest else point.get("mastery_level"),
+            "mastery_basis": "独立锚点与每题最新有效复习（与学生面板一致）",
             "latest_mastery_level": latest_mastery,
             "latest_independent_correct": correct,
             "latest_independent_wrong": wrong,
@@ -286,7 +286,8 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
             "consolidated": point.get("consolidated"),
             "correct_span_days": span_days,
             "spaced_review": spaced_review,
-            "review_wrong": bd.get("review_wrong", 0),
+            "review_wrong": (latest.get("latest_review_wrong") if has_latest
+                             else bd.get("review_wrong", 0)) or 0,
         }
 
     kp_id = (point or {}).get("knowledge_point_id")
@@ -299,7 +300,7 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
     task = _current_task(user_id, subject_id, kp_id)
     signals["task"] = task
 
-    # ---- 4) 判定教学策略（可解释，口径 = 每题最新有效作答） ----
+    # ---- 4) 判定教学策略（可解释，口径 = 独立锚点与每题最新复习） ----
     sample = signals.get("sample_size") or 0
     wrong = signals.get("independent_wrong") or 0
     correct = signals.get("independent_correct") or 0
@@ -307,6 +308,7 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
     hist_correct = signals.get("history_independent_correct") or 0
     hist_wrong = signals.get("history_independent_wrong") or 0
     hist_sample = signals.get("history_sample_size") or 0
+    review_wrong = signals.get("review_wrong") or 0
 
     mode = MODE_STANDARD
     # 判据放在"当前口径"上：刚发生独立答错就进入基础优先（小步练习），
@@ -314,27 +316,28 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
     if sample == 0:
         result["reasons"].append(
             "该知识点尚无作答证据 → 使用常规教学，不预设学生水平")
-    elif wrong >= FOUNDATION_MIN_WRONG and (mastery is None or mastery < ADVANCED_MASTERY):
+    elif ((wrong >= FOUNDATION_MIN_WRONG or review_wrong > 0)
+          and (mastery is None or mastery < ADVANCED_MASTERY)):
         mode = MODE_FOUNDATION
         result["reasons"].append(
-            f"按每题最新有效作答：最近有 {wrong} 次独立答错、{correct} 次独立答对"
+            f"按独立锚点与每题最新复习：独立答错 {wrong} 次、复习答错 {review_wrong} 次、独立答对 {correct} 次"
             f"（历史累计对 {hist_correct}/错 {hist_wrong}）→ 以基础讲解与小步练习为主")
-    elif (sample >= ADVANCED_MIN_SAMPLE and mastery is not None
+    elif (review_wrong == 0 and sample >= ADVANCED_MIN_SAMPLE and mastery is not None
           and mastery >= ADVANCED_MASTERY and signals.get("consolidated")
           and signals.get("spaced_review")):
         mode = MODE_ADVANCED
         result["reasons"].append(
             f"该知识点当前掌握估计 {round(mastery * 100)}% 且已跨天间隔复现"
-            f"（每题最新有效作答 {sample} 次）→ 可进入综合练习与迁移应用")
+            f"（独立锚点与每题最新复习 {sample} 次）→ 可进入综合练习与迁移应用")
     elif (signals.get("consolidated") and mastery is not None
           and mastery >= ADVANCED_MASTERY):
         # 密集答对（同一段时间内）不足以判定长期掌握，保持常规教学并如实说明
         result["reasons"].append(
-            f"已连续答对（每题最新有效作答 {sample} 次，掌握估计 "
+            f"已连续答对（独立锚点与每题最新复习 {sample} 次，掌握估计 "
             f"{round(mastery * 100)}%），但尚未跨天间隔复现 → 仍按常规讲解，暂不认定为长期掌握")
     elif mastery is not None:
         result["reasons"].append(
-            f"按每题最新有效作答：当前掌握估计 {round(mastery * 100)}%"
+            f"按独立锚点与每题最新复习：当前掌握估计 {round(mastery * 100)}%"
             f"（独立作答 {sample} 次，尚未间隔复现）→ 常规讲解 + 针对性练习")
     result["teaching_mode"] = mode
 
@@ -425,7 +428,7 @@ def build_teaching_context(user_id: Optional[str], subject_id: Optional[str],
 
     if sample > 0:
         ev = (f"- 相关知识点：{signals.get('knowledge_point')}；"
-              f"每题最新有效作答 {sample} 次（对 {correct} / 错 {wrong}）")
+              f"独立锚点与每题最新复习 {sample} 次（对 {correct} / 错 {wrong}）")
         if mastery is not None:
             ev += f"；当前掌握估计 {round(mastery * 100)}%（暂估，非结论）"
             ev += ("；已跨天间隔复现"

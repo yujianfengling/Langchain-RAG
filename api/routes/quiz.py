@@ -201,15 +201,44 @@ async def list_attempts(subject_id: Optional[str] = None,
 
 
 @router.get("/quiz/questions")
-async def list_questions(subject_id: str, knowledge_point: str, limit: int = 20,
+async def list_questions(subject_id: str,
+                         knowledge_point: Optional[str] = None,
+                         kp_id: Optional[str] = None,
+                         practice: int = 0,
+                         view: Optional[str] = None,
+                         limit: int = 20,
                          user_id: str = Depends(require_current_user)):
     """
-    列出某知识点下的题目（含该用户最近一次作答，若有）。
+    列出某知识点下的题目。
+
+    旧调用（只带 subject_id + knowledge_point，不带新参数）保持旧响应
+    ``{"questions": [...]}``，并继续走 ``list_questions_for_point``。
+    新调用（``practice=1`` 或带 ``kp_id`` / ``view``）走练习选题扩展
+    ``list_practice_questions``，返回 ``mode/state/kp/requested/questions/
+    history_questions/counts/warnings``。
 
     学生点知识地图里的知识点时，用它把"以前出过的题"重新摆出来。
     **不下发标准答案**，答案仍只在提交作答或显式查看时给出。
     """
     await require_subject_read(subject_id, user_id)
+    kp_id_clean = (kp_id or "").strip() or None
+    kp_name_clean = (knowledge_point or "").strip() or None
+    view_clean = (view or "").strip() or None
+    if practice == 1 or kp_id_clean is not None or view_clean is not None:
+        try:
+            data = await run_in_threadpool(
+                quiz_service.list_practice_questions,
+                subject_id, user_id, kp_name_clean, kp_id_clean,
+                view_clean or "answerable", limit,
+            )
+        except QuizServiceError as e:
+            return _quiz_error(e)
+        return SuccessResponse(data=data, message="获取题目成功")
+    if not kp_name_clean:
+        return JSONResponse(status_code=400, content={
+            "success": False, "data": None,
+            "message": "缺少 knowledge_point 或 kp_id",
+            "error_type": "invalid_request"})
     data = await run_in_threadpool(quiz_service.list_questions_for_point,
                                    subject_id, knowledge_point, user_id, limit)
     return SuccessResponse(data={"questions": data}, message="获取题目成功")

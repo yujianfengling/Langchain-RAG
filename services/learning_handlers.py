@@ -55,7 +55,8 @@ def _handle_quiz_attempt_review(ctx: dict) -> None:
     - 答错 → 生成/复用复习任务（同知识点合并）
     - 真实答对（independent/review）→ 关闭待办复习
       未通过间隔复现的知识点再安排延后复测（一次答对 ≠ 长期掌握）
-    - after_reveal（看过答案后作答）→ 不关闭待办
+    - after_reveal（看过答案后作答）→ **完全无复习副作用**：不新建/合并/关闭待办，
+      不改 due/source/merged_count（P1-1 返工边界：只留历史）
     """
     p = ctx.get("payload") or {}
     user_id = ctx.get("user_id")
@@ -65,6 +66,11 @@ def _handle_quiz_attempt_review(ctx: dict) -> None:
     is_correct = bool(p.get("is_correct"))
     attempt_kind = p.get("attempt_kind") or "independent"
     attempt_id = p.get("attempt_id")
+    if attempt_kind == "after_reveal":
+        # 看过答案后的作答只进入 attempts 历史，不是可复习证据：
+        # 不新建/合并/关闭复习待办，也不改 due_date / merged_count / source_attempt_id。
+        logger.info(f"after_reveal 只留历史，不产生复习联动: user={user_id}, kp={kp_name}")
+        return
     if not (user_id and subject_id and kp_name and kp_id) or is_pending(kp_name):
         # 归属待确认：不生成/关闭复习（避免污染某个知识点）
         logger.info(f"题目归属待确认或字段不足，跳过复习联动: {p.get('question_id')}")
@@ -153,6 +159,11 @@ def _handle_quiz_attempt_memory(ctx: dict) -> None:
     kp_id = p.get("knowledge_point_id")
     is_correct = bool(p.get("is_correct"))
     attempt_kind = p.get("attempt_kind") or "independent"
+    if attempt_kind == "after_reveal":
+        # P1-1 边界：after_reveal 只留历史，不写新 weak 推断、也不撤销既有推断
+        # （不能把「看过答案后答对」当成独立答对来 revise_inference_after_evidence）。
+        logger.info(f"after_reveal 只留历史，不写/撤学习记忆推断: user={user_id}, kp={kp_name}")
+        return
     if not (user_id and subject_id and kp_name) or is_pending(kp_name):
         # 归属待确认：不写入"需要加强"推断，避免把不明归属的错题算到某知识点
         return

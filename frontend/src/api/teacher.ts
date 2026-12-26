@@ -1,6 +1,11 @@
 import apiClient from './axios';
 import { dedupRequest } from '../utils/dedup';
 import { ApiResponse } from '../types';
+import type {
+  KnowledgeLearningState,
+  KnowledgeMatchCandidate,
+  KnowledgePointEvidence,
+} from './student';
 
 /**
  * 教师端接口封装（2026-09-26）
@@ -940,6 +945,16 @@ export interface StudentProfileDetail {
     pending_count: number;
     status: string;
     first_attempt_id?: string | null;
+    display_status?: string | null;
+    display_status_label?: string | null;
+    status_reason?: string | null;
+    learning_state?: KnowledgeLearningState | null;
+    graph_node_id?: string | null;
+    graph_node_label?: string | null;
+    match_status?: string | null;
+    graph_match_candidates?: KnowledgeMatchCandidate[];
+    map_node_id?: string | null;
+    map_match_status?: string | null;
   }[];
   findings: {
     attempt_id: string;
@@ -968,6 +983,11 @@ export interface StudentProfileDetail {
   next_actions: string[];
   practice_records: LivePretestRecord[];
   sources?: string[];
+  statistics_scope?: {
+    formal_assignment?: { assignment_id?: string | null; days?: number; label?: string };
+    mastery?: { scope?: string; label?: string; note?: string; assignment_independent?: boolean };
+    note?: string;
+  };
 }
 
 export const getStudentProfile = async (
@@ -1286,6 +1306,36 @@ export interface TeacherStudentGraphOverlay {
   root_causes?: any[];
   recommended_chain?: any[];
   practice_counts_by_kp?: Record<string, number>;
+  practice_summary_by_kp?: Record<string, TeacherPracticeSummary>;
+  practice_counts_by_kp_id?: Record<string, number>;
+  practice_unlinked_count?: number;
+  practice_scope?: {
+    basis?: string;
+    total_records?: number;
+    limited?: boolean;
+    note?: string;
+  };
+}
+
+export interface TeacherPracticeSummary {
+  knowledge_point_id?: string | null;
+  knowledge_point_name?: string | null;
+  count: number;
+  latest_at?: string | null;
+  latest_judge_kind?: string | null;
+  latest_judge_label?: string | null;
+  latest_supports?: string | null;
+  latest_follow_up?: string | null;
+  latest_record_id?: string | null;
+}
+
+export interface TeacherKnowledgePointEvidence extends KnowledgePointEvidence {
+  class_id: string;
+  course_id: string;
+  student_id: string;
+  practice_records: LivePretestRecord[];
+  practice_summary: TeacherPracticeSummary;
+  teaching_suggestion?: string | null;
 }
 
 export const getTeacherStudentGraph = async (
@@ -1293,6 +1343,18 @@ export const getTeacherStudentGraph = async (
   studentId: string,
 ): Promise<ApiResponse<TeacherStudentGraphOverlay>> =>
   apiClient.get(`/teacher/classes/${encodeURIComponent(classId)}/students/${encodeURIComponent(studentId)}/graph`);
+
+/** 教师授权视角：按稳定知识点 ID 读取该学生完整证据（原答卷/错误步骤/改判/补测）。 */
+export const getTeacherStudentKnowledgePointEvidence = async (
+  classId: string,
+  studentId: string,
+  knowledgePointId: string,
+  limit = 10,
+): Promise<ApiResponse<TeacherKnowledgePointEvidence>> =>
+  apiClient.get(
+    `/teacher/classes/${encodeURIComponent(classId)}/students/${encodeURIComponent(studentId)}/knowledge-points/${encodeURIComponent(knowledgePointId)}/evidence`,
+    { params: { limit } },
+  );
 
 export interface KnowledgePointDetail {
   class_id: string;

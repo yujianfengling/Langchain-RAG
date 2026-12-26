@@ -161,7 +161,7 @@ export interface ReviewTask {
 
 /**
  * 读取侧「最新有效作答」视图（Design C）：
- * 当前掌握 = 每题**最新一次有效作答**；历史错误另计，用于复习与趋势。
+ * 当前掌握 = 独立作答锚点 + 每题最新一次有效复习；历史错误另计，用于复习与趋势。
  * 与 `mastery_level`（累计证据口径）并列下发，界面必须分别标注，不能混用。
  */
 export interface MasteryLatestView {
@@ -313,6 +313,141 @@ export interface PrerequisiteDiagnosis {
   summary: string | null;
 }
 
+export type LearningDisplayStatus = 'unassessed' | 'weak' | 'forgetting' | 'developing' | 'mastered';
+
+/** 知识点 → 图谱/学习路线的映射等级。ambiguous 必须让用户选择，不能静默取第一个。 */
+export interface KnowledgeMatchCandidate {
+  graph_node_id?: string | null;
+  graph_node_label?: string;
+  map_node_id?: string | null;
+  label?: string;
+  match_status?: string;
+  score?: number;
+}
+
+export interface RecommendedLearningAction {
+  type: 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan' | string;
+  label: string;
+  concept: string;
+  reason: string;
+  knowledge_point_id?: string | null;
+  graph_node_id?: string | null;
+  map_node_id?: string | null;
+  match_status?: string | null;
+}
+
+/** 学生/教师证据详情中的一条真实作答；学生响应不含标准答案与内部身份字段。 */
+export interface KnowledgeEvidenceAttempt {
+  attempt_id: string;
+  question_id: string;
+  stem: string;
+  question_type?: string | null;
+  knowledge_point_id?: string | null;
+  knowledge_point_name?: string | null;
+  created_at: string;
+  attempt_no?: number | null;
+  attempt_kind?: string | null;
+  user_answer?: string | null;
+  user_answer_text?: string | null;
+  is_correct: boolean | null;
+  grade_status?: string | null;
+  result_status?: string | null;
+  score?: number | null;
+  full_score?: number | null;
+  teacher_regraded?: boolean;
+  original_is_correct?: boolean | null;
+  teacher_is_correct?: boolean | null;
+  teacher_reason?: string | null;
+  teacher_graded_at?: string | null;
+  ai_feedback?: string | null;
+  student_steps?: string[] | null;
+  error_code?: string | null;
+  error_label?: string | null;
+  error_note?: string | null;
+  counted_in_mastery?: boolean;
+  latest_effective?: boolean;
+  /** 仅教师证据接口下发（沿用教师查看原答卷权限）。 */
+  correct_option_id?: string | null;
+  correct_option_text?: string | null;
+  reference_answer?: string | null;
+  reference_steps?: string[] | null;
+  scoring_points?: { id?: string; label?: string; full_score?: number; earned_score?: number; ok?: boolean }[] | null;
+}
+
+export interface KnowledgePointLink {
+  knowledge_point_id: string;
+  knowledge_point: string;
+  mastery_level: number | null;
+  evidence_count: number;
+  correct_count: number;
+  wrong_count: number;
+  mistake_count: number;
+  display_status: LearningDisplayStatus | string;
+  display_status_label: string;
+  status_reason?: string;
+  match_status?: string;
+  is_unassessed: boolean;
+}
+
+export interface KnowledgeLearningState {
+  display_status: LearningDisplayStatus | string;
+  display_status_label: string;
+  status_reason: string;
+  long_term_confirmed?: boolean;
+  mastery_level: number | null;
+  evidence_count: number;
+  correct_count: number;
+  wrong_count: number;
+  mistake_count: number;
+  consolidated?: boolean;
+  spaced_review?: boolean;
+  first_correct_at?: string | null;
+  last_correct_at?: string | null;
+  last_evidence_at?: string | null;
+  bkt_p_known?: number | null;
+  bkt_confidence?: number | null;
+  retrievability?: number | null;
+  due_date?: string | null;
+  overdue?: boolean;
+  lapses?: number;
+  knowledge_point_links?: KnowledgePointLink[];
+  unassessed_children_count?: number;
+  has_unassessed_children?: boolean;
+  evidence_scope?: string;
+}
+
+export interface KnowledgePointEvidence {
+  subject_id: string;
+  knowledge_point: { id: string; name: string };
+  mapping: {
+    graph_node_id?: string | null;
+    graph_node_label?: string | null;
+    match_status?: string | null;
+    needs_confirmation?: boolean;
+    graph_match_candidates?: KnowledgeMatchCandidate[];
+    map_node_id?: string | null;
+    map_match_status?: string | null;
+    map_needs_confirmation?: boolean;
+    map_match_candidates?: KnowledgeMatchCandidate[];
+  };
+  learning_state: KnowledgeLearningState;
+  recommended_action?: RecommendedLearningAction | null;
+  prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
+  attempts: KnowledgeEvidenceAttempt[];
+  attempts_total: number;
+  wrong_questions: {
+    question_id: string;
+    stem: string;
+    error_code?: string | null;
+    error_label?: string | null;
+    error_note?: string | null;
+    last_attempt_at?: string | null;
+  }[];
+  practice_feedback?: PracticePretestFeedbackItem[];
+  statistics_scope?: Record<string, unknown>;
+  sources?: string[];
+}
+
 export interface StudentFeedbackPoint {
   knowledge_point_id?: string | null;
   knowledge_point: string;
@@ -330,6 +465,26 @@ export interface StudentFeedbackPoint {
   due_date: string | null;
   lapses: number;
   prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
+  display_status?: LearningDisplayStatus | string;
+  display_status_label?: string;
+  status_reason?: string;
+  long_term_confirmed?: boolean;
+  evidence_scope?: string;
+  mistake_count?: number;
+  first_correct_at?: string | null;
+  last_correct_at?: string | null;
+  last_evidence_at?: string | null;
+  graph_node_id?: string | null;
+  graph_node_label?: string | null;
+  match_status?: string | null;
+  needs_confirmation?: boolean;
+  graph_match_candidates?: KnowledgeMatchCandidate[];
+  map_node_id?: string | null;
+  map_match_status?: string | null;
+  map_needs_confirmation?: boolean;
+  map_match_candidates?: KnowledgeMatchCandidate[];
+  recent_evidence?: KnowledgeEvidenceAttempt[];
+  recommended_action?: RecommendedLearningAction | null;
 }
 
 export interface ForgettingAlert {
@@ -376,6 +531,10 @@ export interface LearningChainStep {
   unlocks_count?: number;
   mastery_level?: number | null;
   target_error_cause?: string | null;
+  graph_node_id?: string | null;
+  map_node_id?: string | null;
+  knowledge_point_id?: string | null;
+  match_status?: string | null;
 }
 
 export interface ProfileAdaptation {
@@ -394,11 +553,20 @@ export interface StudentFeedbackSummary {
   days: number;
   generated_at: string;
   headline: string;
+  /** 后端确定的当前最优先知识点（按统一展示状态排序后的首个完整档案点）；主卡「在图谱中查看」使用它。 */
+  priority_target?: StudentFeedbackPoint | null;
   next_action: {
     kind: string;
     label: string;
     concept: string;
     reason: string;
+    knowledge_point_id?: string | null;
+    graph_node_id?: string | null;
+    map_node_id?: string | null;
+    match_status?: string | null;
+    focus_knowledge_point_id?: string | null;
+    focus_graph_node_id?: string | null;
+    focus_map_node_id?: string | null;
   } | null;
   learning_chain?: LearningChainStep[];
   summary: any;
@@ -424,6 +592,18 @@ export interface StudentFeedbackSummary {
   teacher_feedback: TeacherFeedbackItem[];
   practice_pretest_feedback?: PracticePretestFeedbackItem[];
   has_knowledge_graph: boolean;
+  display_summary?: {
+    total_points: number;
+    evaluated_points: number;
+    unassessed_points: number;
+    distribution: { mastered: number; developing: number; weak: number; forgetting: number; unassessed: number };
+  };
+  statistics_scope?: {
+    mastery: string;
+    mastery_label: string;
+    recent?: { days: number; label: string };
+    note?: string;
+  };
 }
 
 export interface PracticePretestFeedbackItem {
@@ -440,7 +620,7 @@ export interface PracticePretestFeedbackItem {
 export interface StudentGraphOverlay {
   exists: boolean;
   subject_id: string;
-  graph: { nodes: any[]; edges: any[]; stats?: any } | null;
+  graph: { nodes: StudentGraphNode[]; edges: any[]; stats?: any } | null;
   summary: {
     total_nodes: number;
     covered_nodes: number;
@@ -460,6 +640,27 @@ export interface StudentGraphOverlay {
   recommended_chain?: LearningChainStep[];
 }
 
+export interface StudentGraphNode {
+  id: string;
+  label: string;
+  type?: string;
+  weight?: number;
+  content?: string;
+  source?: string;
+  excerpts?: any[];
+  learning_state?: StudentNodeLearningState;
+}
+
+export interface StudentNodeLearningState extends KnowledgeLearningState {
+  status: string;
+  status_label: string;
+  matched_kps?: string[];
+  map_node_id?: string | null;
+  unlocks_count?: number;
+  downstream_concepts?: string[];
+  prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
+}
+
 export const getStudentFeedback = async (subjectId: string, days = 30)
   : Promise<ApiResponse<StudentFeedbackSummary>> => {
   return apiClient.get('/student/feedback', { params: { subject_id: subjectId, days } });
@@ -468,6 +669,18 @@ export const getStudentFeedback = async (subjectId: string, days = 30)
 export const getStudentKnowledgeGraph = async (subjectId: string)
   : Promise<ApiResponse<StudentGraphOverlay>> => {
   return apiClient.get('/student/knowledge-graph', { params: { subject_id: subjectId } });
+};
+
+/** 选中知识点（图谱节点）时按需读取真实作答证据；学生只能读本人、只读接口。 */
+export const getStudentKnowledgePointEvidence = async (
+  knowledgePointId: string,
+  subjectId: string,
+  limit = 10,
+): Promise<ApiResponse<KnowledgePointEvidence>> => {
+  return apiClient.get(
+    `/student/knowledge-points/${encodeURIComponent(knowledgePointId)}/evidence`,
+    { params: { subject_id: subjectId, limit } },
+  );
 };
 
 // ============ 自测作答 ============

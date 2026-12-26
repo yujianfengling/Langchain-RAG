@@ -68,26 +68,37 @@ def get_student_feedback_summary(
     subject_id: str,
     days: int = 30,
 ) -> Dict[str, Any]:
-    """生成学生本学科的统一学情反馈摘要。"""
+    """生成学生本学科的统一学情反馈摘要。
+
+    阶段一（档案 × 图谱联动）：
+    - 知识点列表纳入全部学科知识点（没有 mastery 行的也作为未评估点，只读不写库）；
+    - 长期掌握统一用 mastery_service 的有效 latest 口径 + 同一 display_status 判定；
+    - 每个点附带严格映射（graph_node_id/map_node_id/候选）、最多 3 条 recent_evidence、
+      确定性 recommended_action；learning_chain / next_action 同步补齐三类 ID。
+    """
+    from services import learning_evidence
+
     days = _safe_days(days)
     today = date.today()
     start_str = (today - timedelta(days=days - 1)).isoformat()
     recent7_start = (today - timedelta(days=6)).isoformat()
     prev7_start = (today - timedelta(days=13)).isoformat()
     prev7_end = (today - timedelta(days=7)).isoformat()
-    soon_str = (today + timedelta(days=2)).isoformat()
 
-    # 1) 读取真实作答记录（含错因与教师改判字段）
+    # 1) 读取真实作答记录（含错因、教师改判，以及题目公开元数据；仅白名单字段进入响应）
     conn = learning_data._get_db()
     try:
         learning_data.ensure_columns(conn, "quiz_attempts")
+        learning_data.ensure_columns(conn, "quiz_questions")
         rows = conn.execute(
-            """SELECT a.id, a.question_id, a.knowledge_point_id, a.knowledge_point_name,
-                      a.user_answer, a.user_answer_text, a.is_correct, a.grade_status,
-                      a.attempt_kind, a.attempt_no, a.error_code, a.error_note,
-                      a.orig_is_correct, a.orig_grade_status,
-                      a.teacher_is_correct, a.teacher_reason, a.teacher_graded_at,
-                      a.created_at, q.stem
+            """SELECT a.*, a.rowid AS _rowid,
+                      q.stem AS stem, q.question_type AS question_type,
+                      q.full_score AS question_full_score,
+                      q.scoring_points_json AS question_scoring_points_json,
+                      q.reference_steps_json AS question_reference_steps_json,
+                      q.reference_answer AS question_reference_answer,
+                      q.correct_option_id AS question_correct_option_id,
+                      q.options_json AS question_options_json
                FROM quiz_attempts a
                LEFT JOIN quiz_questions q ON q.id = a.question_id
                WHERE a.user_id=? AND a.subject_id=?
@@ -119,7 +130,7 @@ def get_student_feedback_summary(
         for code, count in sorted(cause_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
 
-    # 3) 教师改判与评语回流（不限时间窗口太窄，取最近 20 条有教师判定的记录）
+    # 3) 教师改判与评语回流（取最近 20 条有教师判定的记录）
     teacher_feedback: List[Dict[str, Any]] = []
     for a in reversed(attempts):
         if a.get("teacher_is_correct") is None:
@@ -204,9 +215,12 @@ def get_student_feedback_summary(
         for day, v in sorted(by_day.items())
     ]
 
-    # 5) 融合掌握度 + BKT + FSRS + 知识图谱前置溯因
-    mastery_summary = mastery_service.summarize_mastery(user_id, subject_id) or {}
+    # 5) 全历史长期掌握 + BKT + FSRS + 图谱/学习路线（只读；不因查询新建知识点/掌握行）
+    # P1-5：只读一次 list_mastery（latest 视图由 mastery_service 批量计算），
+    # 同一份 items 直接复用给 summarize_mastery，不再重复读库/重算。
     mastery_points = mastery_service.list_mastery(user_id, subject_id) or []
+    mastery_summary = mastery_service.summarize_mastery(
+        user_id, subject_id, items=mastery_points) or {}
     bkt_data = knowledge_tracing.estimate_user(subject_id, user_id) or {}
     bkt_by_norm = {
         graph_bridge.normalize_concept(p["knowledge_point"]): p
@@ -215,101 +229,230 @@ def get_student_feedback_summary(
     }
     fsrs_cards = fsrs_scheduler.list_cards(user_id, subject_id) or []
     fsrs_by_kp_id = {c["knowledge_point_id"]: c for c in fsrs_cards if c.get("knowledge_point_id")}
+    kp_rows = learning_data.list_knowledge_points(subject_id) or []
+    try:
+        wrongs = quiz_service.list_wrong_questions(user_id, subject_id) or []
+    except Exception as e:
+        logger.debug(f"读取错题本失败，mistake_count 置 0: {e}")
+        wrongs = []
 
-    kp_name_by_id: Dict[str, str] = {}
-    metrics_by_label: Dict[str, Dict[str, Any]] = {}
-    for p in mastery_points:
-        kp_name = str(p.get("knowledge_point") or "").strip()
-        if not kp_name or kp_name == "待确认":
-            continue
-        if p.get("knowledge_point_id"):
-            kp_name_by_id[p["knowledge_point_id"]] = kp_name
-        lvl, ev, _, wrong = _latest_mastery_tuple(p)
-        bkt = bkt_by_norm.get(graph_bridge.normalize_concept(kp_name))
-        metrics_by_label[kp_name] = {
-            "mastery_level": lvl,
-            "evidence_count": ev,
-            "wrong_count": wrong,
-            "bkt_p_known": bkt.get("p_known") if bkt else None,
-        }
-
-    # 尝试加载图谱与学习路线一次，避免循环重复读盘
     graph = graph_bridge.load_subject_graph(subject_id)
     lmap = None
     try:
         from services import knowledge_map
         lmap = knowledge_map.get_map(subject_id)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"读取学习路线失败 subject={subject_id}: {e}")
 
-    unified_points: List[Dict[str, Any]] = []
-    root_causes: List[Dict[str, Any]] = []
+    kp_name_by_id: Dict[str, str] = {}
+    kp_by_norm: Dict[str, Dict[str, Any]] = {}
+    for row in kp_rows:
+        nm = str(row.get("name") or "").strip()
+        if row.get("id"):
+            kp_name_by_id[row["id"]] = nm
+        nn = learning_data.normalize_kp_name(nm)
+        if nn:
+            kp_by_norm[nn] = row
+    for p in mastery_points:
+        if p.get("knowledge_point_id") and p.get("knowledge_point"):
+            kp_name_by_id.setdefault(p["knowledge_point_id"], str(p["knowledge_point"]).strip())
+    # P1-5：一次预取 KP 别名/图/学习路线，后续每个点的严格映射复用同一 context（不再逐点读库）。
+    mapping_ctx = graph_bridge.build_mapping_context(
+        subject_id, graph=graph, learning_map=lmap, kp_rows=kp_rows)
+
+    # 5.1) 纳入全部学科知识点：先 mastery 行（可能有历史孤立点），再补无 mastery 行的学科 KP
+    specs: List[Dict[str, Any]] = []
+    seen_ids = set()
+    seen_names = set()
     for p in mastery_points:
         kp_name = str(p.get("knowledge_point") or "").strip()
         if not kp_name or kp_name == "待确认":
             continue
-        lvl, ev, corr, wrong = _latest_mastery_tuple(p)
-        kn = graph_bridge.normalize_concept(kp_name)
-        bkt = bkt_by_norm.get(kn)
-        card = fsrs_by_kp_id.get(p.get("knowledge_point_id") or "")
+        kp_id = p.get("knowledge_point_id") or None
+        if not kp_id:
+            row = kp_by_norm.get(learning_data.normalize_kp_name(kp_name))
+            kp_id = row.get("id") if row else None
+        name_key = learning_data.normalize_kp_name(kp_name)
+        if (kp_id and kp_id in seen_ids) or name_key in seen_names:
+            continue
+        specs.append({"kp_id": kp_id, "kp_name": kp_name, "point": p})
+        if kp_id:
+            seen_ids.add(kp_id)
+        seen_names.add(name_key)
+    for row in kp_rows:
+        kp_id = row.get("id")
+        kp_name = str(row.get("name") or "").strip()
+        if not kp_name or kp_name == "待确认":
+            continue
+        name_key = learning_data.normalize_kp_name(kp_name)
+        if (kp_id and kp_id in seen_ids) or name_key in seen_names:
+            continue
+        # 兼容「有作答、无 mastery 行」的历史/补偿前数据：先占位，稍后统一批量补算
+        # 最新证据视图（只读、不写库）；没有任何有效判分则保持 None（未评估）。
+        specs.append({"kp_id": kp_id, "kp_name": kp_name, "point": None})
+        if kp_id:
+            seen_ids.add(kp_id)
+        seen_names.add(name_key)
+
+    # 5.1b) 无 mastery 行但有作答的历史点：按请求一次批量算 latest（不再逐点查库）
+    missing_specs = [s for s in specs if s.get("point") is None and s.get("kp_id")]
+    if missing_specs:
+        try:
+            views = mastery_service.compute_latest_evidence_mastery_batch(
+                user_id, subject_id,
+                [{"kp_id": s["kp_id"], "kp_name": s["kp_name"]} for s in missing_specs],
+            )
+            for s, lv in zip(missing_specs, views):
+                if lv.get("latest_mastery_level") is not None:
+                    s["point"] = {"knowledge_point": s["kp_name"],
+                                  "knowledge_point_id": s["kp_id"], "latest_view": lv}
+        except Exception as e:
+            logger.debug(f"批量补算最新证据视图失败，未评估点保持未评估: {e}")
+
+    # 5.2) 为每个点计算有效指标、统一状态、严格映射、错题数
+    records: List[Dict[str, Any]] = []
+    metrics_by_label: Dict[str, Dict[str, Any]] = {}
+    for spec in specs:
+        kp_name = spec["kp_name"]
+        kp_id = spec["kp_id"]
+        point = spec["point"] or {}
+        eff = mastery_service.effective_learning_metrics(point)
+        mapping = graph_bridge.resolve_knowledge_point_mapping(
+            subject_id, kp_id, label=kp_name, graph=graph, learning_map=lmap,
+            context=mapping_ctx,
+        )
+        kp_id = kp_id or mapping.get("knowledge_point_id")
+        bkt = bkt_by_norm.get(graph_bridge.normalize_concept(kp_name))
+        card = fsrs_by_kp_id.get(kp_id or "") if kp_id else None
         ret = card.get("retrievability") if card else None
         due = card.get("due") if card else None
-        consolidated = bool(p.get("consolidated"))
-        spaced = mastery_service.is_spaced_consolidation(
-            p.get("first_correct_at"), p.get("last_correct_at"))
-
-        is_forgetting = (
-            (ret is not None and ret < 0.78)
-            or (due is not None and due <= soon_str and (lvl is None or lvl >= 0.5))
+        is_forgetting = bool(
+            eff["evidence_count"] > 0 and eff["mastery_level"] is not None
+            and mastery_service.is_review_due(ret, due, eff["mastery_level"], today=today)
         )
-        if lvl is None or ev <= 0:
-            stage, stage_label = "pending", "待评估"
-        elif lvl < 0.5 or (wrong > 0 and lvl < 0.65):
-            stage, stage_label = "weak", "需优先巩固"
-        elif is_forgetting:
-            stage, stage_label = "forgetting", "遗忘预警"
-        elif lvl >= 0.7 and consolidated and spaced:
-            stage, stage_label = "consolidated", "已巩固"
-        else:
-            stage, stage_label = "developing", "暂过待复测"
-
-        prereq_diag = None
-        if stage in ("weak", "forgetting"):
-            try:
-                diag = graph_bridge.diagnose_prerequisites(
-                    kp_name, metrics_by_label,
-                    graph=graph, learning_map=lmap, mode="student",
-                )
-                if diag.get("has_graph_links"):
-                    prereq_diag = diag
-                    if diag.get("root_cause_type") == "prerequisite_gap":
-                        root_causes.append({
-                            "knowledge_point": kp_name,
-                            "mastery_level": round(lvl, 4) if lvl is not None else None,
-                            "wrong_count": wrong,
-                            "weak_prerequisites": diag["weak_prerequisites"],
-                            "summary": diag["summary"],
-                        })
-            except Exception as e:
-                logger.debug(f"学生反馈前置溯因跳过 kp={kp_name}: {e}")
-
-        unified_points.append({
-            "knowledge_point_id": p.get("knowledge_point_id"),
-            "knowledge_point": kp_name,
-            "stage": stage,
-            "stage_label": stage_label,
-            "mastery_level": round(lvl, 4) if lvl is not None else None,
-            "evidence_count": ev,
-            "correct_count": corr,
-            "wrong_count": wrong,
-            "consolidated": consolidated,
-            "spaced_review": spaced,
+        classified = mastery_service.classify_learning_state(eff, is_forgetting=is_forgetting)
+        mistake_count = learning_evidence.count_mistake_questions(wrongs, kp_id, kp_name)
+        metrics_by_label[kp_name] = {
+            **eff,
+            "kp_id": kp_id,
+            "knowledge_point_id": kp_id,
+            "graph_node_id": mapping.get("graph_node_id"),
+            "map_node_id": mapping.get("map_node_id"),
+            "match_status": mapping.get("match_status"),
+            "mapping": mapping,
             "bkt_p_known": bkt.get("p_known") if bkt else None,
             "bkt_confidence": bkt.get("confidence") if bkt else None,
-            "retrievability": ret,
-            "due_date": due,
+        }
+        records.append({
+            "kp_id": kp_id, "kp_name": kp_name, "point": point,
+            "eff": eff, "bkt": bkt, "card": card, "ret": ret, "due": due,
+            "is_forgetting": is_forgetting, "classified": classified,
+            "mapping": mapping, "mistake_count": mistake_count,
+        })
+
+    # 5.3) 前置诊断（仅可靠先修关系；只对薄弱/遗忘点做）
+    root_causes: List[Dict[str, Any]] = []
+    for rec in records:
+        diag = None
+        if rec["classified"]["display_status"] in ("weak", "forgetting"):
+            try:
+                got = graph_bridge.diagnose_prerequisites(
+                    rec["kp_name"], metrics_by_label,
+                    subject_id=subject_id, graph=graph, learning_map=lmap, mode="student",
+                    mapping_context=mapping_ctx,
+                )
+                diag = got if got.get("has_graph_links") else None
+            except Exception as e:
+                logger.debug(f"学生反馈前置溯因跳过 kp={rec['kp_name']}: {e}")
+        rec["prereq_diag"] = diag
+        if diag and diag.get("root_cause_type") == "prerequisite_gap":
+            root_causes.append({
+                "knowledge_point": rec["kp_name"],
+                "knowledge_point_id": rec["kp_id"],
+                "mastery_level": (round(rec["eff"]["mastery_level"], 4)
+                                  if rec["eff"]["mastery_level"] is not None else None),
+                "wrong_count": rec["eff"]["wrong_count"],
+                "weak_prerequisites": diag["weak_prerequisites"],
+                "summary": diag["summary"],
+            })
+
+    # 5.4) 最近作答证据（最多 3 条，白名单字段，不泄漏答案）+ 推荐动作 + 档案点
+    latest_effective_ids = learning_evidence.compute_latest_effective_ids(attempts)
+
+    def _attempt_matches(attempt: Dict[str, Any], rec: Dict[str, Any]) -> bool:
+        aid = str(attempt.get("knowledge_point_id") or "").strip()
+        if aid:
+            return bool(rec["kp_id"]) and aid == rec["kp_id"]
+        return str(attempt.get("knowledge_point_name") or "").strip() == rec["kp_name"]
+
+    unified_points: List[Dict[str, Any]] = []
+    for rec in records:
+        eff = rec["eff"]
+        cls = rec["classified"]
+        mapping = rec["mapping"]
+        display_status = cls["display_status"]
+        stage = mastery_service.DISPLAY_STATUS_TO_STAGE[display_status]
+        matched_attempts = [a for a in reversed(attempts) if _attempt_matches(a, rec)][:3]
+        recent_evidence = [
+            learning_evidence.serialize_evidence_attempt(
+                a, include_answers=False,
+                latest_effective=a.get("id") in latest_effective_ids,
+            )
+            for a in matched_attempts
+        ]
+        action = learning_evidence.build_recommended_action(
+            display_status=display_status,
+            metrics=eff,
+            mapping=mapping,
+            kp_id=rec["kp_id"],
+            kp_name=rec["kp_name"],
+            prerequisite_diagnosis=rec["prereq_diag"],
+            has_unassessed_children=False,
+            unassessed_children_count=0,
+            subject_id=subject_id,
+            graph=graph,
+            learning_map=lmap,
+        )
+        bkt = rec["bkt"]
+        card = rec["card"]
+        unified_points.append({
+            "knowledge_point_id": rec["kp_id"],
+            "knowledge_point": rec["kp_name"],
+            "stage": stage,
+            "stage_label": cls["display_status_label"],
+            "display_status": display_status,
+            "display_status_label": cls["display_status_label"],
+            "status_reason": cls["status_reason"],
+            "long_term_confirmed": cls["long_term_confirmed"],
+            "evidence_scope": "all_history",
+            "mastery_level": (round(eff["mastery_level"], 4)
+                              if eff["mastery_level"] is not None else None),
+            "evidence_count": eff["evidence_count"],
+            "correct_count": eff["correct_count"],
+            "wrong_count": eff["wrong_count"],
+            "review_correct_count": eff["review_correct_count"],
+            "review_wrong_count": eff["review_wrong_count"],
+            "mistake_count": rec["mistake_count"],
+            "consolidated": bool(eff["consolidated"]),
+            "spaced_review": bool(eff["spaced_review"]),
+            "first_correct_at": eff["first_correct_at"],
+            "last_correct_at": eff["last_correct_at"],
+            "last_evidence_at": eff["last_evidence_at"],
+            "bkt_p_known": bkt.get("p_known") if bkt else None,
+            "bkt_confidence": bkt.get("confidence") if bkt else None,
+            "retrievability": rec["ret"],
+            "due_date": rec["due"],
             "lapses": int(card.get("lapses") or 0) if card else 0,
-            "prerequisite_diagnosis": prereq_diag,
+            "prerequisite_diagnosis": rec["prereq_diag"],
+            "graph_node_id": mapping.get("graph_node_id"),
+            "graph_node_label": mapping.get("graph_node_label"),
+            "match_status": mapping.get("match_status"),
+            "graph_match_candidates": mapping.get("graph_match_candidates") or [],
+            "map_node_id": mapping.get("map_node_id"),
+            "map_match_status": mapping.get("map_match_status"),
+            "map_match_candidates": mapping.get("map_match_candidates") or [],
+            "recent_evidence": recent_evidence,
+            "recommended_action": action,
         })
 
     stage_order = {"weak": 0, "forgetting": 1, "developing": 2, "consolidated": 3, "pending": 4}
@@ -320,6 +463,21 @@ def get_student_feedback_summary(
             -x["wrong_count"],
         )
     )
+
+    # 5.5) 展示汇总（全学科知识点；没有 mastery 行的也算未评估点）
+    distribution = {k: 0 for k in ("mastered", "developing", "weak", "forgetting", "unassessed")}
+    for p in unified_points:
+        ds = p.get("display_status")
+        if ds in distribution:
+            distribution[ds] += 1
+    total_points = len(unified_points)
+    unassessed_points = distribution["unassessed"]
+    display_summary = {
+        "total_points": total_points,
+        "evaluated_points": total_points - unassessed_points,
+        "unassessed_points": unassessed_points,
+        "distribution": distribution,
+    }
 
     # 6) FSRS 遗忘预警列表（即使某知识点还没进 mastery 列表也能从 learning_loop 补齐名字）
     forgetting_alerts: List[Dict[str, Any]] = []
@@ -345,19 +503,26 @@ def get_student_feedback_summary(
     for card in fsrs_cards:
         ret = card.get("retrievability")
         due = card.get("due")
-        if not ((ret is not None and ret < 0.78) or (due and due <= soon_str)):
+        if not mastery_service.is_review_due(ret, due, None, today=today):
             continue
         kpid = card.get("knowledge_point_id")
-        kp_name = kp_name_by_id.get(kpid) or kpid
+        kp_name_missing = kp_name_by_id.get(kpid) or kpid
+        alert_map = graph_bridge.resolve_knowledge_point_mapping(
+            subject_id, kpid, label=kp_name_missing, graph=graph, learning_map=lmap,
+            context=mapping_ctx,
+        )
         forgetting_alerts.append({
             "knowledge_point_id": kpid,
-            "knowledge_point": kp_name,
+            "knowledge_point": kp_name_missing,
             "retrievability": ret,
             "due_date": due,
-            "overdue": bool(due and due < today_str),
+            "overdue": bool(due and str(due)[:10] < today_str),
             "lapses": int(card.get("lapses") or 0),
             "reps": int(card.get("reps") or 0),
             "stability": card.get("stability"),
+            "graph_node_id": alert_map.get("graph_node_id"),
+            "map_node_id": alert_map.get("map_node_id"),
+            "match_status": alert_map.get("match_status"),
         })
     forgetting_alerts.sort(
         key=lambda x: (
@@ -375,18 +540,41 @@ def get_student_feedback_summary(
             s = s.split("（重点讲：", 1)[0].strip()
         return s if len(s) <= limit else s[:limit - 1] + "…"
 
+    # root_causes 原按 knowledge_mastery.updated_at 的记录顺序生成，同一批作答在不同运行
+    # 可能因写入秒级时间相同/跨秒而换序，导致 next_action 在「先补前置：去括号」与
+    # 「先补前置：整式化简」之间漂移。这里按掌握度最低、错得更多、名称稳定的顺序显式排序，
+    # 保证「最该先处理」的溯源结果确定（与图谱 overlay 的排序口径一致）。
+    root_causes.sort(
+        key=lambda r: (
+            r["mastery_level"] if r.get("mastery_level") is not None else 2.0,
+            -int(r.get("wrong_count") or 0),
+            str(r.get("knowledge_point") or ""),
+        )
+    )
     weak_list = [p for p in unified_points if p["stage"] == "weak"]
     next_action: Optional[Dict[str, Any]] = None
     if root_causes:
         top_rc = root_causes[0]
-        first_pre = (top_rc.get("weak_prerequisites") or [{}])[0].get("concept")
-        target = first_pre or top_rc["knowledge_point"]
+        first_pre = (top_rc.get("weak_prerequisites") or [{}])[0]
+        target = first_pre.get("concept") or top_rc["knowledge_point"]
         headline = top_rc["summary"]
+        target_map = graph_bridge.resolve_knowledge_point_mapping(
+            subject_id,
+            first_pre.get("knowledge_point_id") or first_pre.get("kp_id"),
+            label=target, graph=graph, learning_map=lmap,
+            context=mapping_ctx,
+        )
         next_action = {
             "kind": "prereq",
             "label": f"先补前置：{_short_kp(target, 12)}",
             "concept": target,
             "reason": f"「{_short_kp(top_rc['knowledge_point'], 24)}」存在前置概念薄弱，先补齐基础效率最高。",
+            "knowledge_point_id": (first_pre.get("knowledge_point_id")
+                                   or first_pre.get("kp_id")
+                                   or target_map.get("knowledge_point_id")),
+            "graph_node_id": first_pre.get("graph_node_id") or target_map.get("graph_node_id"),
+            "map_node_id": first_pre.get("map_node_id") or target_map.get("map_node_id"),
+            "match_status": first_pre.get("match_status") or target_map.get("match_status"),
         }
     elif weak_list:
         top_w = weak_list[0]
@@ -397,6 +585,10 @@ def get_student_feedback_summary(
             "label": f"巩固练习：{_short_kp(top_w['knowledge_point'], 12)}",
             "concept": top_w["knowledge_point"],
             "reason": "优先处理当前掌握度最低的薄弱知识点。",
+            "knowledge_point_id": top_w.get("knowledge_point_id"),
+            "graph_node_id": top_w.get("graph_node_id"),
+            "map_node_id": top_w.get("map_node_id"),
+            "match_status": top_w.get("match_status"),
         }
     elif forgetting_alerts:
         top_f = forgetting_alerts[0]
@@ -407,6 +599,10 @@ def get_student_feedback_summary(
             "label": f"立即复测：{_short_kp(top_f['knowledge_point'], 12)}",
             "concept": top_f["knowledge_point"],
             "reason": "按 FSRS 记忆曲线及时复测可延长记忆稳定性。",
+            "knowledge_point_id": top_f.get("knowledge_point_id"),
+            "graph_node_id": top_f.get("graph_node_id"),
+            "map_node_id": top_f.get("map_node_id"),
+            "match_status": top_f.get("match_status"),
         }
     elif graded_in_range:
         acc_pct = round((sum(1 for a in graded_in_range if a["is_correct"]) / len(graded_in_range)) * 100)
@@ -414,8 +610,23 @@ def get_student_feedback_summary(
     else:
         headline = "本学科暂无足够作答证据，去「开始学习」完成几道检测题后即可生成完整学情诊断。"
 
+    # 主 CTA（next_action）语义保持：prereq=先补前置 / practice / review；
+    # 额外标记该 CTA 所服务/聚焦的「当前最优先知识点」，便于前端定位图谱节点；
+    # priority_target 则是按 stage 排序后的第一个完整档案点（甲 = 整式化简 优先巩固），
+    # 与 next_action 的「先补前置：去括号」互不冲突，前者用于主卡，后者用于 CTA。
+    point_by_name = {p["knowledge_point"]: p for p in unified_points}
+    if next_action:
+        focus_name = (root_causes[0]["knowledge_point"] if next_action.get("kind") == "prereq" and root_causes
+                      else next_action.get("concept"))
+        focus_pt = point_by_name.get(focus_name or "")
+        if focus_pt:
+            next_action["focus_knowledge_point_id"] = focus_pt.get("knowledge_point_id")
+            next_action["focus_graph_node_id"] = focus_pt.get("graph_node_id")
+            next_action["focus_map_node_id"] = focus_pt.get("map_node_id")
+
     learning_chain = graph_bridge.build_personalized_learning_chain(
         user_id, subject_id, graph=graph, learning_map=lmap, max_steps=4,
+        mastery_points=mastery_points, mapping_context=mapping_ctx,
     )
 
     practice_pretest_feedback: List[Dict[str, Any]] = []
@@ -432,10 +643,13 @@ def get_student_feedback_summary(
         "days": days,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "headline": headline,
+        "priority_target": unified_points[0] if unified_points else None,
         "next_action": next_action,
         "learning_chain": learning_chain,
         "summary": mastery_summary,
         "knowledge_points": unified_points,
+        "display_summary": display_summary,
+        "statistics_scope": learning_evidence.build_statistics_scope(days),
         "root_causes": root_causes[:6],
         "forgetting_alerts": forgetting_alerts[:8],
         "error_causes": error_causes,
@@ -572,7 +786,10 @@ def build_profile_generation_directive(
         kp_name = str(p.get("knowledge_point") or "").strip()
         if not kp_name or kp_name == "待确认":
             continue
-        lvl, ev, corr, wrong = _latest_mastery_tuple(p)
+        eff = mastery_service.effective_learning_metrics(p)
+        lvl = eff["mastery_level"]
+        ev = eff["evidence_count"]
+        wrong = eff["wrong_count"]
         metrics_by_label[kp_name] = {
             "mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong,
         }
@@ -647,17 +864,23 @@ def build_profile_generation_directive(
         except Exception:
             pass
 
-    lvl, ev, corr, wrong = _latest_mastery_tuple(matched_point) if matched_point else (None, 0, 0, 0)
+    eff_matched = (mastery_service.effective_learning_metrics(matched_point)
+                   if matched_point else mastery_service.effective_learning_metrics({}))
+    lvl = eff_matched["mastery_level"]
+    ev = eff_matched["evidence_count"]
+    wrong = eff_matched["wrong_count"]
     card = cards_by_kpid.get((matched_point or {}).get("knowledge_point_id") or "")
     ret = card.get("retrievability") if card else None
     due = card.get("due") if card else None
-    soon_str = (date.today() + timedelta(days=2)).isoformat()
-    spaced = (
-        mastery_service.is_spaced_consolidation(
-            matched_point.get("first_correct_at"), matched_point.get("last_correct_at")
+    matched_status = None
+    if matched_point:
+        is_forgetting = bool(
+            ev > 0 and lvl is not None
+            and mastery_service.is_review_due(ret, due, lvl)
         )
-        if matched_point else False
-    )
+        matched_status = mastery_service.classify_learning_state(
+            eff_matched, is_forgetting=is_forgetting,
+        )["display_status"]
 
     # 若完全没有任何个人作答证据、错因标签或薄弱前置，保持原普通出题/笔记，不强行贴标签
     has_personal_signal = bool(
@@ -666,19 +889,17 @@ def build_profile_generation_directive(
     if not has_personal_signal:
         return empty
 
-    if weak_prereqs or (lvl is not None and ev > 0 and (lvl < 0.5 or (wrong > 0 and lvl < 0.65))):
+    if weak_prereqs or matched_status == "weak":
         tier, tier_label = "foundation", "基础与前置巩固"
         tier_rule = (
             "难度梯度：基础巩固级——先从核心定义、基本判据或前置衔接切入，避免一上来堆叠多步复杂计算。"
         )
-    elif lvl is not None and ev > 0 and (
-        (ret is not None and ret < 0.78) or (due is not None and due <= soon_str and lvl >= 0.5)
-    ):
+    elif matched_status == "forgetting":
         tier, tier_label = "review", "间隔记忆复测"
         tier_rule = (
             "难度梯度：间隔提取复测级——聚焦核心公式适用条件、易忘判据与典型正反例辨析，高效唤醒长期记忆。"
         )
-    elif lvl is not None and ev >= 2 and lvl >= 0.7 and matched_point and matched_point.get("consolidated") and spaced:
+    elif matched_status == "mastered":
         tier, tier_label = "advanced", "综合迁移进阶"
         tier_rule = (
             "难度梯度：综合迁移级——该生基础已稳固，请跳过纯定义背诵题，设计跨概念辨析、多步推导或条件变化后的迁移应用题。"

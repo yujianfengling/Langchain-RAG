@@ -136,6 +136,26 @@ async def student_knowledge_graph_overlay(subject_id: str,
     return SuccessResponse(data=data, message="获取个人知识图谱成功")
 
 
+@router.get("/student/knowledge-points/{kp_id}/evidence")
+async def student_knowledge_point_evidence(
+    kp_id: str,
+    subject_id: str,
+    limit: int = 10,
+    user_id: str = Depends(require_subject_read),
+):
+    """学生本人知识点证据详情（只读、脱敏；kp 必须属于该 subject，越权/不存在为 403/404）。"""
+    from services import learning_evidence
+    from services.teaching_data import TeachingError
+    try:
+        data = await run_in_threadpool(
+            learning_evidence.get_student_knowledge_point_evidence,
+            user_id, subject_id, kp_id, limit,
+        )
+        return SuccessResponse(data=data, message="获取知识点证据成功")
+    except TeachingError as e:
+        return _student_teaching_error(e)
+
+
 @router.get("/student/home")
 async def student_home(subject_id: Optional[str] = None,
                        user_id: str = Depends(require_current_user)):

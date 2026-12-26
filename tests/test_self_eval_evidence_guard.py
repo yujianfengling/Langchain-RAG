@@ -29,8 +29,14 @@ ATTEMPT = "se-guard-1"
 class SelfEvalEvidenceGuardTests(IsolatedDataTestCase):
 
     def _seed_ai_wrong_attempt(self):
-        """直接写入一条"简答题 AI 判错"的作答（不依赖 LLM 判分）"""
-        from services import quiz_service
+        """直接写入一条"简答题 AI 判错"的作答（不依赖 LLM 判分）。
+
+        知识点 ID 使用真实知识库行的稳定 ID（rebuild 严格按 kp_id 过滤；
+        非空但与知识库不匹配的 kp_id 不再按名称回退）。
+        """
+        from services import learning_data, quiz_service
+        kp_id = learning_data.ensure_knowledge_point(SUBJECT, KP_NAME, source="test")
+        self.assertTrue(kp_id)
         conn = quiz_service._get_db()
         try:
             conn.execute(
@@ -40,7 +46,7 @@ class SelfEvalEvidenceGuardTests(IsolatedDataTestCase):
                     is_correct, grade_status, ai_feedback, used_hint, revealed_answer, duration_sec,
                     source_task_id, conversation_id, client_token, created_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (ATTEMPT, "se_user", SUBJECT, "q-se-1", "kp-se-1", KP_NAME,
+                (ATTEMPT, "se_user", SUBJECT, "q-se-1", kp_id, KP_NAME,
                  1, "independent", "根右左", None, None,
                  0, "ai_graded", "AI判分：遍历顺序写反了", 0, 0, None, None, None,
                  "se-token-1", "2026-10-03 10:00:00"))

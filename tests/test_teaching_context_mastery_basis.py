@@ -1,6 +1,6 @@
 """教学上下文 / Agent 读取掌握度的口径（2026-10-05）
 
-断点：学生面板展示"每题最新一次有效作答"，而 Agent 与教学上下文读的是累计
+断点：学生面板展示"独立锚点与每题最新有效复习"，而 Agent 与教学上下文读的是累计
 mastery_level，出现"刚答错但累计仍高 → Agent 仍按已掌握走"的分裂。
 本测试锁定：两者统一按最新有效作答口径，且学生可感知的变化说明只在有真实
 证据时出现。
@@ -33,14 +33,14 @@ def test_teaching_context_uses_latest_evidence_mastery():
     with mock.patch("services.mastery_service.list_mastery", return_value=[_point()]):
         ctx = teaching_context.build_teaching_context("u1", "s1", question="二叉树遍历")
     sig = ctx["signals"]
-    assert sig["mastery_basis"].startswith("每题最新")
+    assert sig["mastery_basis"].startswith("独立锚点")
     # 当前掌握用最新口径（0.333），不是累计（0.72）
     assert abs(sig["mastery_level"] - 0.333) < 1e-6
     assert abs(sig["history_mastery_level"] - 0.72) < 1e-6
     # 刚有独立答错 → 基础优先，并给出对应真实记录的变化说明
     assert ctx["teaching_mode"] == "foundation"
     assert "二叉树遍历" in (ctx.get("adaptation_note") or "")
-    assert any("每题最新" in r for r in ctx["reasons"])
+    assert any("独立锚点" in r for r in ctx["reasons"])
 
 
 def test_adaptation_note_does_not_quote_mismatched_question():
@@ -56,7 +56,7 @@ def test_adaptation_note_does_not_quote_mismatched_question():
 
 
 def test_no_evidence_does_not_claim_adaptation():
-    p = _point(mastery_level=None,
+    p = _point(mastery_level=0.72,
                evidence_breakdown={},
                latest_view={"latest_mastery_level": None, "latest_evidence_count": 0,
                             "latest_independent_correct": 0, "latest_independent_wrong": 0})
@@ -107,4 +107,4 @@ def test_agent_weak_points_use_latest_evidence():
     # 弱点是按最新口径判定（0.333 < 0.4），并同时给出历史累计
     assert abs(weak[0]["mastery_level"] - 0.333) < 1e-6
     assert abs(weak[0]["history_mastery_level"] - 0.72) < 1e-6
-    assert state["mastery_basis"].startswith("当前掌握=每题最新")
+    assert state["mastery_basis"].startswith("当前掌握=独立锚点")

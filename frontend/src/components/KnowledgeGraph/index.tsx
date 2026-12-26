@@ -13,30 +13,30 @@ import katex from 'katex';
 import { SkeletonCard } from '../AnimateMotion';
 import { MarkdownText } from '../TutorWorkspace/markdown';
 import { getKnowledgeGraph, buildKnowledgeGraph, getKnowledgeGraphStatus } from '../../api/knowledge';
-import { getStudentKnowledgeGraph, type LearningChainStep, type PrerequisiteDiagnosis } from '../../api/student';
+import {
+  getStudentKnowledgeGraph, type KnowledgeLearningState, type LearningChainStep,
+  type PrerequisiteDiagnosis,
+} from '../../api/student';
 import { getClassAnalyticsGraph, getTeacherStudentGraph } from '../../api/teacher';
 import { isLoggedIn } from '../../api/auth';
+import {
+  displayStatusLabel, displayStatusMeta, getKnowledgePointLinks, pickPrimaryKnowledgePointLink,
+  resolveDisplayStatus,
+} from './learningState';
 
 const { Text } = Typography;
 
-interface GraphExcerpt {
+export interface GraphExcerpt {
   kind: 'formula' | 'definition' | string;
   text: string;
   file_name?: string;
   page?: number | string | null;
 }
 
-interface StudentLearningState {
+export interface StudentLearningState extends KnowledgeLearningState {
+  /** 旧字段保留兼容；统一展示以 display_status / display_status_label 为准 */
   status: 'weak' | 'forgetting' | 'developing' | 'mastered' | 'unassessed' | string;
   status_label: string;
-  mastery_level: number | null;
-  bkt_p_known?: number | null;
-  evidence_count: number;
-  wrong_count: number;
-  retrievability?: number | null;
-  due_date?: string | null;
-  overdue?: boolean;
-  consolidated?: boolean;
   matched_kps?: string[];
   map_node_id?: string | null;
   unlocks_count?: number;
@@ -44,7 +44,7 @@ interface StudentLearningState {
   prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
 }
 
-interface ClassLearningState {
+export interface ClassLearningState {
   status: 'high_error' | 'medium_error' | 'low_error' | 'insufficient' | 'unassessed' | string;
   status_label: string;
   attempt_count: number;
@@ -58,7 +58,7 @@ interface ClassLearningState {
   prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
 }
 
-interface GraphNode {
+export interface GraphNode {
   id: string;
   label: string;
   type?: string;
@@ -70,14 +70,14 @@ interface GraphNode {
   class_state?: ClassLearningState;
 }
 
-interface GraphEdge {
+export interface GraphEdge {
   source: string;
   target: string;
   relation: string;
   weight?: number;
 }
 
-interface GraphData {
+export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
   stats?: {
@@ -87,18 +87,38 @@ interface GraphData {
   };
 }
 
-interface RootCauseItem {
+export interface RootCauseItem {
   concept: string;
   summary: string;
   kp_id?: string | null;
-  weak_prerequisites?: { concept: string }[];
+  weak_prerequisites?: { concept: string; kp_id?: string | null; knowledge_point_id?: string | null }[];
 }
 
+export type KnowledgeGraphActionType =
+  | 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan'
+  | 'mistakes' | 'teacher_drill' | 'teacher_assign' | 'teacher_plan';
+
+/** 学生端可执行的图谱动作（导航到 /student?action=...）；教师专属动作不在此列。 */
+export type StudentGraphActionType = 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan';
+
 export interface KnowledgeGraphAction {
-  type: 'explain' | 'practice' | 'prereq' | 'adaptive_quiz' | 'plan' | 'mistakes' | 'teacher_drill' | 'teacher_assign' | 'teacher_plan';
+  type: KnowledgeGraphActionType;
+  /** 展示名；有 KP 时等于 KP 名称（与 kpName 一致），供旧调用方按名称使用 */
   label: string;
+  /** 仅传 map_node_id（learning map 的学习路线节点 ID），绝不传 graph_node_id */
   nodeId?: string | null;
+  /** 稳定知识点 ID（knowledge_point_id） */
   kpId?: string | null;
+  /** 与 kpId 对应的知识点名称；缺失时回退 label */
+  kpName?: string | null;
+  /** 图谱节点 ID（仅供档案 URL / 参考，不当作路线 node 使用） */
+  graphNodeId?: string | null;
+}
+
+export interface GraphFallbackNotice {
+  kind: 'personal_failed' | 'personal_unavailable' | 'personal_uncovered' | 'class_failed' | 'class_uncovered';
+  title: string;
+  description: string;
 }
 
 export interface KnowledgeGraphProps {
@@ -110,6 +130,16 @@ export interface KnowledgeGraphProps {
   days?: number;
   compact?: boolean;
   onAction?: (action: KnowledgeGraphAction) => void;
+  /** 受控聚焦的图谱节点 ID；异步加载完成后仍会生效（自动展开并高亮，不重置力导布局） */
+  focusedGraphNodeId?: string | null;
+  /** 隐藏内置节点弹窗（档案/教师证据面板场景，由右侧证据面板承接） */
+  hidePopup?: boolean;
+  /** 点击/搜索/清除节点时回调；null 表示清空选择 */
+  onNodeSelect?: (node: GraphNode | null) => void;
+  /** 变化时重新加载图谱（刷新/补测保存后），保留焦点、视图与选中 */
+  refreshToken?: string | number;
+  /** 图谱加载完成（含回退公共概念图、空图）后回调节点列表，供父级渲染 DOM 选中摘要 */
+  onGraphLoaded?: (nodes: GraphNode[]) => void;
 }
 
 // 现代协调的节点类型色板
@@ -125,8 +155,8 @@ const TYPE_COLORS: Record<string, string> = {
 
 // 学生掌握热力配色（与个人学情四色完全对齐）
 const STUDENT_HEAT_META: Record<string, { color: string; label: string; border?: string }> = {
-  weak: { color: '#ef4444', label: '薄弱', border: '#fecaca' },
-  forgetting: { color: '#f59e0b', label: '遗忘预警', border: '#fde68a' },
+  weak: { color: '#ef4444', label: '优先巩固', border: '#fecaca' },
+  forgetting: { color: '#f59e0b', label: '待复习', border: '#fde68a' },
   developing: { color: '#6366f1', label: '巩固中', border: '#c7d2fe' },
   mastered: { color: '#10b981', label: '已巩固', border: '#a7f3d0' },
   unassessed: { color: '#737d8f', label: '未评估', border: '#e3e6eb' },
@@ -189,6 +219,51 @@ function buildAdjacency(nodes: GraphNode[], edges: GraphEdge[]): Map<string, Set
     adj.get(e.target)!.add(e.source);
   }
   return adj;
+}
+
+/**
+ * 聚焦时的有限邻域：目标 + 1–2 跳相关节点。
+ * 排序优先高连接度节点，限制总数避免大图聚焦瞬间铺满画布。
+ */
+function collectFocusNeighborhood(
+  focusId: string,
+  adjacency: Map<string, Set<string>>,
+  limit: number,
+): string[] {
+  if (!adjacency.has(focusId)) return [focusId];
+  const out: string[] = [focusId];
+  const seen = new Set<string>(out);
+  let frontier: string[] = [focusId];
+  for (let hop = 0; hop < 2 && out.length < limit; hop += 1) {
+    const next: string[] = [];
+    for (const cur of frontier) {
+      const neighbors = [...(adjacency.get(cur) || [])]
+        .sort((a, b) => (adjacency.get(b)?.size || 0) - (adjacency.get(a)?.size || 0));
+      for (const nb of neighbors) {
+        if (out.length >= limit) break;
+        if (seen.has(nb)) continue;
+        seen.add(nb);
+        out.push(nb);
+        next.push(nb);
+      }
+      if (out.length >= limit) break;
+    }
+    frontier = next;
+  }
+  return out;
+}
+
+/** 学习链 action 字符串 → 学生端白名单动作；未知值老实回退 explain（不用 as any 掩盖）。 */
+export function toStudentGraphActionType(raw?: string | null): StudentGraphActionType {
+  if (raw === 'explain' || raw === 'practice' || raw === 'prereq' || raw === 'review'
+    || raw === 'adaptive_quiz' || raw === 'plan') {
+    return raw;
+  }
+  return 'explain';
+}
+
+function prereqOwnKpId(p?: { kp_id?: string | null; knowledge_point_id?: string | null } | null): string | null {
+  return p?.knowledge_point_id || p?.kp_id || null;
 }
 
 /**
@@ -289,7 +364,76 @@ interface NativeTreeNode {
   symbol?: string;
   symbolSize?: number;
   itemStyle?: Record<string, any>;
+  label?: Record<string, any>;
   children?: NativeTreeNode[];
+}
+
+/**
+ * 树图聚焦：沿根到目标的路径展开所有祖先（含被折叠的分组节点），并给目标节点
+ * 非纯颜色的选中标识（加粗边框 + 光晕 + 更大符号 + 更粗标签）。返回新树，不修改原对象。
+ */
+function focusTreeOnNode(root: NativeTreeNode, targetId: string): NativeTreeNode {
+  const walk = (node: NativeTreeNode): { node: NativeTreeNode; found: boolean } => {
+    if (node.id === targetId) {
+      return {
+        found: true,
+        node: {
+          ...node,
+          collapsed: false,
+          symbolSize: (node.symbolSize || 12) + 4,
+          itemStyle: {
+            ...(node.itemStyle || {}),
+            borderColor: '#312e81',
+            borderWidth: 4,
+            shadowBlur: 16,
+            shadowColor: 'rgba(79, 70, 229, 0.55)',
+          },
+          label: {
+            ...(node.label || {}),
+            fontWeight: 700,
+            color: '#312e81',
+            backgroundColor: '#eef2ff',
+            borderColor: '#6366f1',
+            borderWidth: 1,
+            borderRadius: 4,
+          },
+        },
+      };
+    }
+    if (!node.children?.length) return { node, found: false };
+    let found = false;
+    const children = node.children.map((child) => {
+      const result = walk(child);
+      if (result.found) found = true;
+      return result.node;
+    });
+    if (!found) return { node, found: false };
+    return { found: true, node: { ...node, collapsed: false, children } };
+  };
+  return walk(root).node;
+}
+
+/** 在 ECharts 树图内部数据里按节点 id 找 dataIndex（用于不重建树数据时的 dispatch highlight）。 */
+function findTreeDataIndex(chart: echarts.ECharts, nodeId: string): number | null {
+  try {
+    const model = (chart as unknown as { getModel?: () => any }).getModel?.();
+    const tree = model?.getSeriesByIndex?.(0)?.getData?.()?.tree;
+    if (!tree?.root) return null;
+    const walk = (node: any): number | null => {
+      try {
+        const raw = node?.hostTree?.data?.getRawDataItem?.(node.dataIndex);
+        if (raw && raw.id === nodeId) return typeof node.dataIndex === 'number' ? node.dataIndex : null;
+      } catch { /* 单节点读取失败不影响继续遍历 */ }
+      for (const child of node?.children || []) {
+        const found = walk(child);
+        if (found != null) return found;
+      }
+      return null;
+    };
+    return walk(tree.root);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -582,6 +726,25 @@ function NodePopup({
   const cs = node.class_state;
   const diag = effectiveMode === 'teacher' ? cs?.prerequisite_diagnosis : st?.prerequisite_diagnosis;
   const firstWeakPre = diag?.weak_prerequisites?.[0]?.concept;
+  const firstWeakPreEntry = diag?.weak_prerequisites?.[0] || null;
+  const primaryLink = pickPrimaryKnowledgePointLink(getKnowledgePointLinks(st));
+  const primaryKpId = primaryLink?.knowledge_point_id || cs?.kp_id || null;
+  const primaryKpName = primaryLink?.knowledge_point || cs?.kp_name || null;
+  // label 与 kpName 对齐为知识点名（无 KP 时是节点名），旧调用方按 label 当 kpName 也不会错
+  const actionLabel = primaryKpName || node.label;
+  const nodeActionBase = {
+    label: actionLabel,
+    nodeId: st?.map_node_id || null,
+    kpId: primaryKpId,
+    kpName: primaryKpName || actionLabel,
+    graphNodeId: node.id,
+  };
+  const stStatus = st ? resolveDisplayStatus(st) : 'unassessed';
+  const stMeta = displayStatusMeta(stStatus);
+  const stStatusLabel = st ? (displayStatusLabel(st) || st.status_label) : '未评估';
+  const stMastery = st && stStatus !== 'unassessed' && st.mastery_level != null
+    ? Math.round(st.mastery_level * 100) : null;
+  const needsReview = Boolean(st && (stStatus === 'forgetting' || st.overdue));
 
   const renderGroup = (title: string, items: GraphExcerpt[]) => (
     items.length ? (
@@ -604,8 +767,8 @@ function NodePopup({
           <strong>{node.label}</strong>
           {node.type && <Tag style={{ marginInlineEnd: 0 }}>{node.type}</Tag>}
           {effectiveMode === 'student' && st && (
-            <Tag color={STUDENT_HEAT_META[st.status]?.color || '#94a3b8'} style={{ marginInlineEnd: 0 }}>
-              {st.status_label}
+            <Tag color={stMeta.color || '#94a3b8'} style={{ marginInlineEnd: 0 }}>
+              {stStatusLabel}
             </Tag>
           )}
           {effectiveMode === 'teacher' && cs && (
@@ -620,11 +783,12 @@ function NodePopup({
       {/* 学情状态与前置知识溯因 */}
       {effectiveMode === 'student' && st && (
         <div style={{ padding: '6px 0 8px', borderBottom: '1px solid #f0f0f0', fontSize: 12 }}>
-          {st.mastery_level != null ? (
+          {stMastery != null ? (
             <Space size={8} wrap>
-              <span>掌握估计 <strong>{Math.round(st.mastery_level * 100)}%</strong></span>
+              <span>掌握估计 <strong>{stMastery}%</strong></span>
               <span>证据 {st.evidence_count} 次</span>
-              {st.wrong_count > 0 && <Text type="danger">错 {st.wrong_count} 次</Text>}
+              <span>独立对 {st.correct_count ?? '—'} · 错 {st.wrong_count ?? '—'}</span>
+              {st.mistake_count != null && <span>错题本 {st.mistake_count} 题</span>}
               {st.bkt_p_known != null && <Text type="secondary">预测 {Math.round(st.bkt_p_known * 100)}%</Text>}
               {st.retrievability != null && (
                 <Text type={st.retrievability < 0.78 ? 'warning' : 'secondary'}>
@@ -637,7 +801,7 @@ function NodePopup({
             </Space>
           ) : (
             <Space size={6} wrap>
-              <Text type="secondary">尚无作答证据，点击下方开始学习或检测。</Text>
+              <Text type="secondary">尚无有效作答证据（未评估，不显示掌握百分比）；可先做基础检测。</Text>
               {(st.unlocks_count || 0) > 0 && (
                 <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>支撑后续 {st.unlocks_count} 项</Tag>
               )}
@@ -690,7 +854,10 @@ function NodePopup({
                   size="small"
                   type="primary"
                   icon={<SearchOutlined />}
-                  onClick={() => onAction({ type: 'teacher_drill', label: cs.kp_name || node.label, kpId: cs.kp_id })}
+                  onClick={() => onAction({
+                    type: 'teacher_drill', label: cs.kp_name || node.label,
+                    kpId: cs.kp_id, kpName: cs.kp_name || node.label,
+                  })}
                 >
                   下钻错题
                 </Button>
@@ -698,14 +865,20 @@ function NodePopup({
               <Button
                 size="small"
                 icon={<ThunderboltOutlined />}
-                onClick={() => onAction({ type: 'teacher_assign', label: cs?.kp_name || node.label, kpId: cs?.kp_id })}
+                onClick={() => onAction({
+                  type: 'teacher_assign', label: cs?.kp_name || node.label,
+                  kpId: cs?.kp_id, kpName: cs?.kp_name || node.label,
+                })}
               >
                 布置补练
               </Button>
               <Button
                 size="small"
                 icon={<FileAddOutlined />}
-                onClick={() => onAction({ type: 'teacher_plan', label: cs?.kp_name || node.label, kpId: cs?.kp_id })}
+                onClick={() => onAction({
+                  type: 'teacher_plan', label: cs?.kp_name || node.label,
+                  kpId: cs?.kp_id, kpName: cs?.kp_name || node.label,
+                })}
               >
                 带入教案
               </Button>
@@ -718,7 +891,10 @@ function NodePopup({
                   type="primary"
                   danger
                   icon={<BookOutlined />}
-                  onClick={() => onAction({ type: 'prereq', label: firstWeakPre })}
+                  onClick={() => onAction({
+                    type: 'prereq', label: firstWeakPre, kpName: firstWeakPre,
+                    kpId: prereqOwnKpId(firstWeakPreEntry),
+                  })}
                 >
                   补测先修：{firstWeakPre}
                 </Button>
@@ -727,14 +903,14 @@ function NodePopup({
                 size="small"
                 type={firstWeakPre ? 'default' : 'primary'}
                 icon={<SearchOutlined />}
-                onClick={() => onAction({ type: 'mistakes', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'mistakes', ...nodeActionBase })}
               >
                 看原答卷 / 步骤
               </Button>
               <Button
                 size="small"
                 icon={<ThunderboltOutlined />}
-                onClick={() => onAction({ type: 'practice', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'practice', ...nodeActionBase })}
               >
                 发起现场补测
               </Button>
@@ -747,7 +923,10 @@ function NodePopup({
                   type="primary"
                   danger
                   icon={<BookOutlined />}
-                  onClick={() => onAction({ type: 'prereq', label: firstWeakPre })}
+                  onClick={() => onAction({
+                    type: 'prereq', label: firstWeakPre, kpName: firstWeakPre,
+                    kpId: prereqOwnKpId(firstWeakPreEntry),
+                  })}
                 >
                   先补前置：{firstWeakPre}
                 </Button>
@@ -756,21 +935,30 @@ function NodePopup({
                 size="small"
                 type={firstWeakPre ? 'default' : 'primary'}
                 icon={<BookOutlined />}
-                onClick={() => onAction({ type: 'explain', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'explain', ...nodeActionBase })}
               >
                 AI 精讲
               </Button>
+              {needsReview && (
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  onClick={() => onAction({ type: 'review', ...nodeActionBase })}
+                >
+                  立即复测
+                </Button>
+              )}
               <Button
                 size="small"
                 icon={<FormOutlined />}
-                onClick={() => onAction({ type: 'adaptive_quiz', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'adaptive_quiz', ...nodeActionBase })}
               >
                 定制练题
               </Button>
               <Button
                 size="small"
                 icon={<AimOutlined />}
-                onClick={() => onAction({ type: 'plan', label: node.label, nodeId: st?.map_node_id })}
+                onClick={() => onAction({ type: 'plan', ...nodeActionBase })}
               >
                 纳入规划
               </Button>
@@ -803,6 +991,11 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   days = 30,
   compact = false,
   onAction,
+  focusedGraphNodeId,
+  hidePopup = false,
+  onNodeSelect,
+  refreshToken,
+  onGraphLoaded,
 }) => {
   const teacherViewStudent = mode === 'student' && Boolean(classId && studentId);
   const navigate = useNavigate();
@@ -826,9 +1019,52 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   const [colorMode, setColorMode] = useState<ColorMode>('heat');
   const [expandMode, setExpandMode] = useState<ExpandMode>('focus');
   const [extraVisibleIds, setExtraVisibleIds] = useState<string[]>([]);
-  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(focusedGraphNodeId ?? null);
+  /** 树图只在外部定位/搜索/切到树视图时展开路径；树内点击不重建数据（不破坏用户折叠状态） */
+  const [treeExpandTargetId, setTreeExpandTargetId] = useState<string | null>(focusedGraphNodeId ?? null);
   const [popup, setPopup] = useState<{ node: GraphNode; left: number; top: number } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<GraphFallbackNotice | null>(null);
   const chartReady = useRef(false);
+  const graphRequestSeq = useRef(0);
+  const hidePopupRef = useRef(hidePopup);
+  hidePopupRef.current = hidePopup;
+  const onNodeSelectRef = useRef(onNodeSelect);
+  onNodeSelectRef.current = onNodeSelect;
+  const onGraphLoadedRef = useRef(onGraphLoaded);
+  onGraphLoadedRef.current = onGraphLoaded;
+  const daysRef = useRef(days);
+  daysRef.current = days;
+  const focusedPropRef = useRef<string | null>(focusedGraphNodeId ?? null);
+  focusedPropRef.current = focusedGraphNodeId ?? null;
+  const scopeRef = useRef(`${subjectId}|${mode}|${classId || ''}|${studentId || ''}`);
+
+  // 外部受控 focus 同步到内部选中（异步加载完成后仍生效）；清空时一并关闭弹窗。
+  useEffect(() => {
+    if (focusedGraphNodeId === undefined) return;
+    const next = focusedGraphNodeId || null;
+    setFocusedNodeId((prev) => (prev === next ? prev : next));
+    setTreeExpandTargetId(next);
+    if (!next) setPopup(null);
+  }, [focusedGraphNodeId]);
+
+  // 学科 / 模式 / 班级 / 学生变化：清空局部展开与旧弹窗；受控 focus 交给父级同步。
+  useEffect(() => {
+    const key = `${subjectId}|${mode}|${classId || ''}|${studentId || ''}`;
+    if (scopeRef.current === key) return;
+    scopeRef.current = key;
+    setExtraVisibleIds([]);
+    setExpandMode('focus');
+    setPopup(null);
+    setLoadError(null);
+    setFallbackNotice(null);
+    if (focusedPropRef.current === null && focusedGraphNodeId === undefined) {
+      setFocusedNodeId(null);
+      setTreeExpandTargetId(null);
+    } else {
+      setTreeExpandTargetId(focusedPropRef.current);
+    }
+  }, [subjectId, mode, classId, studentId, focusedGraphNodeId]);
 
   const adjacency = useMemo(
     () => (graph?.nodes?.length ? buildAdjacency(graph.nodes, graph.edges || []) : new Map<string, Set<string>>()),
@@ -896,6 +1132,81 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     );
   }, [adjacency, visibleIdSet, graph]);
 
+  // 大图 focus：自动把目标 + 有限 1–2 跳相关节点加入可见集（异步加载完成后依然生效）
+  useEffect(() => {
+    if (!focusedNodeId || !graph?.nodes?.length) return;
+    if (view !== 'force' || !isLargeGraph || expandMode === 'all') return;
+    if (!adjacency.has(focusedNodeId)) return;
+    const ids = collectFocusNeighborhood(focusedNodeId, adjacency, compact ? 12 : 18);
+    setExtraVisibleIds((prev) => {
+      const prevSet = new Set(prev);
+      const missing = ids.filter((id) => !visibleIdSet.has(id) && !prevSet.has(id));
+      if (!missing.length) return prev;
+      return Array.from(new Set([...prev, ...missing]));
+    });
+  }, [focusedNodeId, graph, view, isLargeGraph, expandMode, adjacency, compact, visibleIdSet]);
+
+  // ---- 聚焦高亮：仅对已存在实例 dispatchAction，不 setOption、不重建实例/力导布局 ----
+  const visibleNodesRef = useRef<GraphNode[]>([]);
+  visibleNodesRef.current = visibleNodes;
+  const focusIdRef = useRef<string | null>(null);
+  focusIdRef.current = focusedNodeId;
+  const viewRef = useRef<GraphView>(view);
+  viewRef.current = view;
+  const lastHighlightedRef = useRef<number | null>(null);
+  const applyFocusHighlight = useCallback(() => {
+    const chart = chartInstance.current;
+    if (!chart) return;
+    const fid = focusIdRef.current;
+    let idx: number;
+    if (viewRef.current === 'tree') {
+      // 树图 dataIndex 是 ECharts 内部树节点序号：用内部 tree 反查，不重建数据/布局
+      idx = fid ? (findTreeDataIndex(chart, fid) ?? -1) : -1;
+    } else {
+      idx = fid ? visibleNodesRef.current.findIndex((n) => n.id === fid) : -1;
+    }
+    const prev = lastHighlightedRef.current;
+    if (prev != null && prev !== idx) {
+      try { chart.dispatchAction({ type: 'downplay', seriesIndex: 0, dataIndex: prev }); } catch { /* 图表重建后旧索引失效，忽略 */ }
+    }
+    if (idx >= 0) {
+      try { chart.dispatchAction({ type: 'highlight', seriesIndex: 0, dataIndex: idx }); } catch { /* 同上 */ }
+      lastHighlightedRef.current = idx;
+    } else {
+      lastHighlightedRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    applyFocusHighlight();
+  }, [focusedNodeId, visibleNodes, view, applyFocusHighlight]);
+
+  /** 统一的节点选择逻辑：搜索 Select、节点点击、外部受控 focus 后的选中摘要都走这里。 */
+  const selectNode = useCallback((
+    nodeId: string | null,
+    opts?: { openPopup?: boolean; offsetX?: number; offsetY?: number },
+  ) => {
+    const target = nodeId ? (graph?.nodes || []).find((n) => n.id === nodeId) || null : null;
+    setFocusedNodeId(nodeId);
+    onNodeSelectRef.current?.(target);
+    if (!target) { setPopup(null); return; }
+    if (!opts?.openPopup || hidePopupRef.current) { setPopup(null); return; }
+    const wrap = chartWrapRef.current;
+    const viewW = wrap?.clientWidth || 640;
+    const viewH = wrap?.clientHeight || 480;
+    const ox = Number(opts.offsetX ?? 24);
+    const oy = Number(opts.offsetY ?? 24);
+    const boxW = 350;
+    const boxH = 300;
+    let left = ox + 14;
+    let top = oy + 14;
+    if (left + boxW > viewW - 8) left = Math.max(8, ox - boxW - 14);
+    if (top + boxH > viewH - 8) top = Math.max(8, oy - boxH - 14);
+    setPopup({ node: target, left, top });
+  }, [graph]);
+  const selectNodeRef = useRef(selectNode);
+  selectNodeRef.current = selectNode;
+
   const resolveBaseColor = useCallback((n: GraphNode) => {
     if (colorMode === 'heat') {
       if (effectiveMode === 'teacher' && n.class_state) {
@@ -907,8 +1218,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         };
       }
       if (effectiveMode === 'student' && n.learning_state) {
-        const meta = STUDENT_HEAT_META[n.learning_state.status] || STUDENT_HEAT_META.unassessed;
-        const alert = n.learning_state.status === 'forgetting' || n.learning_state.status === 'weak';
+        const displayStatus = resolveDisplayStatus(n.learning_state);
+        const meta = displayStatusMeta(displayStatus);
+        const alert = displayStatus === 'forgetting' || displayStatus === 'weak';
         return {
           color: meta.color,
           borderColor: alert ? (meta.border || '#ffffff') : '#ffffff',
@@ -932,9 +1244,16 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     };
   }, [resolveBaseColor]);
 
+  // 树图只在 tree 视图构建；聚焦时沿路径展开并给目标非颜色选中标识（不重建 ECharts 实例）。
+  const treeRootBase = useMemo(
+    () => (view === 'tree' && graph?.nodes?.length
+      ? buildNativeTree(graph.nodes, graph.edges || [], resolveBaseColor)
+      : null),
+    [view, graph, resolveBaseColor],
+  );
   const nativeTreeRoot = useMemo(
-    () => (graph?.nodes?.length ? buildNativeTree(graph.nodes, graph.edges || [], resolveBaseColor) : null),
-    [graph, resolveBaseColor],
+    () => (treeRootBase && treeExpandTargetId ? focusTreeOnNode(treeRootBase, treeExpandTargetId) : treeRootBase),
+    [treeRootBase, treeExpandTargetId],
   );
 
   const stopPolling = useCallback(() => {
@@ -944,82 +1263,159 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     }
   }, []);
 
+  /**
+   * 加载图谱（带请求序号，旧响应绝不覆盖新结果）。
+   * 学情/班级叠加失败或未覆盖时回退公共课程概念图，并给出明确 fallback 提示；
+   * 学生图谱不读取 days（days 只用于教师班级时间范围），days 变化不会触发重建。
+   */
   const loadGraph = useCallback(async () => {
+    const seq = ++graphRequestSeq.current;
+    const commitNodes = (nodes: GraphNode[] | null) => {
+      if (seq !== graphRequestSeq.current) return;
+      setLoading(false);
+      onGraphLoadedRef.current?.(nodes || []);
+    };
     if (!subjectId) {
       setGraph(null);
       setLoading(false);
+      setLoadError(null);
+      setFallbackNotice(null);
+      onGraphLoadedRef.current?.([]);
       return;
     }
     setLoading(true);
+    setLoadError(null);
     setPopup(null);
-    setExtraVisibleIds([]);
-    setFocusedNodeId(null);
-    setExpandMode('focus');
-    try {
-      if (effectiveMode === 'teacher' && classId) {
-        const res = await getClassAnalyticsGraph(classId, days);
-        const overlay = res?.data;
-        if (overlay?.exists && overlay.graph?.nodes?.length) {
-          setGraph(overlay.graph);
-          setRootCauses(overlay.root_causes || []);
-          const covered = (overlay.summary?.covered_nodes || 0) > 0;
-          setHasHeatData(covered);
-          setColorMode(covered ? 'heat' : 'type');
-          return;
-        }
-      } else if (effectiveMode === 'student' && teacherViewStudent && classId && studentId) {
-        const res = await getTeacherStudentGraph(classId, studentId);
-        const overlay = res?.data;
-        if (overlay?.exists && overlay.graph?.nodes?.length) {
-          setGraph(overlay.graph);
-          setRootCauses(overlay.root_causes || []);
-          setRecommendedChain(overlay.recommended_chain || []);
-          const covered = (overlay.summary?.covered_nodes || 0) > 0;
-          setHasHeatData(covered);
-          setColorMode(covered ? 'heat' : 'type');
-          return;
-        }
-      } else if (effectiveMode === 'student' && isLoggedIn()) {
-        const res = await getStudentKnowledgeGraph(subjectId);
-        const overlay = res?.data;
-        if (overlay?.exists && overlay.graph?.nodes?.length) {
-          setGraph(overlay.graph);
-          setRootCauses(overlay.root_causes || []);
-          setRecommendedChain(overlay.recommended_chain || []);
-          const covered = (overlay.summary?.covered_nodes || 0) > 0;
-          setHasHeatData(covered);
-          setColorMode(covered ? 'heat' : 'type');
-          return;
-        }
-      }
-      const res = await getKnowledgeGraph(subjectId);
-      const data = res?.data ?? res;
-      if (data?.nodes) {
-        setGraph(data);
+    setFallbackNotice(null);
+    const fallbackToPublic = async (notice: GraphFallbackNotice | null) => {
+      try {
+        const res = await getKnowledgeGraph(subjectId);
+        if (seq !== graphRequestSeq.current) return;
+        const data = res?.data ?? res;
         setRootCauses([]);
         setRecommendedChain([]);
         setHasHeatData(false);
         setColorMode('type');
-      } else {
+        setFallbackNotice(notice);
+        if (data?.nodes?.length) {
+          setGraph({ nodes: data.nodes, edges: data.edges || [], stats: data.stats });
+          commitNodes(data.nodes);
+        } else {
+          setGraph(null);
+          // 没有图谱是合法的空状态（不是加载失败）：交给 graph-empty 明确呈现
+          setLoadError(null);
+          commitNodes([]);
+        }
+      } catch (error) {
+        if (seq !== graphRequestSeq.current) return;
+        const status = (error as { response?: { status?: number } } | null)?.response?.status;
         setGraph(null);
         setRootCauses([]);
         setRecommendedChain([]);
+        setHasHeatData(false);
+        setColorMode('type');
+        setFallbackNotice(notice);
+        if (status === 404) {
+          // 课程概念图尚未生成（404）是合法空状态，不是加载失败：交给 graph-empty 明示
+          setLoadError(null);
+        } else {
+          setLoadError('知识图谱加载失败：个人学情与课程概念图均无法读取，请检查网络后重试。');
+        }
+        commitNodes([]);
       }
+    };
+    try {
+      if (effectiveMode === 'teacher' && classId) {
+        let overlay: any = null;
+        let overlayFailed = false;
+        try {
+          const res = await getClassAnalyticsGraph(classId, daysRef.current);
+          if (seq !== graphRequestSeq.current) return;
+          overlay = res?.data;
+        } catch {
+          overlayFailed = true;
+        }
+        if (seq !== graphRequestSeq.current) return;
+        if (overlay?.exists && overlay.graph?.nodes?.length) {
+          setGraph(overlay.graph);
+          setRootCauses(overlay.root_causes || []);
+          setRecommendedChain([]);
+          const covered = (overlay.summary?.covered_nodes || 0) > 0;
+          setHasHeatData(covered);
+          setColorMode(covered ? 'heat' : 'type');
+          setFallbackNotice(covered ? null : {
+            kind: 'class_uncovered',
+            title: '当前为课程概念图，班级学情暂不可用',
+            description: '暂未匹配到带有效作答证据的节点；先按课程概念关系查看。',
+          });
+          commitNodes(overlay.graph.nodes);
+          return;
+        }
+        await fallbackToPublic({
+          kind: overlayFailed ? 'class_failed' : 'class_uncovered',
+          title: '当前为课程概念图，班级学情暂不可用',
+          description: overlayFailed
+            ? '班级学情图谱加载失败，已回退到课程概念图。'
+            : '班级学情图谱尚未生成或暂无可用节点，已回退到课程概念图。',
+        });
+        return;
+      }
+      if (effectiveMode === 'student') {
+        const useTeacherStudentView = Boolean(teacherViewStudent && classId && studentId);
+        let overlay: any = null;
+        let overlayFailed = false;
+        if (useTeacherStudentView || isLoggedIn()) {
+          try {
+            const res = useTeacherStudentView
+              ? await getTeacherStudentGraph(classId as string, studentId as string)
+              : await getStudentKnowledgeGraph(subjectId);
+            if (seq !== graphRequestSeq.current) return;
+            overlay = res?.data;
+          } catch {
+            overlayFailed = true;
+          }
+        }
+        if (seq !== graphRequestSeq.current) return;
+        if (overlay?.exists && overlay.graph?.nodes?.length) {
+          setGraph(overlay.graph);
+          setRootCauses(overlay.root_causes || []);
+          setRecommendedChain(overlay.recommended_chain || []);
+          const covered = (overlay.summary?.covered_nodes || 0) > 0;
+          setHasHeatData(covered);
+          setColorMode(covered ? 'heat' : 'type');
+          setFallbackNotice(covered ? null : {
+            kind: 'personal_uncovered',
+            title: '当前为课程概念图，个人掌握暂不可用',
+            description: useTeacherStudentView
+              ? '该生暂无与图谱节点匹配的作答证据，先按课程概念关系查看。'
+              : '暂无与图谱节点匹配的作答证据，先按课程概念关系查看。',
+          });
+          commitNodes(overlay.graph.nodes);
+          return;
+        }
+        if (!useTeacherStudentView && !isLoggedIn()) {
+          // 未登录访客没有个人学情：按概念图展示，不谎称『个人掌握暂不可用』
+          await fallbackToPublic(null);
+          return;
+        }
+        await fallbackToPublic({
+          kind: overlayFailed ? 'personal_failed' : 'personal_unavailable',
+          title: '当前为课程概念图，个人掌握暂不可用',
+          description: overlayFailed
+            ? '个人学情图谱加载失败，已回退到课程概念图。'
+            : '尚未生成个人学情图谱或暂无可匹配证据，已回退到课程概念图。',
+        });
+        return;
+      }
+      // concept 模式：直接公共概念图
+      await fallbackToPublic(null);
     } catch {
-      try {
-        const res = await getKnowledgeGraph(subjectId);
-        const data = res?.data ?? res;
-        setGraph(data?.nodes ? data : null);
-      } catch {
-        setGraph(null);
-      }
-      setRootCauses([]);
-      setRecommendedChain([]);
-      setHasHeatData(false);
-    } finally {
-      setLoading(false);
+      if (seq !== graphRequestSeq.current) return;
+      setGraph(null);
+      setLoadError('知识图谱加载失败，请稍后重试。');
+      commitNodes([]);
     }
-  }, [subjectId, effectiveMode, classId, studentId, teacherViewStudent, days]);
+  }, [subjectId, effectiveMode, classId, studentId, teacherViewStudent]);
 
   const handleAction = useCallback((action: KnowledgeGraphAction) => {
     setPopup(null);
@@ -1027,17 +1423,13 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       onAction(action);
       return;
     }
-    if (
-      action.type === 'explain'
-      || action.type === 'practice'
-      || action.type === 'prereq'
-      || action.type === 'adaptive_quiz'
-      || action.type === 'plan'
-    ) {
+    if (action.type === 'explain' || action.type === 'practice' || action.type === 'prereq'
+      || action.type === 'review' || action.type === 'adaptive_quiz' || action.type === 'plan') {
       const qs = new URLSearchParams();
       qs.set('subject', subjectId);
+      const kpName = action.kpName || action.label;
+      if (kpName) qs.set('kp', kpName);
       if (action.nodeId) qs.set('node', action.nodeId);
-      if (action.label) qs.set('kp', action.label);
       qs.set('action', action.type);
       navigate(`/student?${qs.toString()}`);
     }
@@ -1106,10 +1498,12 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     }
   };
 
+  // 学生图谱的请求不读取 days：只有教师班级视图的时间范围变化才触发重载。
+  const teacherDaysKey = effectiveMode === 'teacher' && classId ? days : null;
   useEffect(() => {
     loadGraph();
     return () => stopPolling();
-  }, [loadGraph, stopPolling]);
+  }, [loadGraph, refreshToken, teacherDaysKey, stopPolling]);
 
   const applyZoom = useCallback((factor: number) => {
     if (!chartInstance.current) return;
@@ -1126,19 +1520,16 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   }, [visibleNodes.length, compact, view]);
 
   const handleSearchLocate = useCallback((nodeId: string | undefined) => {
-    setFocusedNodeId(nodeId || null);
-    if (!nodeId || !graph?.nodes?.length) {
+    if (!nodeId) {
+      setFocusedNodeId(null);
+      setTreeExpandTargetId(null);
+      onNodeSelectRef.current?.(null);
       setPopup(null);
       return;
     }
-    const target = graph.nodes.find((n) => n.id === nodeId);
-    if (!target) return;
-    if (view === 'force' && !visibleIdSet.has(nodeId)) {
-      const neighbors = [...(adjacency.get(nodeId) || [])].slice(0, 6);
-      setExtraVisibleIds((prev) => Array.from(new Set([...prev, nodeId, ...neighbors])));
-    }
-    setPopup({ node: target, left: 16, top: 16 });
-  }, [graph, view, visibleIdSet, adjacency]);
+    setTreeExpandTargetId(nodeId);
+    selectNode(nodeId, { openPopup: true, offsetX: 2, offsetY: 2 });
+  }, [selectNode]);
 
   // 实例生命周期与数据更新分离（FE-03）：此前渲染 effect 的 cleanup 会 dispose，
   // 任何展开/聚焦/配色变化都销毁重建整个 ECharts 实例。现在实例只在卸载/容器更换/
@@ -1190,9 +1581,10 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             const lines = [`<b>${node.label}</b>${node.type ? ` <span style="color:#64748b">(${node.type})</span>` : ''}`];
             if (effectiveMode === 'student' && node.learning_state) {
               const s = node.learning_state;
-              lines.push(s.mastery_level != null
-                ? `掌握：${s.status_label}（约 ${Math.round(s.mastery_level * 100)}%）`
-                : '掌握：暂未评估');
+              const displayStatus = resolveDisplayStatus(s);
+              lines.push(displayStatus !== 'unassessed' && s.mastery_level != null
+                ? `掌握：${displayStatusLabel(s)}（约 ${Math.round(s.mastery_level * 100)}%）`
+                : `掌握：${displayStatusLabel(s) || '未评估'}（暂无掌握百分比）`);
             } else if (effectiveMode === 'teacher' && node.class_state) {
               const c = node.class_state;
               lines.push(c.attempt_count > 0 && c.wrong_rate != null
@@ -1282,6 +1674,13 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                 },
                 emphasis: {
                   focus: 'descendant' as const,
+                  itemStyle: {
+                    borderColor: '#312e81',
+                    borderWidth: 4,
+                    shadowBlur: 16,
+                    shadowColor: 'rgba(79, 70, 229, 0.55)',
+                  },
+                  label: { show: true, fontWeight: 700, color: '#312e81', backgroundColor: '#eef2ff' },
                   lineStyle: { color: '#6366f1', width: 2.2 },
                 },
               },
@@ -1355,8 +1754,14 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                 },
                 emphasis: {
                   focus: 'adjacency' as const,
-                  scale: 1.12,
-                  label: { show: true, fontWeight: 600 },
+                  scale: 1.26,
+                  itemStyle: {
+                    borderColor: '#312e81',
+                    borderWidth: 4,
+                    shadowBlur: 18,
+                    shadowColor: 'rgba(79, 70, 229, 0.55)',
+                  },
+                  label: { show: true, fontWeight: 700, fontSize: 13, color: '#312e81', backgroundColor: '#eef2ff', padding: [3, 6], borderRadius: 4 },
                   edgeLabel: { show: true, fontSize: 11, color: '#4f46e5', backgroundColor: '#ffffff', padding: [1, 4], borderRadius: 3 },
                   lineStyle: { color: '#6366f1', opacity: 1, width: 2.2 },
                 },
@@ -1371,29 +1776,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
 
       chartInstance.current.setOption(option, true);
       chartInstance.current.resize();
-
-      if (view === 'force' && focusedNodeId) {
-        const idx = visibleNodes.findIndex((n) => n.id === focusedNodeId);
-        if (idx >= 0) {
-          chartInstance.current.dispatchAction({ type: 'highlight', seriesIndex: 0, dataIndex: idx });
-        }
-      }
-
-      const openPopupAt = (node: GraphNode, params: any) => {
-        const ev = params.event?.event || params.event;
-        const wrap = chartWrapRef.current;
-        const viewW = wrap?.clientWidth || 640;
-        const viewH = wrap?.clientHeight || 480;
-        const ox = Number(ev?.offsetX ?? 24);
-        const oy = Number(ev?.offsetY ?? 24);
-        const boxW = 350;
-        const boxH = 300;
-        let left = ox + 14;
-        let top = oy + 14;
-        if (left + boxW > viewW - 8) left = Math.max(8, ox - boxW - 14);
-        if (top + boxH > viewH - 8) top = Math.max(8, oy - boxH - 14);
-        setPopup({ node, left, top });
-      };
+      // 新 option 会清空 emphasis 状态：重置索引后仅补一次 highlight（不重新 setOption）
+      lastHighlightedRef.current = null;
+      applyFocusHighlight();
 
       chartInstance.current.off('graphroam');
       chartInstance.current.on('graphroam', (params: any) => {
@@ -1411,11 +1796,22 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
           setPopup(null);
           return;
         }
-        // 层级树视图里，有子节点的分支单击由 ECharts 原生展开/收起；叶子节点单击直接弹诊断卡
+        const ev = params.event?.event || params.event;
+        const offsetX = Number(ev?.offsetX ?? 24);
+        const offsetY = Number(ev?.offsetY ?? 24);
+        // 层级树视图里，有子节点的分支单击由 ECharts 原生展开/收起；仍同步选中并回调 onNodeSelect。
         if (view === 'tree' && dataObj.children?.length) {
+          const target = graph?.nodes?.find((n) => n.id === node.id) || node;
+          setFocusedNodeId(node.id);
+          onNodeSelectRef.current?.(target);
           return;
         }
-        openPopupAt(node, params);
+        if (view === 'force') setTreeExpandTargetId(node.id);
+        selectNodeRef.current(node.id, {
+          openPopup: !hidePopupRef.current,
+          offsetX,
+          offsetY,
+        });
       });
 
       chartInstance.current.off('dblclick');
@@ -1427,7 +1823,11 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         if (view === 'force') {
           expandNodeNeighbors(node.id);
         } else {
-          openPopupAt(node, params);
+          selectNodeRef.current(node.id, {
+            openPopup: !hidePopupRef.current,
+            offsetX: Number((params.event?.event || params.event)?.offsetX ?? 24),
+            offsetY: Number((params.event?.event || params.event)?.offsetY ?? 24),
+          });
         }
       });
     }, delay);
@@ -1435,7 +1835,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
     return () => {
       clearTimeout(timer);
     };
-  }, [graph, visibleNodes, visibleEdges, hubId, view, nativeTreeRoot, colorMode, compact, effectiveMode, resolveForceNodeStyle, hiddenCountOf, expandNodeNeighbors, focusedNodeId]);
+  }, [graph, visibleNodes, visibleEdges, hubId, view, nativeTreeRoot, colorMode, compact, effectiveMode, resolveForceNodeStyle, hiddenCountOf, expandNodeNeighbors, applyFocusHighlight]);
 
   useEffect(() => {
     const handleResize = () => chartInstance.current?.resize();
@@ -1453,20 +1853,43 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       <div style={{ height: 12 }} />
       <SkeletonCard height={260} />
     </div>
+  ) : loadError ? (
+    <div data-testid="graph-load-error" style={{ padding: '20px 4px' }}>
+      <Alert
+        type="error"
+        showIcon
+        message="知识图谱加载失败"
+        description={loadError}
+        action={(
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadGraph()} data-testid="graph-load-retry">
+            重试
+          </Button>
+        )}
+      />
+    </div>
   ) : !graph?.nodes?.length ? (
-    <Empty
-      description={
-        <div>
-          <div>暂无知识图谱</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            点击右上角「生成知识图谱」后，可叠加{effectiveMode === 'teacher' ? '班级错题热力与前置溯因' : '个人掌握度热力、前置溯因与检索增强'}
-          </Text>
-        </div>
-      }
-      style={{ padding: 36 }}
-    />
+    <div data-testid="graph-empty">
+      <Empty
+        description={
+          <div>
+            <div>暂无知识图谱</div>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {fallbackNotice
+                ? `${fallbackNotice.title}：${fallbackNotice.description}`
+                : `点击右上角「生成知识图谱」后，可叠加${effectiveMode === 'teacher' ? '班级错题热力与前置溯因' : '个人掌握度热力、前置溯因与检索增强'}`}
+            </Text>
+          </div>
+        }
+        style={{ padding: 36 }}
+      />
+    </div>
   ) : (
     <>
+      {fallbackNotice && (
+        <div data-testid="graph-fallback-notice" style={{ marginBottom: 10 }}>
+          <Alert type="info" showIcon message={fallbackNotice.title} description={fallbackNotice.description} />
+        </div>
+      )}
       {rootCauses.length > 0 && (
         <Alert
           type="warning"
@@ -1477,6 +1900,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             <Space direction="vertical" size={4} style={{ width: '100%' }}>
               {rootCauses.slice(0, 2).map((rc) => {
                 const firstPre = rc.weak_prerequisites?.[0]?.concept;
+                const firstPreEntry = rc.weak_prerequisites?.[0];
                 return (
                   <Space key={rc.concept} size={6} wrap>
                     <Text style={{ fontSize: 12 }}>{rc.summary}</Text>
@@ -1487,8 +1911,8 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                         style={{ padding: 0, height: 'auto' }}
                         onClick={() => handleAction(
                           effectiveMode === 'teacher'
-                            ? { type: 'teacher_assign', label: firstPre }
-                            : { type: 'prereq', label: firstPre },
+                            ? { type: 'teacher_assign', label: firstPre, kpName: firstPre, kpId: prereqOwnKpId(firstPreEntry) }
+                            : { type: 'prereq', label: firstPre, kpName: firstPre, kpId: prereqOwnKpId(firstPreEntry) },
                         )}
                       >
                         {effectiveMode === 'teacher' ? `给全班补练「${firstPre}」` : `先补前置「${firstPre}」`}
@@ -1502,7 +1926,8 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         />
       )}
 
-      {effectiveMode === 'student' && recommendedChain.length > 0 && (
+      {/* 推荐学习链是学生专属；教师查看学生视角只保留证据面板操作，不显示学生 plan / 学习链 */}
+      {effectiveMode === 'student' && !teacherViewStudent && recommendedChain.length > 0 && (
         <div
           style={{
             marginBottom: 10,
@@ -1528,9 +1953,12 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
                     type="text"
                     style={{ padding: '0 6px', height: 24, fontSize: 12 }}
                     onClick={() => handleAction({
-                      type: (step.action as any) || 'explain',
+                      type: toStudentGraphActionType(step.action),
                       label: step.concept,
-                      nodeId: step.node_id,
+                      kpName: step.concept,
+                      kpId: step.knowledge_point_id || null,
+                      nodeId: step.map_node_id || step.node_id || null,
+                      graphNodeId: step.graph_node_id || null,
                     })}
                   >
                     <strong>{step.step_no}.{step.phase_label}</strong> {step.concept}
@@ -1546,7 +1974,10 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             onClick={() => handleAction({
               type: 'plan',
               label: recommendedChain[0]?.concept || '',
-              nodeId: recommendedChain[0]?.node_id,
+              kpName: recommendedChain[0]?.concept || '',
+              kpId: recommendedChain[0]?.knowledge_point_id || null,
+              nodeId: recommendedChain[0]?.map_node_id || recommendedChain[0]?.node_id || null,
+              graphNodeId: recommendedChain[0]?.graph_node_id || null,
             })}
           >
             生成 AI 规划 →
@@ -1562,7 +1993,9 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             value={view}
             onChange={(next) => {
               setPopup(null);
-              setView(next as GraphView);
+              const nextView = next as GraphView;
+              if (nextView === 'tree') setTreeExpandTargetId(focusedNodeId);
+              setView(nextView);
             }}
             options={[
               { label: '关系网', value: 'force' },
@@ -1599,17 +2032,21 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
         </Space>
 
         <Space size={6} wrap>
-          <Select
-            size="small"
-            showSearch
-            allowClear
-            placeholder="搜索定位概念…"
-            style={{ width: 175 }}
-            value={focusedNodeId || undefined}
-            optionFilterProp="label"
-            onChange={(val) => handleSearchLocate(val as string | undefined)}
-            options={graph.nodes.map((n) => ({ value: n.id, label: n.label }))}
-          />
+          <span data-testid="graph-search-select" style={{ display: 'inline-block' }}>
+            <span data-testid="knowledge-graph-search" style={{ display: 'inline-block' }}>
+              <Select
+              size="small"
+              showSearch
+              allowClear
+              placeholder="搜索定位概念…"
+              style={{ width: 175 }}
+              value={focusedNodeId || undefined}
+              optionFilterProp="label"
+              onChange={(val) => handleSearchLocate(val as string | undefined)}
+                options={graph.nodes.map((n) => ({ value: n.id, label: n.label }))}
+              />
+            </span>
+          </span>
           <Tooltip title="放大">
             <Button size="small" icon={<ZoomInOutlined />} onClick={() => applyZoom(1.22)} />
           </Tooltip>
@@ -1628,7 +2065,7 @@ const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
           className="kg-chart"
           style={{ height: chartHeight }}
         />
-        {popup && (
+        {popup && !hidePopup && (
           <NodePopup
             node={popup.node}
             left={popup.left}

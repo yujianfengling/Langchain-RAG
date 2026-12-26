@@ -500,14 +500,14 @@ class TestLearningLoopMainline(Phase1LoopTestBase):
         mastery = self._req("GET", "/api/student/mastery",
                             token=token, params={"subject_id": SUBJECT}).json()["data"]
         point = next(p for p in mastery["points"] if p["knowledge_point"] == KP)
-        # 独立证据仍为 1 次；复习重做单独计（1 对 1 错）
+        # 独立证据仍为 1 次；每题最新一次有效复习才是当前表现（q2 最新为复习答对）
         self.assertEqual(point["evidence_count"], 1)
         self.assertEqual(point["independent_correct_count"], 0)
         self.assertEqual(point["independent_wrong_count"], 1)
         self.assertEqual(point["review_correct_count"], 1)
-        self.assertEqual(point["review_wrong_count"], 1)
-        # 加权估计：独立(0对1错)*1.0 + 复习(1对1错)*0.5 → (0.5+1)/(2.0+2)
-        self.assertAlmostEqual(point["mastery_level"], 0.375, places=3)
+        self.assertEqual(point["review_wrong_count"], 0)
+        # 加权估计：独立(0对1错)*1.0 + 最新复习(1对0错)*0.5 → (0.5+1)/(1.5+2)=0.4286
+        self.assertAlmostEqual(point["mastery_level"], 0.4286, places=3)
         self.assertFalse(point["consolidated"], "仅一次复习答对，不应认定长期掌握")
 
         # 12) 首页同步展示：统计、错题数、最近位置

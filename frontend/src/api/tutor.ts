@@ -239,6 +239,169 @@ export const listQuestionsForPoint = async (
   return (res?.data ?? res)?.questions ?? [];
 };
 
+/* ==================== 阶段一返工 P1-2c / P1-3 / P1-4：练习选题扩展契约 ==================== */
+
+export interface PracticeAttemptSummary {
+  id?: string;
+  attempt_id?: string;
+  question_id?: string;
+  attempt_no?: number;
+  attempt_kind?: string;
+  is_correct?: boolean | number | null;
+  grade_status?: string;
+  result_status?: string;
+  user_answer?: string | null;
+  user_answer_text?: string | null;
+  used_hint?: boolean;
+  revealed_answer?: boolean;
+  error_code?: string | null;
+  error_label?: string | null;
+  ai_feedback?: string | null;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PracticeQuestionItem {
+  id: string;
+  question: string;
+  type?: string;
+  options?: any[];
+  knowledge_point?: string | null;
+  knowledge_point_id?: string | null;
+  node_id?: string | null;
+  /** answerable: null；history: 最新作答；review: null（刻意不锁提交） */
+  attempt?: PracticeAttemptSummary | null;
+  /** review/history 均带最新作答摘要（脱敏，无标准答案） */
+  latest_attempt?: PracticeAttemptSummary | null;
+  attempt_count?: number;
+  [key: string]: any;
+}
+
+export type PracticeQuestionState = 'ready' | 'exhausted' | 'empty' | 'invalid_kp' | 'ambiguous_kp';
+
+export interface PracticeQuestionSet {
+  mode: 'answerable' | 'review';
+  state: PracticeQuestionState;
+  kp: { knowledge_point_id?: string | null; knowledge_point?: string | null } | null;
+  requested: { kp_id?: string | null; knowledge_point?: string | null };
+  questions: PracticeQuestionItem[];
+  history_questions: PracticeQuestionItem[];
+  counts: { total: number; answerable: number; history: number };
+  warnings: string[];
+  /** true 表示后端尚未部署扩展契约，由前端按旧 {questions} 响应做只读兼容；不影响查询失败语义 */
+  legacy?: boolean;
+}
+
+export interface ListPracticeQuestionsParams {
+  subjectId: string;
+  /** 权威：规范 KP ID。提供后不再用名称查询（名称仅用于旧链接唯一匹配后的恢复） */
+  kpId?: string | null;
+  knowledgePoint?: string | null;
+  view?: 'answerable' | 'review';
+  limit?: number;
+}
+
+function asPracticeAttempt(raw: any): PracticeAttemptSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  return raw as PracticeAttemptSummary;
+}
+
+/** 把后端扩展契约 / 旧版 {questions} 统一成 PracticeQuestionSet（旧版仅用于兼容期，不改变失败语义）。 */
+export const listPracticeQuestions = async (params: ListPracticeQuestionsParams): Promise<PracticeQuestionSet> => {
+  const view: 'answerable' | 'review' = params.view === 'review' ? 'review' : 'answerable';
+  const limit = params.limit ?? 20;
+  const query: Record<string, any> = {
+    subject_id: params.subjectId,
+    practice: 1,
+    view,
+    limit,
+  };
+  if (params.kpId) query.kp_id = params.kpId;
+  else if (params.knowledgePoint) query.knowledge_point = params.knowledgePoint;
+  const res: any = await apiClient.get('/quiz/questions', { params: query });
+  const data = res?.data ?? res ?? {};
+  const requested = {
+    kp_id: params.kpId || (data?.requested?.kp_id ?? null),
+    knowledge_point: params.knowledgePoint || (data?.requested?.knowledge_point ?? null),
+  };
+  if (Array.isArray(data?.questions) && (data?.state || data?.mode)) {
+    const questions: PracticeQuestionItem[] = data.questions.map((q: any) => ({
+      ...q,
+      id: String(q.id),
+      question: q.question || q.stem || '',
+      attempt: asPracticeAttempt(q.attempt),
+      latest_attempt: asPracticeAttempt(q.latest_attempt),
+    }));
+    const history: PracticeQuestionItem[] = (Array.isArray(data.history_questions) ? data.history_questions : []).map((q: any) => ({
+      ...q,
+      id: String(q.id),
+      question: q.question || q.stem || '',
+      attempt: asPracticeAttempt(q.attempt),
+      latest_attempt: asPracticeAttempt(q.latest_attempt || q.attempt),
+    }));
+    const counts = data.counts || {};
+    return {
+      mode: data.mode === 'review' ? 'review' : 'answerable',
+      state: (data.state || 'empty') as PracticeQuestionState,
+      kp: data.kp || null,
+      requested,
+      questions,
+      history_questions: history,
+      counts: {
+        total: Number(counts.total ?? questions.length + history.length),
+        answerable: Number(counts.answerable ?? questions.length),
+        history: Number(counts.history ?? history.length),
+      },
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+    };
+  }
+  // 兼容期：旧接口只返回 {questions:[...]}（含 attempt 的最新作答，可能带标准答案字段，仅作只读展示不做判分依据）
+  const all: PracticeQuestionItem[] = (Array.isArray(data?.questions) ? data.questions : []).map((q: any) => ({
+    ...q,
+    id: String(q.id),
+    question: q.question || q.stem || '',
+    attempt: asPracticeAttempt(q.attempt),
+    latest_attempt: asPracticeAttempt(q.latest_attempt || q.attempt),
+  }));
+  const attempted = all.filter((q) => q.attempt || q.latest_attempt || (q.attempt_count || 0) > 0);
+  if (view === 'review') {
+    const reviewQuestions = attempted.map((q) => ({
+      ...q,
+      attempt: null,
+      latest_attempt: asPracticeAttempt(q.latest_attempt || q.attempt),
+      attempt_count: q.attempt_count || 1,
+    }));
+    return {
+      mode: 'review',
+      state: reviewQuestions.length ? 'ready' : 'empty',
+      kp: null,
+      requested,
+      questions: reviewQuestions,
+      history_questions: attempted,
+      counts: { total: all.length, answerable: 0, history: attempted.length },
+      warnings: [],
+      legacy: true,
+    };
+  }
+  const answerable = all.filter((q) => !q.attempt && !q.latest_attempt && !(q.attempt_count || 0));
+  const history = attempted.map((q) => ({
+    ...q,
+    attempt: asPracticeAttempt(q.attempt || q.latest_attempt),
+    latest_attempt: asPracticeAttempt(q.latest_attempt || q.attempt),
+  }));
+  return {
+    mode: 'answerable',
+    state: answerable.length ? 'ready' : history.length ? 'exhausted' : 'empty',
+    kp: null,
+    requested,
+    questions: answerable.map((q) => ({ ...q, attempt: null, latest_attempt: null })),
+    history_questions: history,
+    counts: { total: all.length, answerable: answerable.length, history: history.length },
+    warnings: [],
+    legacy: true,
+  };
+};
+
 export const deleteTurn = async (turnId: string): Promise<boolean> => {
   const res: any = await apiClient.delete('/tutor/turns/' + turnId);
   return Boolean((res?.data ?? res)?.deleted);

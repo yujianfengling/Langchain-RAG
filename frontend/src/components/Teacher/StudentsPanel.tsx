@@ -55,8 +55,16 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   // 作答明细 / 教师改判（2026-10-04）+ 四分区个人档案（融合扩展 2026-12-20）
-  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpFilter?: string } | null>(null);
+  // 答卷筛选入口统一传“稳定知识点 ID + 名称”（不再用名称子串筛选）
+  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpId?: string | null; kpName?: string | null } | null>(null);
   const [profileFor, setProfileFor] = useState<{ id: string; name: string; classId: string } | null>(null);
+  // 改判 / 补测后让仍打开的个人档案抽屉刷新档案 + 图谱（保留当前节点/KP/视图）
+  const [profileRefresh, setProfileRefresh] = useState(0);
+
+  // 父级切换学生：立即关闭上一对象的答卷/改判子弹窗，绝不让旧 attempts 留在新对象上。
+  useEffect(() => {
+    setAttemptsFor(null);
+  }, [profileFor?.id, profileFor?.classId]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -278,7 +286,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
                   <Space wrap>
                     {detail.weak_points.map((w, i) => (
                       <Tag color="error" key={i}>
-                        {String((w as any).knowledge_point || (w as any).name || JSON.stringify(w))}
+                        {String((w as any).knowledge_point || (w as any).name || '未命名知识点')}
                       </Tag>
                     ))}
                   </Space>
@@ -290,7 +298,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
                   <Space wrap>
                     {detail.strong_points.map((s, i) => (
                       <Tag color="success" key={i}>
-                        {String((s as any).knowledge_point || (s as any).name || JSON.stringify(s))}
+                        {String((s as any).knowledge_point || (s as any).name || '未命名知识点')}
                       </Tag>
                     ))}
                   </Space>
@@ -301,7 +309,7 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
                 <Card size="small" type="inner" title="知识缺口（系统推断）">
                   <Space wrap>
                     {detail.knowledge_gaps.map((g, i) => (
-                      <Tag key={i}>{String((g as any).knowledge_point || (g as any).name || JSON.stringify(g))}</Tag>
+                      <Tag key={i}>{String((g as any).knowledge_point || (g as any).name || '未命名知识点')}</Tag>
                     ))}
                   </Space>
                 </Card>
@@ -326,9 +334,14 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
         open={!!attemptsFor}
         studentId={attemptsFor?.id || ''}
         studentName={attemptsFor?.name}
-        initialKpFilter={attemptsFor?.kpFilter}
+        initialKpId={attemptsFor?.kpId}
+        initialKpName={attemptsFor?.kpName}
         onClose={() => setAttemptsFor(null)}
-        onRegraded={load}
+        onRegraded={() => {
+          // 改判联动掌握度/错题本：刷新学生列表，并让个人档案抽屉刷新档案 + 图谱
+          setProfileRefresh((n) => n + 1);
+          void load();
+        }}
       />
 
       <StudentProfileDrawer
@@ -336,8 +349,10 @@ const StudentsPanel: React.FC<StudentsPanelProps> = ({ onBack }) => {
         classId={profileFor?.classId || ''}
         studentId={profileFor?.id || ''}
         studentName={profileFor?.name}
+        refreshToken={profileRefresh}
         onClose={() => setProfileFor(null)}
-        onOpenAttempts={(id, name, kpFilter) => setAttemptsFor({ id, name, kpFilter })}
+        onOpenAttempts={(id, name, kpId, kpName) => setAttemptsFor({ id, name, kpId, kpName })}
+        onDataChanged={() => { void load(); }}
       />
     </div>
   );

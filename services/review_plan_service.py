@@ -452,12 +452,67 @@ def record_live_pretest(
     follow_up: str = "",
 ) -> Dict[str, Any]:
     """保存一条现场补测记录（独立于正式成绩，不影响 quiz_attempts）。"""
-    from services import teacher_grading
+    from services import learning_data, teacher_grading
     klass = access.require_class_teacher(user_id, class_id)
     teacher_grading._require_student_in_class(class_id, student_id)
     valid_kinds = set(LIVE_EVIDENCE_LABELS.keys())
     if judge_kind not in valid_kinds:
         raise TeachingError(f"不支持的补测判定类型：{judge_kind}", "invalid_request")
+    course = td.get_course(klass["course_id"]) or {}
+    subject_id = course.get("subject_id") or ""
+
+    # ---- 知识点校验（契约 §5）：ID 必须属于本班课程学科；有有效 ID 时以规范名称为准 ----
+    kp_rows = learning_data.list_knowledge_points(subject_id) if subject_id else []
+    kp_by_id = {k["id"]: k for k in kp_rows if k.get("id")}
+    if knowledge_point_id:
+        kp = kp_by_id.get(knowledge_point_id)
+        if not kp:
+            raise TeachingError("知识点不存在或不属于本班课程学科", "invalid_request")
+        knowledge_point_id = kp["id"]
+        # 前端传来的可能是图谱节点 label 或子知识点别名，统一回写该 KP 的规范名称
+        knowledge_point_name = kp["name"]
+    elif knowledge_point_name:
+        norm = learning_data.normalize_kp_name(knowledge_point_name)
+        hits = [k for k in kp_rows
+                if learning_data.normalize_kp_name(k["name"]) == norm]
+        if not hits and subject_id:
+            # 名称只匹配到别名也算唯一匹配（别名表对 subject + normalized_alias 唯一）
+            conn = learning_data._get_db()
+            try:
+                alias_ids = {r["knowledge_point_id"] for r in conn.execute(
+                    "SELECT knowledge_point_id, normalized_alias FROM knowledge_point_aliases "
+                    "WHERE subject_id=?", (subject_id,)).fetchall()
+                    if r["normalized_alias"] == norm}
+            finally:
+                conn.close()
+            hits = [k for k in kp_rows if k["id"] in alias_ids]
+        if len(hits) == 1:
+            knowledge_point_id = hits[0]["id"]
+            knowledge_point_name = hits[0]["name"]
+        # 无匹配 / 同名多个：保留用户输入名称，不自动绑定 ID（作为未关联记录）
+
+    # ---- assignment 必须属于本班 ----
+    if assignment_id:
+        assignment = td.get_assignment(assignment_id)
+        if not assignment or assignment.get("class_id") != class_id:
+            raise TeachingError("该作业不属于当前班级", "invalid_request")
+
+    # ---- original_attempt_id 必须属于该学生且同课程学科 ----
+    if original_attempt_id:
+        conn = learning_data._get_db()
+        try:
+            learning_data.ensure_columns(conn, "quiz_attempts")
+            original = conn.execute(
+                "SELECT id, user_id, subject_id FROM quiz_attempts WHERE id=?",
+                (original_attempt_id,)).fetchone()
+        finally:
+            conn.close()
+        if not original:
+            raise TeachingError("原始作答不存在", "invalid_request")
+        if original["user_id"] != student_id:
+            raise TeachingError("原始作答不属于该学生", "forbidden")
+        if subject_id and original["subject_id"] != subject_id:
+            raise TeachingError("原始作答不属于本班课程学科", "invalid_request")
     rec = td.create_live_pretest_record(
         course_id=klass["course_id"],
         class_id=class_id,

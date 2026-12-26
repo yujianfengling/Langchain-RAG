@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [phase1-profile-graph-20261226] - 2026-12-26
+
+### 第一阶段正式签收
+
+- 个人学情档案与知识图谱共用学情判定，支持从优先目标进入练习并回看证据。
+- 教师可从学生行定位图谱及原答卷，现场补测、练习与正式成绩分离。
+- 修复同题重练覆盖独立证据、重复答错引起掌握度异常及复习后建议不一致的问题。
+- [签收记录与验证边界](docs/integration/13_PHASE1_ACCEPTANCE.md) · [当前项目交接](docs/integration/PROJECT_HANDOFF.md)
+
 ## [V2.3.1] - 2026-08-05
 
 ### Added

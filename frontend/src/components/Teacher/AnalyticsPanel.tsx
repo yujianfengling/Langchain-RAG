@@ -166,8 +166,16 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const [analyticsView, setAnalyticsView] = useState<'overview' | 'knowledge' | 'compare'>('overview');
   const [kpDisplayMode, setKpDisplayMode] = useState<'table' | 'scatter'>('table');
   const [showAllWrongs, setShowAllWrongs] = useState(false);
-  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpFilter?: string } | null>(null);
+  // 答卷筛选入口统一传“稳定知识点 ID + 名称”（不再用名称子串筛选）；无 kpId 时为该生全部答卷。
+  const [attemptsFor, setAttemptsFor] = useState<{ id: string; name: string; kpId?: string | null; kpName?: string | null } | null>(null);
   const [profileFor, setProfileFor] = useState<{ id: string; name: string } | null>(null);
+  // 改判 / 补测后让仍打开的个人档案抽屉刷新档案 + 图谱（保留当前节点/KP/视图）
+  const [profileRefresh, setProfileRefresh] = useState(0);
+
+  // 父级切换学生 / 班级 / 作业 / 时间范围：立即关闭上一对象的答卷/改判子弹窗，绝不让旧 attempts 留在新对象上。
+  useEffect(() => {
+    setAttemptsFor(null);
+  }, [profileFor?.id, classId, days, assignmentId]);
 
   // 两班对比（全部有效 vs 仅共同题）
   const [compareClassBId, setCompareClassBId] = useState<string | undefined>();
@@ -755,16 +763,18 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     <Space direction="vertical" size={12} style={{ width: '100%' }}>
                       {/* 统一学生分层 + 得分率排名表（消除原本两张重复学生表） */}
                       {(data.ranking || []).length > 0 ? (
-                        <ClassRanking
-                          rows={data.ranking || []}
-                          className={data.class_name}
-                          tiers={data.student_tiers?.students}
-                          tierCounts={data.student_tiers?.counts}
-                          tierFilter={tierFilter}
-                          onTierFilterChange={setTierFilter}
-                          onOpenProfile={(id, name) => setProfileFor({ id, name })}
-                          onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
-                        />
+                        <div data-testid="student-profile-index">
+                          <ClassRanking
+                            rows={data.ranking || []}
+                            className={data.class_name}
+                            tiers={data.student_tiers?.students}
+                            tierCounts={data.student_tiers?.counts}
+                            tierFilter={tierFilter}
+                            onTierFilterChange={setTierFilter}
+                            onOpenProfile={(id, name) => setProfileFor({ id, name })}
+                            onOpenAttempts={(id, name) => setAttemptsFor({ id, name })}
+                          />
+                        </div>
                       ) : (
                         <Card size="small" title="学生分层与得分率排名">
                           <EmptyBlock description="本班暂无学生成绩记录" />
@@ -782,7 +792,7 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                                 {showAllWrongs ? '收起至前 3 道' : `展开全部 ${wrongList.length} 道`}
                               </Button>
                             )}
-                            {enough && <SourceTag source="quiz_attempts（学生作答与后端判分记录）" />}
+                            {enough && <SourceTag source="学生作答与判分记录" />}
                           </Space>
                         }
                       >
@@ -915,7 +925,7 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                                 { label: '风险四象限图', value: 'scatter' },
                               ]}
                             />
-                            {enough && <SourceTag source="quiz_attempts" />}
+                            {enough && <SourceTag source="学生作答与判分记录" />}
                           </Space>
                         }
                       >
@@ -1318,17 +1328,24 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         studentName={profileFor?.name}
         days={days}
         assignmentId={assignmentId}
+        refreshToken={profileRefresh}
         onClose={() => setProfileFor(null)}
-        onOpenAttempts={(id, name, kpFilter) => setAttemptsFor({ id, name, kpFilter })}
+        onOpenAttempts={(id, name, kpId, kpName) => setAttemptsFor({ id, name, kpId, kpName })}
+        onDataChanged={() => { void load(classId, days, assignmentId); }}
       />
 
       <StudentAttemptsDrawer
         open={!!attemptsFor}
         studentId={attemptsFor?.id || ''}
         studentName={attemptsFor?.name}
-        initialKpFilter={attemptsFor?.kpFilter}
+        initialKpId={attemptsFor?.kpId}
+        initialKpName={attemptsFor?.kpName}
         onClose={() => setAttemptsFor(null)}
-        onRegraded={() => load(classId, days, assignmentId)}
+        onRegraded={() => {
+          // 改判会联动掌握度/错题本：刷新班级学情，并让个人档案抽屉刷新档案 + 图谱
+          setProfileRefresh((n) => n + 1);
+          void load(classId, days, assignmentId);
+        }}
       />
     </div>
   );

@@ -38,6 +38,10 @@ _RELATION_ROLE_LABELS = {
     "map_prereq": "学习路线先修",
 }
 
+# 可靠先修关系（只有这些能用于「先修缺口」诊断；相关/包含/举例/应用/属于只用于
+# 图谱拓扑与解锁计数，不能证明学不会是因为前置没掌握）。
+_RELIABLE_PREREQ_RELATIONS = {"前置条件", "推导", "定义", "map_prereq"}
+
 _PUNCT_RE = re.compile(r"[\s\u3000，。、；：！？,.;:!?·\-—_（）()\[\]【】「」“”‘’\"'`]+")
 _PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
 
@@ -168,6 +172,460 @@ def align_labels_to_graph(
     return label_to_node, node_to_labels
 
 
+# ============ 严格映射（阶段一：档案 × 图谱 × 学习路线） ============
+# 宽松 match_concept_to_node / align_labels_to_graph 保留给 GraphRAG 检索；
+# 面向档案/图谱联动的映射必须走这里的严格规则，禁止静默选第一个候选。
+
+_MATCH_LAYERS = ("explicit", "exact", "normalized", "alias", "contained")
+_MAP_MATCH_LAYERS = ("exact", "normalized", "alias", "contained")
+
+# P1-2a：只有可靠层允许自动填写 graph_node_id / map_node_id。
+# contained 仅作弱候选：保留 match_status 与候选列表，但两类 ID 必须为 None；
+# 是否采用必须由用户/上游确认（绝不把「定积分」自动绑到「不定积分」）。
+_AUTO_BIND_LAYERS = frozenset({"explicit", "exact", "normalized", "alias"})
+
+
+def is_auto_bound_match(match_status: Optional[str]) -> bool:
+    """严格映射结果是否已自动绑定（contained / ambiguous / unmatched 均未绑定）。"""
+    return str(match_status or "") in _AUTO_BIND_LAYERS
+
+
+def _entity_alias_values(node: Dict[str, Any]) -> List[str]:
+    """节点自带的别名（knowledge_point_aliases 为主，兼容 aliases/alias）。"""
+    out: List[str] = []
+    for key in ("knowledge_point_aliases", "aliases", "alias"):
+        val = node.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+        elif isinstance(val, (list, tuple, set)):
+            out.extend(str(x).strip() for x in val if str(x or "").strip())
+    return out
+
+
+def _explicit_kp_ids(node: Dict[str, Any]) -> Set[str]:
+    ids: Set[str] = set()
+    single = node.get("knowledge_point_id")
+    if single is not None and str(single).strip():
+        ids.add(str(single).strip())
+    many = node.get("knowledge_point_ids")
+    if isinstance(many, (list, tuple, set)):
+        ids.update(str(x).strip() for x in many if str(x or "").strip())
+    return ids
+
+
+def _strict_match_entities(
+    label: str,
+    entities: List[Dict[str, Any]],
+    *,
+    kp_id: Optional[str],
+    aliases: Optional[List[str]],
+    id_getter,
+    label_getter,
+    allow_explicit: bool = True,
+):
+    """返回 (最高优先级层, 该层候选实体列表, 候选分数映射)。
+
+    层优先级：explicit > exact > normalized > alias > contained。
+    只要最高层有多个候选，调用方即判 ambiguous 并清空自动匹配 ID。
+    """
+    lab = str(label or "").strip()
+    norm = normalize_concept(lab)
+    alias_norm = {normalize_concept(a) for a in (aliases or []) if normalize_concept(str(a))}
+    entities = [e for e in (entities or []) if isinstance(e, dict)]
+
+    if allow_explicit and kp_id:
+        wanted = str(kp_id).strip()
+        hits = [e for e in entities if wanted in _explicit_kp_ids(e)]
+        if hits:
+            return "explicit", hits, {}
+
+    if lab:
+        hits = [e for e in entities if str(label_getter(e) or "").strip() == lab]
+        if hits:
+            return "exact", hits, {}
+
+    if norm:
+        hits = [e for e in entities
+                if normalize_concept(str(label_getter(e) or "")) == norm]
+        if hits:
+            return "normalized", hits, {}
+
+    if norm or alias_norm:
+        hits = []
+        for e in entities:
+            ename_norm = normalize_concept(str(label_getter(e) or ""))
+            e_alias_norm = {normalize_concept(a) for a in _entity_alias_values(e)
+                            if normalize_concept(a)}
+            if ((norm and norm in e_alias_norm)
+                    or (ename_norm and ename_norm in alias_norm)
+                    or (alias_norm and e_alias_norm and (alias_norm & e_alias_norm))):
+                hits.append(e)
+        if hits:
+            return "alias", hits, {}
+
+    # contained：仅在唯一包含、较短名 >= 2 字且占比 >= 0.5 时自动采用（中等置信）
+    if len(norm) >= 2:
+        scored = []
+        for e in entities:
+            ename_norm = normalize_concept(str(label_getter(e) or ""))
+            if len(ename_norm) < 2 or ename_norm == norm:
+                continue
+            if norm in ename_norm or ename_norm in norm:
+                shorter = min(len(norm), len(ename_norm))
+                longer = max(len(norm), len(ename_norm))
+                ratio = shorter / longer if longer else 0.0
+                if shorter >= 2 and ratio >= 0.5:
+                    scored.append((e, round(ratio, 4)))
+        if scored:
+            return "contained", [e for e, _ in scored], {id_getter(e): s for e, s in scored}
+
+    return "unmatched", [], {}
+
+
+def _graph_candidate(node: Dict[str, Any], layer: str, score: Optional[float] = None) -> Dict[str, Any]:
+    nid = str(node.get("id") or node.get("label") or "")
+    nlabel = str(node.get("label") or nid)
+    item = {
+        "graph_node_id": nid,
+        "graph_node_label": nlabel,
+        "label": nlabel,
+        "match_status": layer,
+    }
+    if score is not None:
+        item["score"] = score
+    return item
+
+
+def match_knowledge_point_to_graph(
+    label: str,
+    nodes: List[Dict[str, Any]],
+    *,
+    kp_id: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """把知识点严格映射到图谱节点（阶段一契约 §2）。
+
+    返回字段：graph_node_id / graph_node_label / match_status / graph_match_candidates /
+    needs_confirmation（P1-2a 修订）。
+    - 最高优先级层多个候选 → match_status=ambiguous 且 graph_node_id=None（不静默选第一个）；
+    - 无候选 → unmatched；
+    - contained（唯一包含、较短名 >=2 字、占比 >=0.5，候选带分数）仅作弱候选：
+      match_status 保留 contained、候选全部保留且 needs_confirmation=True，
+      但 graph_node_id / graph_node_label 必须为 None，绝不自动绑定；
+    - explicit / exact / normalized / alias 仍自动采用（explicit 来自节点
+      knowledge_point_id / knowledge_point_ids，稳定 ID 优先）。
+    """
+    layer, hits, scores = _strict_match_entities(
+        label, nodes or [], kp_id=kp_id, aliases=aliases,
+        id_getter=lambda n: str(n.get("id") or n.get("label") or ""),
+        label_getter=lambda n: str(n.get("label") or n.get("id") or ""),
+        allow_explicit=True,
+    )
+    if not isinstance(label, str):
+        label = str(label or "")
+    if layer == "unmatched":
+        return {
+            "label": label.strip(),
+            "graph_node_id": None, "graph_node_label": None,
+            "match_status": "unmatched", "graph_match_candidates": [],
+            "candidate_count": 0, "needs_confirmation": False,
+        }
+    # 同层去重（极少数图谱可能把节点 id 重复写两次）
+    seen: Set[str] = set()
+    deduped: List[Dict[str, Any]] = []
+    for n in hits:
+        nid = str(n.get("id") or n.get("label") or "")
+        if nid in seen:
+            continue
+        seen.add(nid)
+        deduped.append(n)
+    candidates = [_graph_candidate(n, layer, scores.get(str(n.get("id") or n.get("label") or "")))
+                  for n in deduped]
+    unique = len(candidates) == 1
+    match_status = layer if unique else "ambiguous"
+    auto_bound = bool(unique and layer in _AUTO_BIND_LAYERS)
+    node = deduped[0] if auto_bound else None
+    nid = str(node.get("id") or node.get("label") or "") if node else None
+    nlabel = str(node.get("label") or nid) if node else None
+    return {
+        "label": label.strip(),
+        "graph_node_id": nid,
+        "graph_node_label": nlabel,
+        "match_status": match_status,
+        "graph_match_candidates": candidates,
+        "candidate_count": len(candidates),
+        "needs_confirmation": bool(candidates) and not auto_bound,
+    }
+
+
+def _map_candidate(node: Dict[str, Any], layer: str, score: Optional[float] = None) -> Dict[str, Any]:
+    nid = str(node.get("node_id") or "")
+    nlabel = str(node.get("label") or nid)
+    item = {
+        "map_node_id": nid,
+        "map_node_label": nlabel,
+        "label": nlabel,
+        "match_status": layer,
+    }
+    if score is not None:
+        item["score"] = score
+    return item
+
+
+def _match_knowledge_point_to_map(
+    label: str,
+    map_nodes: List[Dict[str, Any]],
+    *,
+    aliases: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """学习路线严格匹配（排除 chapter；同名路线节点多个时 ambiguous）。
+
+    P1-2a：contained 只给 map_match_candidates（map_match_status 可保持 contained），
+    map_node_id / map_node_label 必须为 None 待确认；explicit/exact/normalized/alias 才自动绑定。
+    """
+    eligible = [n for n in (map_nodes or [])
+                if isinstance(n, dict) and n.get("node_id")
+                and str(n.get("level") or "") != "chapter"]
+    layer, hits, scores = _strict_match_entities(
+        label, eligible, kp_id=None, aliases=aliases,
+        id_getter=lambda n: str(n.get("node_id") or ""),
+        label_getter=lambda n: str(n.get("label") or n.get("node_id") or ""),
+        allow_explicit=False,
+    )
+    if layer == "unmatched":
+        return {
+            "map_node_id": None, "map_node_label": None,
+            "map_match_status": "unmatched", "map_match_candidates": [],
+            "map_needs_confirmation": False,
+        }
+    seen: Set[str] = set()
+    deduped: List[Dict[str, Any]] = []
+    for n in hits:
+        nid = str(n.get("node_id") or "")
+        if nid in seen:
+            continue
+        seen.add(nid)
+        deduped.append(n)
+    candidates = [_map_candidate(n, layer, scores.get(str(n.get("node_id") or "")))
+                  for n in deduped]
+    unique = len(candidates) == 1
+    auto_bound = bool(unique and layer in _AUTO_BIND_LAYERS)
+    node = deduped[0] if auto_bound else None
+    return {
+        "map_node_id": str(node.get("node_id")) if node else None,
+        "map_node_label": str(node.get("label") or node.get("node_id")) if node else None,
+        "map_match_status": layer if unique else "ambiguous",
+        "map_match_candidates": candidates,
+        "map_needs_confirmation": bool(candidates) and not auto_bound,
+    }
+
+
+def build_mapping_context(
+    subject_id: str,
+    *,
+    graph: Optional[Dict[str, Any]] = None,
+    learning_map: Optional[Dict[str, Any]] = None,
+    kp_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """P1-5：按请求一次预取映射所需数据（KP 行 + 别名 + 图 + 学习路线）。
+
+    只读：一次列表查询 + 一次别名查询，不逐点 get_knowledge_point。
+    将返回值作为 `context=` 传给 resolve_knowledge_point_mapping 即可保持返回键完全一致。
+    """
+    from services import learning_data
+    subject_id = str(subject_id or "")
+    if graph is None and subject_id:
+        graph = load_subject_graph(subject_id)
+    if learning_map is None and subject_id:
+        try:
+            from services import knowledge_map
+            learning_map = knowledge_map.get_map(subject_id)
+        except Exception as e:
+            logger.debug(f"读取学习路线失败 subject={subject_id}: {e}")
+            learning_map = None
+    rows = list(kp_rows) if kp_rows is not None else (
+        learning_data.list_knowledge_points(subject_id) if subject_id else [])
+    kp_by_id: Dict[str, Dict[str, Any]] = {}
+    kp_by_norm: Dict[str, Dict[str, Any]] = {}
+    aliases_by_id: Dict[str, List[str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        nm = str(row.get("name") or "")
+        if rid:
+            kp_by_id[rid] = row
+        nn = learning_data.normalize_kp_name(nm)
+        if nn:
+            kp_by_norm[nn] = row
+        if rid and row.get("aliases"):
+            aliases_by_id.setdefault(rid, []).extend(
+                str(a) for a in (row.get("aliases") or []) if str(a).strip())
+    if subject_id:
+        conn = learning_data._get_db()
+        try:
+            for arow in conn.execute(
+                "SELECT knowledge_point_id, alias FROM knowledge_point_aliases "
+                "WHERE subject_id=?", (subject_id,)).fetchall():
+                kid = arow["knowledge_point_id"]
+                a = arow["alias"]
+                if kid and a and a not in aliases_by_id.setdefault(kid, []):
+                    aliases_by_id[kid].append(a)
+        except Exception as e:
+            logger.debug(f"预取知识点别名失败 subject={subject_id}: {e}")
+        finally:
+            conn.close()
+    return {
+        "subject_id": subject_id,
+        "graph": graph,
+        "learning_map": learning_map,
+        "kp_rows": rows,
+        "kp_by_id": kp_by_id,
+        "kp_by_norm": kp_by_norm,
+        "aliases_by_id": aliases_by_id,
+    }
+
+
+def _resolve_mapping_using_context(
+    subject_id: Optional[str],
+    kp_id: Optional[str],
+    *,
+    label: Optional[str],
+    graph: Optional[Dict[str, Any]],
+    learning_map: Optional[Dict[str, Any]],
+    aliases: Optional[List[str]],
+    context: Dict[str, Any],
+) -> Dict[str, Any]:
+    """context 路径的映射解析：语义与逐点 resolve 完全一致，但不读库。"""
+    from services import learning_data
+    subject_id = subject_id or str(context.get("subject_id") or "")
+    if graph is None:
+        graph = context.get("graph")
+    if learning_map is None:
+        learning_map = context.get("learning_map")
+    kp_row: Optional[Dict[str, Any]] = None
+    if kp_id:
+        kp_row = (context.get("kp_by_id") or {}).get(kp_id)
+    if not label:
+        label = (kp_row or {}).get("name") or ""
+    label = str(label or "").strip()
+    if aliases is None:
+        aliases = list((context.get("aliases_by_id") or {}).get(kp_id or "") or [])
+    if not kp_row and subject_id and label:
+        target_norm = learning_data.normalize_kp_name(label)
+        row = (context.get("kp_by_norm") or {}).get(target_norm)
+        if row:
+            kp_row = row
+            kp_id = kp_id or row.get("id")
+            if aliases is None:
+                aliases = list((context.get("aliases_by_id") or {}).get(kp_id or "") or [])
+    if aliases is None:
+        aliases = []
+    g = match_knowledge_point_to_graph(
+        label, (graph or {}).get("nodes") or [], kp_id=kp_id, aliases=aliases,
+    )
+    m = _match_knowledge_point_to_map(
+        label, (learning_map or {}).get("nodes") or [], aliases=aliases,
+    )
+    return {
+        "knowledge_point_id": kp_id,
+        "knowledge_point": label,
+        "graph_node_id": g["graph_node_id"],
+        "graph_node_label": g["graph_node_label"],
+        "match_status": g["match_status"],
+        "graph_match_candidates": g["graph_match_candidates"],
+        "map_node_id": m["map_node_id"],
+        "map_node_label": m["map_node_label"],
+        "map_match_status": m["map_match_status"],
+        "map_match_candidates": m["map_match_candidates"],
+        "needs_confirmation": bool(g.get("needs_confirmation", False)),
+        "map_needs_confirmation": bool(m.get("map_needs_confirmation", False)),
+    }
+
+
+def resolve_knowledge_point_mapping(
+    subject_id: str,
+    kp_id: Optional[str],
+    *,
+    label: Optional[str] = None,
+    graph: Optional[Dict[str, Any]] = None,
+    learning_map: Optional[Dict[str, Any]] = None,
+    aliases: Optional[List[str]] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """统一解析一个知识点的图谱/学习路线映射与候选（只读，不新建知识点）。
+
+    返回档案点可直接展开的字段：graph_node_id, graph_node_label, match_status,
+    graph_match_candidates, map_node_id, map_node_label, map_match_status,
+    map_match_candidates, needs_confirmation / map_needs_confirmation，
+    另附 knowledge_point_id / knowledge_point 便于下游使用。
+    P1-2a：contained 仅弱候选——match_status 仍可为 contained，但两类 ID 均为 None，
+    候选保留在 *_match_candidates 中，needs_confirmation=True。
+    P1-5：批量调用可传 context=build_mapping_context(...)，复用已预取的 KP/别名/图数据；
+    逐点调用（context=None）的返回结构、键与值完全不变。
+    """
+    if context is not None:
+        return _resolve_mapping_using_context(
+            subject_id, kp_id, label=label, graph=graph,
+            learning_map=learning_map, aliases=aliases, context=context,
+        )
+    kp_row: Optional[Dict[str, Any]] = None
+    if kp_id:
+        try:
+            from services import learning_data
+            kp_row = learning_data.get_knowledge_point(kp_id)
+        except Exception as e:
+            logger.debug(f"读取知识点别名失败 kp={kp_id}: {e}")
+    if not label:
+        label = (kp_row or {}).get("name") or ""
+    label = str(label or "").strip()
+    if aliases is None:
+        aliases = list((kp_row or {}).get("aliases") or [])
+    if not kp_row and subject_id and label:
+        try:
+            from services import learning_data
+            target_norm = learning_data.normalize_kp_name(label)
+            for row in learning_data.list_knowledge_points(subject_id) or []:
+                if learning_data.normalize_kp_name(row.get("name") or "") == target_norm:
+                    kp_row = row
+                    kp_id = kp_id or row.get("id")
+                    if not aliases:
+                        kp_row = learning_data.get_knowledge_point(kp_id) or kp_row
+                        aliases = list(kp_row.get("aliases") or [])
+                    break
+        except Exception as e:
+            logger.debug(f"按名称回查知识点映射失败 label={label}: {e}")
+    if graph is None and subject_id:
+        graph = load_subject_graph(subject_id)
+    if learning_map is None and subject_id:
+        try:
+            from services import knowledge_map
+            learning_map = knowledge_map.get_map(subject_id)
+        except Exception as e:
+            logger.debug(f"读取学习路线失败 subject={subject_id}: {e}")
+            learning_map = None
+    g = match_knowledge_point_to_graph(
+        label, (graph or {}).get("nodes") or [], kp_id=kp_id, aliases=aliases,
+    )
+    m = _match_knowledge_point_to_map(
+        label, (learning_map or {}).get("nodes") or [], aliases=aliases,
+    )
+    return {
+        "knowledge_point_id": kp_id,
+        "knowledge_point": label,
+        "graph_node_id": g["graph_node_id"],
+        "graph_node_label": g["graph_node_label"],
+        "match_status": g["match_status"],
+        "graph_match_candidates": g["graph_match_candidates"],
+        "map_node_id": m["map_node_id"],
+        "map_node_label": m["map_node_label"],
+        "map_match_status": m["map_match_status"],
+        "map_match_candidates": m["map_match_candidates"],
+        "needs_confirmation": bool(g.get("needs_confirmation", False)),
+        "map_needs_confirmation": bool(m.get("map_needs_confirmation", False)),
+    }
+
+
 def _build_prereq_adjacency(
     graph: Optional[Dict[str, Any]],
     learning_map: Optional[Dict[str, Any]] = None,
@@ -242,26 +700,54 @@ def _lookup_metric(
     concept: str,
     metrics_by_label: Dict[str, Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """按归一化精确匹配 → 子串匹配查找某概念的学情指标。"""
+    """严格查找某概念的学情指标：仅归一化全名精确匹配（含去括号说明/空白）。
+
+    P1-2a：不再做子串包含兜底——旧逻辑会把「定积分」的弱证据挪给先修概念
+    「不定积分」，等于用 contained 关系证明先修缺口，必须关闭。
+    """
     if concept in metrics_by_label:
         return metrics_by_label[concept]
     target_norm = normalize_concept(concept)
-    if len(target_norm) < 2:
+    if not target_norm:
         return None
-    best: Optional[Dict[str, Any]] = None
-    best_score = 0.0
     for label, metric in metrics_by_label.items():
-        lnorm = normalize_concept(label)
-        if len(lnorm) < 2:
-            continue
-        if target_norm == lnorm:
+        if normalize_concept(label) == target_norm:
             return metric
-        if target_norm in lnorm or lnorm in target_norm:
-            score = min(len(target_norm), len(lnorm)) / max(len(target_norm), len(lnorm))
-            if score > best_score:
-                best_score = score
-                best = metric
-    return best
+    return None
+
+
+def prerequisite_labels_for(
+    target_label: str,
+    graph: Optional[Dict[str, Any]] = None,
+    learning_map: Optional[Dict[str, Any]] = None,
+    *,
+    max_hops: int = 2,
+) -> List[str]:
+    """返回 target 的可靠先修概念名（1..max_hops 跳，与 diagnose_prerequisites 同口径）。
+
+    P1-5 单点证据只用「目标 + 必要先修子集」重算指标，不再为全部未评估点批量算
+    latest；本函数为子集范围提供与诊断一致的先修概念（严格关系/全名相等）。
+    """
+    upstream, _, norm_to_canon = _build_prereq_adjacency(graph, learning_map)
+    canonical = norm_to_canon.get(normalize_concept(target_label))
+    if not canonical:
+        return []
+    out: List[str] = []
+    visited: Set[str] = {canonical}
+    queue: deque = deque()
+    for prereq, rel in upstream.get(canonical, []):
+        if rel in _RELIABLE_PREREQ_RELATIONS and prereq not in visited:
+            visited.add(prereq)
+            queue.append((prereq, 1))
+    while queue:
+        concept, depth = queue.popleft()
+        out.append(concept)
+        if depth < max_hops:
+            for nxt, rel in upstream.get(concept, []):
+                if rel in _RELIABLE_PREREQ_RELATIONS and nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, depth + 1))
+    return out
 
 
 def diagnose_prerequisites(
@@ -273,6 +759,7 @@ def diagnose_prerequisites(
     learning_map: Optional[Dict[str, Any]] = None,
     max_hops: int = 2,
     mode: str = "student",
+    mapping_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     对单个薄弱/待诊断概念沿前置依赖做 1–2 跳溯因。
@@ -281,6 +768,11 @@ def diagnose_prerequisites(
     - student 模式：{"mastery_level": float|None, "evidence_count": int, "wrong_count": int, "bkt_p_known": float|None}
     - class 模式：{"wrong_rate": float|None, "attempt_count": int, "wrong_count": int, "enough_data": bool, "kp_id": str|None}
     """
+    if mapping_context is not None:
+        if graph is None:
+            graph = mapping_context.get("graph")
+        if learning_map is None:
+            learning_map = mapping_context.get("learning_map")
     if graph is None and subject_id:
         graph = load_subject_graph(subject_id)
     if learning_map is None and subject_id:
@@ -291,14 +783,19 @@ def diagnose_prerequisites(
             learning_map = None
 
     upstream, downstream, norm_to_canonical = _build_prereq_adjacency(graph, learning_map)
+    # 诊断遍历使用「可靠先修」子集；_build_prereq_adjacency 的全局拓扑语义保持不变
+    # （unlocks_count / downstream 仍基于完整关系，包含边继续贡献解锁数）。
+    reliable_upstream: Dict[str, List[Tuple[str, str]]] = {
+        dep: [(base, rel) for base, rel in bases if rel in _RELIABLE_PREREQ_RELATIONS]
+        for dep, bases in upstream.items()
+    }
+    reliable_upstream = {k: v for k, v in reliable_upstream.items() if v}
     canonical = norm_to_canonical.get(normalize_concept(target_label))
-    if not canonical:
-        # 尝试用子串对齐到一个图谱/路线节点
-        candidate_nodes = [{"id": c, "label": c} for c in norm_to_canonical.values()]
-        hit = match_concept_to_node(target_label, candidate_nodes)
-        canonical = hit["label"] if hit else None
+    # P1-2a：只接受图谱/路线节点名的归一化全名相等（exact/normalized）。
+    # 不再用宽松 match_concept_to_node 子串兜底——那等于让 contained 弱候选
+    # （如「定积分」↔「不定积分」）自动触发先修诊断，属于被禁止的自动先修动作。
 
-    if not canonical or canonical not in upstream:
+    if not canonical or canonical not in reliable_upstream:
         return {
             "target": target_label,
             "matched_concept": canonical,
@@ -316,7 +813,7 @@ def diagnose_prerequisites(
     # BFS 反向遍历 1..max_hops 跳
     queue: deque[Tuple[str, int, List[str], str]] = deque()
     visited: Set[str] = {canonical}
-    for prereq, rel in upstream.get(canonical, []):
+    for prereq, rel in reliable_upstream.get(canonical, []):
         if prereq not in visited:
             visited.add(prereq)
             queue.append((prereq, 1, [prereq, canonical], rel))
@@ -325,15 +822,72 @@ def diagnose_prerequisites(
     unassessed_prereqs: List[Dict[str, Any]] = []
     solid_prereqs: List[Dict[str, Any]] = []
 
+    kp_lookup: Dict[str, Dict[str, Any]] = {}
+    if mapping_context is not None:
+        from services import learning_data as _ld
+        for row in mapping_context.get("kp_rows") or []:
+            nm = str(row.get("name") or "").strip()
+            if not nm:
+                continue
+            kp_lookup[normalize_concept(nm)] = row
+            kp_lookup[_ld.normalize_kp_name(nm)] = row
+    elif subject_id:
+        try:
+            from services import learning_data as _ld
+            for row in _ld.list_knowledge_points(subject_id) or []:
+                nm = str(row.get("name") or "").strip()
+                if not nm:
+                    continue
+                kp_lookup[normalize_concept(nm)] = row
+                kp_lookup[_ld.normalize_kp_name(nm)] = row
+        except Exception as e:
+            logger.debug(f"诊断读取知识点失败 subject={subject_id}: {e}")
+
     while queue:
         concept, depth, path, rel = queue.popleft()
-        metric = _lookup_metric(concept, metrics_by_label)
+        metric = _lookup_metric(concept, metrics_by_label) or {}
         rel_label = _RELATION_ROLE_LABELS.get(rel, rel)
 
+        # 先修条目也带三类 ID，供前端跳转到先修自己的知识点/图谱节点/学习路线节点。
+        kp_id = metric.get("kp_id") or metric.get("knowledge_point_id")
+        if not kp_id:
+            row = kp_lookup.get(normalize_concept(concept))
+            kp_id = row.get("id") if row else None
+        identity = {
+            "kp_id": kp_id,
+            "knowledge_point_id": kp_id,
+            "graph_node_id": metric.get("graph_node_id"),
+            "map_node_id": metric.get("map_node_id"),
+            "match_status": metric.get("match_status"),
+        }
+        if identity["graph_node_id"] is None or identity["map_node_id"] is None:
+            mapping = metric.get("mapping")
+            if not isinstance(mapping, dict):
+                try:
+                    mapping = resolve_knowledge_point_mapping(
+                        subject_id or "", kp_id, label=concept,
+                        graph=graph, learning_map=learning_map,
+                        context=mapping_context,
+                    )
+                except Exception as e:
+                    logger.debug(f"先修条目映射补全跳过 concept={concept}: {e}")
+                    mapping = None
+            if isinstance(mapping, dict):
+                identity["kp_id"] = kp_id or mapping.get("knowledge_point_id")
+                identity["knowledge_point_id"] = identity["kp_id"]
+                identity["graph_node_id"] = (identity["graph_node_id"]
+                                              if identity["graph_node_id"] is not None
+                                              else mapping.get("graph_node_id"))
+                identity["map_node_id"] = (identity["map_node_id"]
+                                            if identity["map_node_id"] is not None
+                                            else mapping.get("map_node_id"))
+                identity["match_status"] = (identity["match_status"]
+                                            or mapping.get("match_status"))
+
         if mode == "class":
-            wrong_rate = (metric or {}).get("wrong_rate")
-            attempts = int((metric or {}).get("attempt_count") or 0)
-            enough = bool((metric or {}).get("enough_data"))
+            wrong_rate = metric.get("wrong_rate")
+            attempts = int(metric.get("attempt_count") or 0)
+            enough = bool(metric.get("enough_data"))
             entry = {
                 "concept": concept,
                 "depth": depth,
@@ -342,10 +896,10 @@ def diagnose_prerequisites(
                 "path": path,
                 "wrong_rate": wrong_rate,
                 "attempt_count": attempts,
-                "wrong_count": int((metric or {}).get("wrong_count") or 0),
+                "wrong_count": int(metric.get("wrong_count") or 0),
                 "enough_data": enough,
-                "kp_id": (metric or {}).get("kp_id"),
             }
+            entry.update(identity)
             if metric and attempts > 0 and wrong_rate is not None:
                 if wrong_rate >= 0.4:
                     weak_prereqs.append(entry)
@@ -354,9 +908,9 @@ def diagnose_prerequisites(
             else:
                 unassessed_prereqs.append(entry)
         else:
-            mastery = (metric or {}).get("mastery_level")
-            evidence = int((metric or {}).get("evidence_count") or 0)
-            wrong = int((metric or {}).get("wrong_count") or 0)
+            mastery = metric.get("mastery_level")
+            evidence = int(metric.get("evidence_count") or 0)
+            wrong = int(metric.get("wrong_count") or 0)
             entry = {
                 "concept": concept,
                 "depth": depth,
@@ -366,8 +920,9 @@ def diagnose_prerequisites(
                 "mastery_level": mastery,
                 "evidence_count": evidence,
                 "wrong_count": wrong,
-                "bkt_p_known": (metric or {}).get("bkt_p_known"),
+                "bkt_p_known": metric.get("bkt_p_known"),
             }
+            entry.update(identity)
             if metric and mastery is not None and evidence > 0:
                 if mastery < 0.6 or wrong > 0 and mastery < 0.7:
                     weak_prereqs.append(entry)
@@ -377,7 +932,7 @@ def diagnose_prerequisites(
                 unassessed_prereqs.append(entry)
 
         if depth < max_hops:
-            for nxt, nxt_rel in upstream.get(concept, []):
+            for nxt, nxt_rel in reliable_upstream.get(concept, []):
                 if nxt not in visited:
                     visited.add(nxt)
                     queue.append((nxt, depth + 1, [nxt] + path, nxt_rel))
@@ -427,24 +982,26 @@ def diagnose_prerequisites(
 
 
 def _effective_mastery(point: Dict[str, Any]) -> Tuple[Optional[float], int, int]:
-    """统一读取侧最新口径（与学生面板/教学上下文一致），缺失时回退累计口径。"""
-    latest = point.get("latest_view") or {}
-    lvl = latest.get("latest_mastery_level")
-    if lvl is not None:
-        ev = int(latest.get("latest_evidence_count") or 0)
-        wrong = int(latest.get("latest_independent_wrong") or 0)
-        return float(lvl), ev, wrong
-    raw = point.get("mastery_level")
+    """兼容旧调用：统一从 mastery_service 的有效口径取 (level, evidence_count, wrong_count)。"""
+    from services import mastery_service
+    metrics = mastery_service.effective_learning_metrics(point)
     return (
-        float(raw) if raw is not None else None,
-        int(point.get("evidence_count") or 0),
-        int(point.get("independent_wrong_count") or 0),
+        metrics["mastery_level"],
+        int(metrics["evidence_count"] or 0),
+        int(metrics["wrong_count"] or 0),
     )
 
 
 def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]:
     """
     学生视角：在学科知识图谱上叠加真实个人掌握状态、BKT、FSRS 保持率与前置溯因。
+
+    阶段一（档案 × 图谱联动）：
+    - 纳入全部学科知识点（没有 mastery 行的也作为未评估子项，只读不写库）；
+    - 严格映射后才挂接节点，不再用宽松子串对齐做「真实贡献」归属；
+    - 每个节点 learning_state 带统一 display_status / status_reason 与
+      knowledge_point_links（含未评估子项），计数用有效 latest 口径，
+      wrong_count=独立答错次数，mistake_count=错题本题目数（按题目去重）。
     """
     graph = load_subject_graph(subject_id)
     if not graph:
@@ -464,6 +1021,8 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
         fsrs_scheduler,
         knowledge_map,
         knowledge_tracing,
+        learning_data,
+        learning_evidence,
         mastery_service,
         quiz_service,
     )
@@ -478,49 +1037,155 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
     fsrs_cards = fsrs_scheduler.list_cards(user_id, subject_id) or []
     fsrs_by_kp_id = {c["knowledge_point_id"]: c for c in fsrs_cards if c.get("knowledge_point_id")}
     wrongs = quiz_service.list_wrong_questions(user_id, subject_id) or []
-    wrong_count_by_norm: Dict[str, int] = {}
-    for w in wrongs:
-        kn = normalize_concept(w.get("knowledge_point") or "")
-        if kn:
-            wrong_count_by_norm[kn] = wrong_count_by_norm.get(kn, 0) + 1
+    kp_rows = learning_data.list_knowledge_points(subject_id) or []
 
     lmap = knowledge_map.get_map(subject_id)
     map_nodes = (lmap or {}).get("nodes") or []
-    map_by_norm = {normalize_concept(n.get("label") or ""): n for n in map_nodes if n.get("label")}
+    today = date.today()
+    today_str = today.isoformat()
+    # P1-5：一次预取 KP/别名/图/学习路线，本请求所有点的严格映射都复用该 context。
+    mapping_ctx = build_mapping_context(
+        subject_id, graph=graph, learning_map=lmap, kp_rows=kp_rows)
 
-    # 收集知识点指标用于节点叠加与前置溯因
-    metrics_by_label: Dict[str, Dict[str, Any]] = {}
-    kp_records: Dict[str, Dict[str, Any]] = {}
+    # 5.1) 全学科知识点（mastery 行 + 无 mastery 行的学科 KP）
+    kp_by_norm: Dict[str, Dict[str, Any]] = {}
+    for row in kp_rows:
+        nn = learning_data.normalize_kp_name(row.get("name") or "")
+        if nn:
+            kp_by_norm[nn] = row
+    specs: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    seen_names: Set[str] = set()
     for p in points:
         kp_name = str(p.get("knowledge_point") or "").strip()
         if not kp_name or kp_name == "待确认":
             continue
-        lvl, ev, wrong = _effective_mastery(p)
-        kn = normalize_concept(kp_name)
-        bkt = bkt_by_norm.get(kn)
-        card = fsrs_by_kp_id.get(p.get("knowledge_point_id") or "")
+        kp_id = p.get("knowledge_point_id") or None
+        if not kp_id:
+            row = kp_by_norm.get(learning_data.normalize_kp_name(kp_name))
+            kp_id = row.get("id") if row else None
+        name_key = learning_data.normalize_kp_name(kp_name)
+        if (kp_id and kp_id in seen_ids) or name_key in seen_names:
+            continue
+        specs.append({"kp_id": kp_id, "kp_name": kp_name, "point": p})
+        if kp_id:
+            seen_ids.add(kp_id)
+        seen_names.add(name_key)
+    for row in kp_rows:
+        kp_id = row.get("id")
+        kp_name = str(row.get("name") or "").strip()
+        if not kp_name or kp_name == "待确认":
+            continue
+        name_key = learning_data.normalize_kp_name(kp_name)
+        if (kp_id and kp_id in seen_ids) or name_key in seen_names:
+            continue
+        # 无 mastery 行但有作答的历史点：稍后按请求一次批量补算 latest（不再逐点查库）
+        specs.append({"kp_id": kp_id, "kp_name": kp_name, "point": None})
+        if kp_id:
+            seen_ids.add(kp_id)
+        seen_names.add(name_key)
+
+    # 5.1b) 批量补算「无 mastery 行但已有作答」的未评估点（只读，不写库）
+    missing_specs = [s for s in specs if s.get("point") is None and s.get("kp_id")]
+    if missing_specs:
+        try:
+            views = mastery_service.compute_latest_evidence_mastery_batch(
+                user_id, subject_id,
+                [{"kp_id": s["kp_id"], "kp_name": s["kp_name"]} for s in missing_specs],
+            )
+            for s, lv in zip(missing_specs, views):
+                if lv.get("latest_mastery_level") is not None:
+                    s["point"] = {"knowledge_point": s["kp_name"],
+                                  "knowledge_point_id": s["kp_id"], "latest_view": lv}
+        except Exception as e:
+            logger.debug(f"批量补算最新证据视图失败，未评估点保持未评估: {e}")
+
+    # 5.2) 逐知识点有效指标 + 统一判定 + 严格映射
+    recs: List[Dict[str, Any]] = []
+    metrics_by_label: Dict[str, Dict[str, Any]] = {}
+    for spec in specs:
+        kp_name = spec["kp_name"]
+        kp_id = spec["kp_id"]
+        point = spec["point"] or {}
+        eff = mastery_service.effective_learning_metrics(point)
+        mapping = resolve_knowledge_point_mapping(
+            subject_id, kp_id, label=kp_name, graph=graph, learning_map=lmap,
+            context=mapping_ctx,
+        )
+        kp_id = kp_id or mapping.get("knowledge_point_id")
+        bkt = bkt_by_norm.get(normalize_concept(kp_name))
+        card = fsrs_by_kp_id.get(kp_id or "") if kp_id else None
+        ret = card.get("retrievability") if card else None
+        due = card.get("due") if card else None
+        lvl = eff["mastery_level"]
+        ev = eff["evidence_count"]
+        is_forgetting = bool(
+            ev > 0 and lvl is not None
+            and mastery_service.is_review_due(ret, due, lvl, today=today)
+        )
+        child_cls = mastery_service.classify_learning_state(
+            eff, is_forgetting=is_forgetting,
+        )
         rec = {
             "knowledge_point": kp_name,
-            "knowledge_point_id": p.get("knowledge_point_id"),
+            "knowledge_point_id": kp_id,
+            "kp_id": kp_id,
             "mastery_level": lvl,
             "evidence_count": ev,
-            "wrong_count": max(wrong, wrong_count_by_norm.get(kn, 0)),
-            "consolidated": bool(p.get("consolidated")),
+            "correct_count": eff["correct_count"],
+            "wrong_count": eff["wrong_count"],
+            "review_correct_count": eff["review_correct_count"],
+            "review_wrong_count": eff["review_wrong_count"],
+            "mistake_count": learning_evidence.count_mistake_questions(wrongs, kp_id, kp_name),
+            "consolidated": eff["consolidated"],
+            "spaced_review": eff["spaced_review"],
+            "first_correct_at": eff["first_correct_at"],
+            "last_correct_at": eff["last_correct_at"],
+            "last_evidence_at": eff["last_evidence_at"],
+            "display_status": child_cls["display_status"],
+            "display_status_label": child_cls["display_status_label"],
+            "status_reason": child_cls["status_reason"],
+            "is_unassessed": child_cls["display_status"] == "unassessed",
+            "match_status": mapping.get("match_status"),
+            "mapping": mapping,
             "bkt_p_known": bkt.get("p_known") if bkt else None,
             "bkt_confidence": bkt.get("confidence") if bkt else None,
-            "retrievability": card.get("retrievability") if card else None,
-            "due_date": card.get("due") if card else None,
+            "retrievability": ret,
+            "due_date": due,
             "lapses": card.get("lapses") if card else 0,
         }
-        kp_records[kp_name] = rec
+        recs.append(rec)
         metrics_by_label[kp_name] = rec
 
+    # 5.3) 严格映射：只有唯一/明确匹配的 kp 才贡献给节点（不静默取第一个）
+    recs_by_node: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in recs:
+        gid = rec["mapping"].get("graph_node_id")
+        if gid:
+            recs_by_node.setdefault(str(gid), []).append(rec)
+
+    def _link_of(r: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "knowledge_point_id": r.get("knowledge_point_id") or "",
+            "knowledge_point": r["knowledge_point"],
+            "mastery_level": (round(r["mastery_level"], 4)
+                              if r["mastery_level"] is not None else None),
+            "evidence_count": r["evidence_count"],
+            "correct_count": r["correct_count"],
+            "wrong_count": r["wrong_count"],
+            "review_correct_count": r["review_correct_count"],
+            "review_wrong_count": r["review_wrong_count"],
+            "mistake_count": r["mistake_count"],
+            "display_status": r["display_status"],
+            "display_status_label": r["display_status_label"],
+            "status_reason": r["status_reason"],
+            "match_status": r.get("match_status"),
+            "is_unassessed": r["is_unassessed"],
+        }
+
     nodes = [dict(n) for n in (graph.get("nodes") or [])]
-    _, node_to_kps = align_labels_to_graph(list(kp_records.keys()), nodes)
     _, downstream_adj, norm_to_canon = _build_prereq_adjacency(graph, lmap)
 
-    today_str = date.today().isoformat()
-    soon_str = (date.today() + timedelta(days=2)).isoformat()
     counts = {
         "total_nodes": len(nodes),
         "covered_nodes": 0,
@@ -535,36 +1200,49 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
     for node in nodes:
         nid = str(node.get("id") or "")
         nlabel = str(node.get("label") or nid)
-        matched_kps = node_to_kps.get(nid, [])
-        recs = [kp_records[k] for k in matched_kps if k in kp_records]
+        node_recs = recs_by_node.get(nid, [])
+        matched_kps = [r["knowledge_point"] for r in node_recs]
+        links = [_link_of(r) for r in node_recs]
+        assessed = [r for r in node_recs if not r["is_unassessed"]]
 
-        # 同时关联学习路线节点，点击图谱节点可以直接定位到伴学路线
+        # 同时关联学习路线节点，点击图谱节点可以直接定位到伴学路线（严格映射：同名多个不自动绑）
         nnorm = normalize_concept(nlabel)
         canon_self = norm_to_canon.get(nnorm, nlabel)
         down_list = [d for d, _ in downstream_adj.get(canon_self, [])]
-        map_hit = map_by_norm.get(nnorm)
-        if not map_hit:
-            for mn in map_nodes:
-                mnorm = normalize_concept(mn.get("label") or "")
-                if len(mnorm) >= 2 and (nnorm in mnorm or mnorm in nnorm):
-                    map_hit = mn
-                    break
+        node_map = _match_knowledge_point_to_map(nlabel, map_nodes)
+        map_node_id = node_map.get("map_node_id")
 
-        assessed = [r for r in recs if r["mastery_level"] is not None and r["evidence_count"] > 0]
         if not assessed:
             counts["unassessed_count"] += 1
+            unassessed_n = len(node_recs)
+            bkt_vals = [r["bkt_p_known"] for r in node_recs if r.get("bkt_p_known") is not None]
             node["learning_state"] = {
                 "status": "unassessed",
                 "status_label": "未评估",
+                "display_status": "unassessed",
+                "display_status_label": "未评估",
+                "status_reason": "暂无独立作答证据，尚未评估。",
+                "long_term_confirmed": False,
                 "mastery_level": None,
-                "bkt_p_known": (bkt_by_norm.get(nnorm) or {}).get("p_known"),
+                "bkt_p_known": (round(min(bkt_vals), 4) if bkt_vals
+                                else (bkt_by_norm.get(nnorm) or {}).get("p_known")),
+                "bkt_confidence": (bkt_by_norm.get(nnorm) or {}).get("confidence"),
                 "evidence_count": 0,
-                "wrong_count": wrong_count_by_norm.get(nnorm, 0),
+                "correct_count": 0,
+                "wrong_count": 0,
+                "review_correct_count": 0,
+                "review_wrong_count": 0,
+                "mistake_count": sum(r["mistake_count"] for r in node_recs),
                 "retrievability": None,
                 "due_date": None,
                 "consolidated": False,
+                "spaced_review": False,
+                "unassessed_children_count": unassessed_n,
+                "has_unassessed_children": unassessed_n > 0,
+                "evidence_scope": "all_history",
                 "matched_kps": matched_kps,
-                "map_node_id": map_hit.get("node_id") if map_hit else None,
+                "knowledge_point_links": links,
+                "map_node_id": map_node_id,
                 "unlocks_count": len(down_list),
                 "downstream_concepts": down_list[:4],
                 "prerequisite_diagnosis": None,
@@ -572,44 +1250,73 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
             continue
 
         counts["covered_nodes"] += 1
-        # 多知识点映射到同一概念节点时取最薄弱（保守策略，避免高分掩盖漏洞）
+        # 多知识点映射到同一概念节点：(a) mastery_level=min(已评估子项)；
+        # (b) 任一已评估子项薄弱→weak；否则遗忘→forgetting；
+        # (c) 只有全部子项有证据、均长期巩固且无未评估子项时才 mastered；
+        # (d) 有未评估子项→developing，并在 status_reason 说明（不判已巩固）。
         mastery_level = min(r["mastery_level"] for r in assessed if r["mastery_level"] is not None)
         total_ev = sum(r["evidence_count"] for r in assessed)
+        total_correct = sum(r.get("correct_count") or 0 for r in assessed)
         total_wrong = sum(r["wrong_count"] for r in assessed)
+        total_review_correct = sum(r["review_correct_count"] for r in assessed)
+        total_review_wrong = sum(r["review_wrong_count"] for r in assessed)
+        total_mistake = sum(r["mistake_count"] for r in node_recs)
         consolidated = all(r["consolidated"] for r in assessed)
+        spaced_review = all(r.get("spaced_review") for r in assessed)
         bkt_vals = [r["bkt_p_known"] for r in assessed if r["bkt_p_known"] is not None]
-        bkt_val = min(bkt_vals) if bkt_vals else None
+        bkt_val = min(bkt_vals) if bkt_vals else (bkt_by_norm.get(nnorm) or {}).get("p_known")
         ret_vals = [r["retrievability"] for r in assessed if r["retrievability"] is not None]
         ret_val = min(ret_vals) if ret_vals else None
         due_vals = [r["due_date"] for r in assessed if r.get("due_date")]
         due_val = min(due_vals) if due_vals else None
 
-        is_forgetting = (
-            (ret_val is not None and ret_val < 0.78)
-            or (due_val is not None and due_val <= soon_str and mastery_level >= 0.5)
+        unassessed_children = len(node_recs) - len(assessed)
+        # 逐子项判断是否到期（保守：任一已评估子项到期即触发 forgetting）
+        child_forgetting = any(
+            (r["mastery_level"] is not None and r["evidence_count"] > 0
+             and mastery_service.is_review_due(
+                 r.get("retrievability"), r.get("due_date"), r.get("mastery_level"), today=today))
+            for r in assessed
         )
-        if mastery_level < 0.5 or (total_wrong > 0 and mastery_level < 0.65):
-            status, status_label = "weak", "薄弱"
-            counts["weak_count"] += 1
-        elif is_forgetting:
-            status, status_label = "forgetting", "待复习（遗忘预警）"
-            counts["forgetting_count"] += 1
-        elif mastery_level >= 0.7 and consolidated:
-            status, status_label = "mastered", "已巩固"
-            counts["mastered_count"] += 1
-        else:
-            status, status_label = "developing", "巩固中"
-            counts["developing_count"] += 1
+        agg_metrics = {
+            "mastery_level": mastery_level,
+            "evidence_count": total_ev,
+            "correct_count": total_correct,
+            "wrong_count": total_wrong,
+            "review_correct_count": total_review_correct,
+            "review_wrong_count": total_review_wrong,
+            "consolidated": consolidated,
+            "spaced_review": spaced_review,
+        }
+        cls = mastery_service.classify_learning_state(
+            agg_metrics,
+            is_forgetting=child_forgetting or (
+                mastery_service.is_review_due(ret_val, due_val, mastery_level, today=today)
+            ),
+            has_unassessed_children=unassessed_children > 0,
+            unassessed_children_count=unassessed_children,
+        )
+        status = cls["display_status"]
+        status_label = cls["display_status_label"]
+        counts_key = {
+            "weak": "weak_count", "forgetting": "forgetting_count",
+            "mastered": "mastered_count", "developing": "developing_count",
+        }.get(status)
+        if counts_key:
+            counts[counts_key] += 1
 
         prereq_diag = None
         if status in ("weak", "forgetting"):
             prereq_diag = diagnose_prerequisites(
-                nlabel, metrics_by_label,
+                nlabel, metrics_by_label, subject_id=subject_id,
                 graph=graph, learning_map=lmap, mode="student",
+                mapping_context=mapping_ctx,
             )
             if prereq_diag.get("root_cause_type") == "prerequisite_gap":
                 root_causes.append({
                     "concept": nlabel,
+                    "knowledge_point_id": (node_recs[0].get("knowledge_point_id")
+                                           if node_recs else None),
                     "mastery_level": round(mastery_level, 4),
                     "wrong_count": total_wrong,
                     "weak_prerequisites": prereq_diag["weak_prerequisites"],
@@ -619,16 +1326,42 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
         node["learning_state"] = {
             "status": status,
             "status_label": status_label,
+            "display_status": status,
+            "display_status_label": status_label,
+            "status_reason": cls["status_reason"],
+            "long_term_confirmed": cls["long_term_confirmed"],
             "mastery_level": round(mastery_level, 4),
             "bkt_p_known": round(bkt_val, 4) if bkt_val is not None else None,
+            "bkt_confidence": (bkt_by_norm.get(nnorm) or {}).get("confidence"),
             "evidence_count": total_ev,
+            "correct_count": total_correct,
             "wrong_count": total_wrong,
+            "review_correct_count": total_review_correct,
+            "review_wrong_count": total_review_wrong,
+            "mistake_count": total_mistake,
             "retrievability": ret_val,
             "due_date": due_val,
-            "overdue": bool(due_val and due_val < today_str),
+            "overdue": bool(due_val and str(due_val)[:10] < today_str),
             "consolidated": consolidated,
+            "spaced_review": spaced_review,
+            "first_correct_at": min(
+                (r["first_correct_at"] for r in assessed if r.get("first_correct_at")),
+                default=None,
+            ),
+            "last_correct_at": max(
+                (r["last_correct_at"] for r in assessed if r.get("last_correct_at")),
+                default=None,
+            ),
+            "last_evidence_at": max(
+                (r["last_evidence_at"] for r in assessed if r.get("last_evidence_at")),
+                default=None,
+            ),
+            "unassessed_children_count": unassessed_children,
+            "has_unassessed_children": unassessed_children > 0,
+            "evidence_scope": "all_history",
             "matched_kps": matched_kps,
-            "map_node_id": map_hit.get("node_id") if map_hit else None,
+            "knowledge_point_links": links,
+            "map_node_id": map_node_id,
             "unlocks_count": len(down_list),
             "downstream_concepts": down_list[:4],
             "prerequisite_diagnosis": prereq_diag,
@@ -637,6 +1370,7 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
     root_causes.sort(key=lambda r: (r["mastery_level"], -r["wrong_count"]))
     recommended_chain = build_personalized_learning_chain(
         user_id, subject_id, graph=graph, learning_map=lmap, max_steps=4,
+        mastery_points=points, mapping_context=mapping_ctx,
     )
     return {
         "exists": True,
@@ -695,7 +1429,23 @@ def build_class_graph_overlay(
         }
 
     nodes = [dict(n) for n in (graph.get("nodes") or [])]
-    _, node_to_kps = align_labels_to_graph(list(kp_by_label.keys()), nodes)
+    # P1-2a：班级热力只接受严格映射（explicit/exact/normalized/alias）；
+    # contained 仅候选——不能把「定积分」的班级错误率挂到「不定积分」节点上。
+    node_to_kps: Dict[str, List[str]] = {}
+    for label, rec in kp_by_label.items():
+        try:
+            mapping = resolve_knowledge_point_mapping(
+                subject_id, rec.get("kp_id"), label=label,
+                graph=graph, learning_map=lmap,
+            )
+        except Exception as e:
+            logger.debug(f"班级图谱严格映射跳过 kp={label}: {e}")
+            continue
+        gid = str(mapping.get("graph_node_id") or "")
+        if gid:
+            bucket = node_to_kps.setdefault(gid, [])
+            if label not in bucket:
+                bucket.append(label)
 
     counts = {
         "total_nodes": len(nodes),
@@ -1050,6 +1800,8 @@ def build_personalized_learning_chain(
     graph: Optional[Dict[str, Any]] = None,
     learning_map: Optional[Dict[str, Any]] = None,
     max_steps: int = 4,
+    mastery_points: Optional[List[Dict[str, Any]]] = None,
+    mapping_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     构建「知识图谱拓扑 × 个人学情档案」驱动的推荐攻克与规划链路（零 LLM 开销、100% 基于真实记录）。
@@ -1069,6 +1821,11 @@ def build_personalized_learning_chain(
     except Exception:
         pass
 
+    if mapping_context is not None:
+        if graph is None:
+            graph = mapping_context.get("graph")
+        if learning_map is None:
+            learning_map = mapping_context.get("learning_map")
     if graph is None:
         graph = load_subject_graph(subject_id)
     if learning_map is None:
@@ -1083,7 +1840,6 @@ def build_personalized_learning_chain(
         n for n in ((learning_map or {}).get("nodes") or [])
         if n.get("level") != "chapter" and n.get("label")
     ]
-    map_id_by_norm = {normalize_concept(n["label"]): n.get("node_id") for n in map_nodes}
 
     def _clean_label(raw: str) -> str:
         s = str(raw or "").strip()
@@ -1095,23 +1851,24 @@ def build_personalized_learning_chain(
         c = norm_to_canon.get(normalize_concept(label), label)
         return len(downstream.get(c, []))
 
-    def _node_id_for(label: str) -> Optional[str]:
-        nn = normalize_concept(label)
-        if nn in map_id_by_norm:
-            return map_id_by_norm[nn]
-        for mn in map_nodes:
-            mnorm = normalize_concept(mn.get("label") or "")
-            if len(mnorm) >= 2 and (nn in mnorm or mnorm in nn):
-                return mn.get("node_id")
-        return None
-
     try:
         from services import fsrs_scheduler, learning_data, mastery_service, quiz_service
-        points = mastery_service.list_mastery(user_id, subject_id) or []
+        if mastery_points is not None:
+            points = mastery_points
+        else:
+            points = mastery_service.list_mastery(user_id, subject_id) or []
         cards = fsrs_scheduler.list_cards(user_id, subject_id) or []
+        if mapping_context is not None and mapping_context.get("kp_rows") is not None:
+            kp_rows = mapping_context.get("kp_rows") or []
+        else:
+            kp_rows = learning_data.list_knowledge_points(subject_id) or []
     except Exception as e:
         logger.debug(f"构建个性化学习链读取数据跳过: {e}")
         return []
+    kp_by_norm = {
+        learning_data.normalize_kp_name(k.get("name") or ""): k
+        for k in kp_rows if k.get("name")
+    }
 
     # 读取近期高频错因（用于给出针对性行动说明）
     top_cause_label: Optional[str] = None
@@ -1135,7 +1892,6 @@ def build_personalized_learning_chain(
 
     cards_by_kpid = {c["knowledge_point_id"]: c for c in cards if c.get("knowledge_point_id")}
     today_str = date.today().isoformat()
-    soon_str = (date.today() + timedelta(days=2)).isoformat()
 
     metrics_by_label: Dict[str, Dict[str, Any]] = {}
     weak_candidates: List[Dict[str, Any]] = []
@@ -1148,7 +1904,10 @@ def build_personalized_learning_chain(
         if not raw_kp or raw_kp == "待确认":
             continue
         kp_clean = _clean_label(raw_kp)
-        lvl, ev, wrong = _effective_mastery(p)
+        eff = mastery_service.effective_learning_metrics(p)
+        lvl = eff["mastery_level"]
+        ev = eff["evidence_count"]
+        wrong = eff["wrong_count"]
         metrics_by_label[raw_kp] = {"mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong}
         metrics_by_label[kp_clean] = {"mastery_level": lvl, "evidence_count": ev, "wrong_count": wrong}
         kn = normalize_concept(kp_clean)
@@ -1158,20 +1917,27 @@ def build_personalized_learning_chain(
         ret = card.get("retrievability") if card else None
         due = card.get("due") if card else None
 
-        if lvl is not None and ev > 0 and (lvl < 0.5 or (wrong > 0 and lvl < 0.65)):
+        is_forgetting = bool(
+            lvl is not None and ev > 0
+            and mastery_service.is_review_due(ret, due, lvl)
+        )
+        state_cls = mastery_service.classify_learning_state(
+            eff, is_forgetting=is_forgetting,
+        )
+        if state_cls["display_status"] == "weak":
             weak_norms.add(kn)
             weak_candidates.append({
                 "concept": kp_clean,
                 "raw_kp": raw_kp,
+                "knowledge_point_id": p.get("knowledge_point_id"),
                 "mastery_level": round(lvl, 4),
                 "wrong_count": wrong,
                 "unlocks_count": _unlock_cnt(kp_clean),
             })
-        elif lvl is not None and ev > 0 and (
-            (ret is not None and ret < 0.78) or (due is not None and due <= soon_str and lvl >= 0.5)
-        ):
+        elif state_cls["display_status"] == "forgetting":
             forgetting_candidates.append({
                 "concept": kp_clean,
+                "knowledge_point_id": p.get("knowledge_point_id"),
                 "mastery_level": round(lvl, 4),
                 "retrievability": ret,
                 "due_date": due,
@@ -1189,12 +1955,31 @@ def build_personalized_learning_chain(
         if not clean or not nn or nn in used_norms or len(chain) >= max_steps:
             return
         used_norms.add(nn)
+        # 三类 ID：node_id 仅指学习路线节点 ID；图谱节点单列 graph_node_id；
+        # 稳定知识点 ID 单列 knowledge_point_id；不再把图谱节点 ID 写进 node_id。
+        kp_row = kp_by_norm.get(learning_data.normalize_kp_name(clean))
+        kp_id = kp_row.get("id") if kp_row else None
+        if mapping_context is not None:
+            mapping = resolve_knowledge_point_mapping(
+                subject_id, kp_id, label=clean, graph=graph,
+                learning_map=learning_map, context=mapping_context,
+            )
+        else:
+            mapping = resolve_knowledge_point_mapping(
+                subject_id, kp_id, label=clean, graph=graph, learning_map=learning_map,
+                aliases=(learning_data.get_knowledge_point(kp_id) or {}).get("aliases")
+                if kp_id else None,
+            )
         chain.append({
             "step_no": len(chain) + 1,
             "phase": phase,
             "phase_label": phase_label,
             "concept": clean,
-            "node_id": _node_id_for(clean),
+            "node_id": mapping.get("map_node_id"),
+            "graph_node_id": mapping.get("graph_node_id"),
+            "knowledge_point_id": kp_id or mapping.get("knowledge_point_id"),
+            "map_node_id": mapping.get("map_node_id"),
+            "match_status": mapping.get("match_status"),
             "action": action,
             "action_label": action_label,
             "reason": reason,
@@ -1207,7 +1992,9 @@ def build_personalized_learning_chain(
     weak_candidates.sort(key=lambda w: (-w["unlocks_count"], -w["wrong_count"], w["mastery_level"]))
     for w in weak_candidates:
         diag = diagnose_prerequisites(
-            w["concept"], metrics_by_label, graph=graph, learning_map=learning_map, mode="student"
+            w["concept"], metrics_by_label, subject_id=subject_id,
+            graph=graph, learning_map=learning_map, mode="student",
+            mapping_context=mapping_context,
         )
         if diag.get("root_cause_type") == "prerequisite_gap" and diag.get("weak_prerequisites"):
             pre = diag["weak_prerequisites"][0]
@@ -1285,9 +2072,18 @@ def build_personalized_learning_chain(
                 None,
             )
         elif not cand_next and map_nodes and (assessed_norms or weak_candidates or forgetting_candidates):
+            # 只有图谱存在时，路线推进必须与当前图谱节点同名对应；图谱重建后不能跳到
+            # 不相关的新路线节点（旧 ID 已失效，宁可停在这一步，也不误跳）。
+            graph_norms = {
+                normalize_concept(n.get("label") or n.get("id") or "")
+                for n in all_graph_nodes
+            }
+            has_graph_nodes = bool(graph_norms)
             for mn in map_nodes:
                 lbl = _clean_label(mn.get("label") or "")
                 nn = normalize_concept(lbl)
+                if has_graph_nodes and nn not in graph_norms:
+                    continue
                 if nn and nn not in used_norms and nn not in assessed_norms:
                     _push("next_unlock", "路线推进", lbl, "explain", "AI 精讲", "按课程路线顺延学习下一节点", None)
                     break
@@ -1300,6 +2096,11 @@ __all__ = [
     "load_subject_graph",
     "match_concept_to_node",
     "align_labels_to_graph",
+    "match_knowledge_point_to_graph",
+    "build_mapping_context",
+    "resolve_knowledge_point_mapping",
+    "is_auto_bound_match",
+    "prerequisite_labels_for",
     "diagnose_prerequisites",
     "build_student_graph_overlay",
     "build_class_graph_overlay",

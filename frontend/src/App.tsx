@@ -84,7 +84,12 @@ const AppRoutes: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
-  const routeKey = location.pathname + location.search;
+  // 查询参数变化（档案页切换 tab/节点/周期、伴学页一次性 action 消费）不应卸载重建页面：
+  // 这些页面自己管理查询状态，重建会清空已选节点/正在加载的练习并重复请求全量数据。
+  // 教师页等其它路由保留原有按完整 URL 重建行为，避免改变其既有交互契约。
+  const routeKey = (location.pathname === '/me' || location.pathname === '/student')
+    ? location.pathname
+    : location.pathname + location.search;
 
   return (
     <div className="app-stage">

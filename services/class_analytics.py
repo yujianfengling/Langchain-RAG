@@ -1448,6 +1448,52 @@ def student_profile_detail(user_id: str, class_id: str, student_id: str,
         })
     kp_rows.sort(key=lambda x: (x["score_rate"] is None, x["score_rate"] if x["score_rate"] is not None else 9, x["knowledge_point"]))
 
+    # 1.5) 阶段一：全历史长期掌握 + 严格映射（与「本次作业/时间范围正式成绩」口径严格分离）
+    try:
+        from services import graph_bridge, learning_evidence
+        snapshot = (learning_evidence.build_learning_snapshot(student_id, subject_id)
+                    if subject_id else None)
+    except Exception as e:
+        logger.debug(f"读取学科长期掌握快照跳过: {e}")
+        snapshot = None
+    if snapshot:
+        for row in kp_rows:
+            kname = row.get("knowledge_point") or ""
+            kpid = row.get("knowledge_point_id")
+            mapping = graph_bridge.resolve_knowledge_point_mapping(
+                subject_id, kpid, label=kname,
+                graph=snapshot.get("graph"), learning_map=snapshot.get("learning_map"),
+            )
+            kpid = kpid or mapping.get("knowledge_point_id")
+            state_pack = learning_evidence.build_knowledge_point_state(
+                kpid, kname, snapshot=snapshot, subject_id=subject_id,
+            )
+            ls = state_pack["learning_state"]
+            row.update({
+                "knowledge_point_id": kpid,
+                "graph_node_id": mapping.get("graph_node_id"),
+                "graph_node_label": mapping.get("graph_node_label"),
+                "match_status": mapping.get("match_status"),
+                "graph_match_candidates": mapping.get("graph_match_candidates") or [],
+                "map_node_id": mapping.get("map_node_id"),
+                "map_match_status": mapping.get("map_match_status"),
+                "map_match_candidates": mapping.get("map_match_candidates") or [],
+                "display_status": ls.get("display_status"),
+                "display_status_label": ls.get("display_status_label"),
+                "status_reason": ls.get("status_reason"),
+                "learning_state": ls,
+                "recommended_action": state_pack.get("recommended_action"),
+            })
+    else:
+        for row in kp_rows:
+            row.setdefault("graph_node_id", None)
+            row.setdefault("graph_node_label", None)
+            row.setdefault("match_status", "unmatched")
+            row.setdefault("graph_match_candidates", [])
+            row.setdefault("map_node_id", None)
+            row.setdefault("map_match_status", "unmatched")
+            row.setdefault("learning_state", None)
+
     # 2) 分区二：历次正式作业成绩（诚实标注不同作业范围不直接宣称进退步）
     class_members = [m["user_id"] for m in td.list_members(class_id, status="active")]
     assigns = [a for a in td.list_assignments(class_id=class_id)
@@ -1521,6 +1567,21 @@ def student_profile_detail(user_id: str, class_id: str, student_id: str,
         "history": history,
         "next_actions": next_actions,
         "practice_records": practice_records,
+        "statistics_scope": {
+            "formal_assignment": {
+                "assignment_id": assignment_id,
+                "days": days,
+                "label": "本次作业/时间范围正式成绩",
+            },
+            "mastery": {
+                "scope": "all_history",
+                "label": "长期知识掌握（全部历史有效作答）",
+                "note": "不受本次作业/时间范围限制；独立锚点与每题最新有效复习，跨天独立复现才算长期巩固。",
+                "assignment_independent": True,
+            },
+            "note": ("knowledge_points 的得分与五状态仅统计当前时间范围（或指定作业）的正式成绩；"
+                     "learning_state 为全历史长期掌握，两者口径不同，不能直接互相替代。"),
+        },
         "sources": [DATA_SOURCE_QUIZ, "live_pretest_records（现场补测记录，独立于正式成绩）"],
     }
 

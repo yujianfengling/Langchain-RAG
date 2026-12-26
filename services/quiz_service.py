@@ -26,6 +26,7 @@ from services.learning_data import (
     _new_id,
     ensure_columns,
     ensure_knowledge_point,
+    normalize_kp_name,
     derive_attempt_score_and_status,
     QUESTION_TYPES,
     ATTEMPT_KINDS,
@@ -1078,6 +1079,307 @@ def list_questions_for_point(subject_id: str, knowledge_point_name: str,
         return items
     finally:
         conn.close()
+
+
+# ==================== 知识点练习选题（P1-2c / P1-3 / P1-4） ====================
+
+
+def _practice_attempt_summary(row) -> Dict[str, Any]:
+    """最新作答摘要（历史/重练视图用）：不含标准答案与解析。"""
+    keys = set(row.keys())
+    code = row["error_code"] if "error_code" in keys else None
+    return {
+        "id": row["id"],
+        "attempt_id": row["id"],
+        "question_id": row["question_id"],
+        "attempt_no": row["attempt_no"],
+        "attempt_kind": row["attempt_kind"],
+        "is_correct": None if row["is_correct"] is None else bool(row["is_correct"]),
+        "grade_status": row["grade_status"],
+        "result_status": row["result_status"] if "result_status" in keys else None,
+        "user_answer": row["user_answer"],
+        "user_answer_text": row["user_answer_text"],
+        "used_hint": bool(row["used_hint"]) if "used_hint" in keys else False,
+        "revealed_answer": bool(row["revealed_answer"]) if "revealed_answer" in keys else False,
+        "error_code": code,
+        "error_label": ERROR_CAUSES.get(code) if code else None,
+        "ai_feedback": row["ai_feedback"] if "ai_feedback" in keys else None,
+        "created_at": row["created_at"],
+    }
+
+
+def _latest_practice_attempts(conn: sqlite3.Connection, user_id: str,
+                              question_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """批量取选中题目的「该生最新一次作答」摘要（只取题池内 ID，单次查询）。"""
+    ids = list(dict.fromkeys(q for q in question_ids if q))
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""SELECT * FROM quiz_attempts
+            WHERE user_id=? AND question_id IN ({marks})
+            ORDER BY created_at DESC, rowid DESC""",
+        [user_id] + ids).fetchall()
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        qid = row["question_id"]
+        if qid not in out:
+            out[qid] = _practice_attempt_summary(row)
+    return out
+
+
+def _knowledge_point_name_owners(conn: sqlite3.Connection,
+                                 subject_id: str) -> Dict[str, set]:
+    """本学科「名称/别名（归一化）→ KP ID 集合」索引。
+
+    用于（1）无 kp_id 时唯一精确名解析；（2）旧无 ID 题兼容时判断
+    「该名称在本学科是否唯一指向某个 KP」。不做 contained/子串索引。
+    """
+    owners: Dict[str, set] = {}
+    for row in conn.execute(
+            "SELECT id, name, normalized_name FROM knowledge_points WHERE subject_id=?",
+            (subject_id,)).fetchall():
+        for key in (row["normalized_name"], normalize_kp_name(row["name"])):
+            if key:
+                owners.setdefault(key, set()).add(row["id"])
+    try:
+        alias_rows = conn.execute(
+            "SELECT knowledge_point_id, alias, normalized_alias "
+            "FROM knowledge_point_aliases WHERE subject_id=?",
+            (subject_id,)).fetchall()
+    except sqlite3.Error:
+        # 旧库可能尚未建别名表：仅少别名匹配，不影响按 kp_id 的规范查询。
+        alias_rows = []
+    for row in alias_rows:
+        for key in (row["normalized_alias"], normalize_kp_name(row["alias"])):
+            if key:
+                owners.setdefault(key, set()).add(row["knowledge_point_id"])
+    return owners
+
+
+def _kp_alias_norms(conn: sqlite3.Connection, kp_id: str) -> set:
+    try:
+        rows = conn.execute(
+            "SELECT alias, normalized_alias FROM knowledge_point_aliases "
+            "WHERE knowledge_point_id=?", (kp_id,)).fetchall()
+    except sqlite3.Error:
+        return set()
+    out = set()
+    for row in rows:
+        for key in (row["normalized_alias"], normalize_kp_name(row["alias"])):
+            if key:
+                out.add(key)
+    return out
+
+
+def _practice_empty_payload(mode: str, state: str, requested: Dict[str, Any],
+                            warnings: List[str],
+                            kp: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    return {
+        "mode": mode,
+        "state": state,
+        "kp": kp,
+        "requested": requested,
+        "questions": [],
+        "history_questions": [],
+        "counts": {"total": 0, "answerable": 0, "history": 0},
+        "warnings": warnings,
+    }
+
+
+def list_practice_questions(subject_id: str, user_id: str,
+                            knowledge_point: Optional[str] = None,
+                            kp_id: Optional[str] = None,
+                            view: Optional[str] = "answerable",
+                            limit: int = 20) -> Dict[str, Any]:
+    """知识点练习选题：KP ID 权威、可答优先、历史单列、显式重练。
+
+    与旧 ``list_questions_for_point`` 的区别：
+    - 归属：``kp_id`` 优先并校验属于 ``subject_id``；无效/跨学科 → state
+      ``invalid_kp``，绝不按名称回退。没有 ``kp_id`` 时只有本学科内唯一
+      精确/归一化名称（含别名）才解析；不唯一或没有 → ``ambiguous_kp``。
+      旧无 ID 题（knowledge_point_id 为空）仅在该名称本学科唯一指向此 KP
+      时按精确名兼容；不做 contained/子串匹配。
+    - 可答优先：题池中当前学生没有任何 attempt 的题为 answerable，在
+      LIMIT 之前先取（按 created_at desc, rowid desc）；已做题进
+      ``history_questions``（按最新 attempt 时间倒序 + 脱敏摘要）。
+    - 状态：``ready`` / ``exhausted`` / ``empty`` / ``invalid_kp`` /
+      ``ambiguous_kp``。查询失败抛错（不返回空题池）。
+    - view=review：显式重练已做过的题。``questions`` 的 ``attempt`` 为
+      None（不锁提交），``latest_attempt`` 仍给出上次摘要；提交仍由
+      submit_attempt 自动标 review / after_reveal，不重置旧 attempt。
+    """
+    raw_view = str(view if view is not None else "answerable").strip().lower()
+    mode = raw_view if raw_view in ("answerable", "review") else "answerable"
+    requested = {
+        "kp_id": (str(kp_id).strip() if kp_id is not None else "") or None,
+        "knowledge_point": (str(knowledge_point).strip() if knowledge_point is not None else "") or None,
+    }
+    warnings: List[str] = []
+    if raw_view not in ("", "answerable", "review"):
+        warnings.append("view 参数无效，已按 answerable 处理。")
+    try:
+        effective_limit = max(1, int(limit))
+    except (TypeError, ValueError):
+        effective_limit = 20
+
+    conn = None
+    try:
+        conn = _get_db()
+
+        # ---- 1) 解析知识点：kp_id 优先且严格校验学科归属 ----
+        if requested["kp_id"]:
+            row = conn.execute(
+                "SELECT id, name, subject_id FROM knowledge_points WHERE id=?",
+                (requested["kp_id"],)).fetchone()
+            if row is None:
+                warnings.append(
+                    f"知识点 ID「{requested['kp_id']}」不存在，未按名称回退；请重新从学情档案或图谱进入。")
+                return _practice_empty_payload(mode, "invalid_kp", requested, warnings)
+            if row["subject_id"] != subject_id:
+                warnings.append(
+                    f"知识点 ID「{requested['kp_id']}」不属于当前学科，未按名称回退；请重新从学情档案或图谱进入。")
+                return _practice_empty_payload(mode, "invalid_kp", requested, warnings)
+            kp = {"knowledge_point_id": row["id"], "knowledge_point": row["name"]}
+            norm_name = normalize_kp_name(requested["knowledge_point"])
+            if (norm_name and norm_name != normalize_kp_name(row["name"])
+                    and norm_name not in _kp_alias_norms(conn, row["id"])):
+                warnings.append("knowledge_point 与 kp_id 不一致，已按 kp_id 为准。")
+        else:
+            kp_name = requested["knowledge_point"]
+            if not kp_name:
+                warnings.append("缺少 kp_id 与 knowledge_point，无法确定知识点。")
+                return _practice_empty_payload(mode, "ambiguous_kp", requested, warnings)
+            owners = _knowledge_point_name_owners(conn, subject_id)
+            norm_name = normalize_kp_name(kp_name)
+            hit_ids = set(owners.get(norm_name) or set()) if norm_name else set()
+            # 只认本学科 knowledge_points 中真实存在的 KP（别名必须指向本学科 KP）。
+            if hit_ids:
+                marks = ",".join("?" for _ in hit_ids)
+                valid_ids = {r["id"] for r in conn.execute(
+                    f"SELECT id FROM knowledge_points WHERE subject_id=? AND id IN ({marks})",
+                    [subject_id] + sorted(hit_ids)).fetchall()}
+                hit_ids &= valid_ids
+            if not hit_ids:
+                warnings.append(
+                    f"未找到与「{kp_name}」唯一精确匹配的知识点（不做子串/包含匹配）；请使用 kp_id 重新进入。")
+                return _practice_empty_payload(mode, "ambiguous_kp", requested, warnings)
+            if len(hit_ids) > 1:
+                warnings.append(
+                    f"知识点名称「{kp_name}」匹配到多个知识点，无法唯一确定；请使用 kp_id 重新进入。")
+                return _practice_empty_payload(mode, "ambiguous_kp", requested, warnings)
+            resolved_id = next(iter(hit_ids))
+            row = conn.execute(
+                "SELECT id, name FROM knowledge_points WHERE id=? AND subject_id=?",
+                (resolved_id, subject_id)).fetchone()
+            if row is None:
+                warnings.append("知识点解析失败，请使用 kp_id 重新进入。")
+                return _practice_empty_payload(mode, "ambiguous_kp", requested, warnings)
+            kp = {"knowledge_point_id": row["id"], "knowledge_point": row["name"]}
+
+        kp_id_value = kp["knowledge_point_id"]
+        kp_norm = normalize_kp_name(kp["knowledge_point"])
+        owners = _knowledge_point_name_owners(conn, subject_id)
+
+        # ---- 2) 题池：规范 KP ID 的题 + 唯一精确名的旧无 ID 题 ----
+        # 按该生 attempt 汇总（一次查询），因此 answerable 的选择不受 LIMIT 影响。
+        rows = conn.execute(
+            """SELECT q.*, q.rowid AS _practice_q_rowid,
+                      COUNT(a.id) AS _practice_attempt_count,
+                      MAX(a.created_at || '|' || printf('%012d', a.rowid))
+                          AS _practice_last_attempt_key
+               FROM quiz_questions q
+               LEFT JOIN quiz_attempts a
+                      ON a.question_id = q.id AND a.user_id = ?
+               WHERE q.subject_id = ?
+                 AND (q.deleted_at IS NULL OR q.deleted_at = '')
+                 AND (q.knowledge_point_id = ?
+                      OR q.knowledge_point_id IS NULL OR q.knowledge_point_id = '')
+               GROUP BY q.id
+               ORDER BY q.created_at DESC, q.rowid DESC""",
+            (user_id, subject_id, kp_id_value)).fetchall()
+
+        candidates = []
+        legacy_ambiguous_skipped = 0
+        for row in rows:
+            if (row["knowledge_point_id"] or "") == kp_id_value:
+                candidates.append(row)
+                continue
+            # 旧无 ID 行：仅当该名称（归一化精确）在本学科唯一指向此 KP 时兼容。
+            row_norm = normalize_kp_name(row["knowledge_point_name"] or "")
+            name_owners = owners.get(row_norm) or set()
+            if row_norm == kp_norm and name_owners == {kp_id_value}:
+                candidates.append(row)
+            elif row_norm == kp_norm and kp_id_value in name_owners:
+                legacy_ambiguous_skipped += 1
+        if legacy_ambiguous_skipped:
+            warnings.append(
+                "有 " + str(legacy_ambiguous_skipped) + " 道仅带知识点名称的旧题：该名称在本学科不唯一，"
+                "无法确定归属，已排除。")
+
+        total = len(candidates)
+        answerable_rows = [r for r in candidates
+                           if int(r["_practice_attempt_count"] or 0) == 0]
+        history_rows = [r for r in candidates
+                        if int(r["_practice_attempt_count"] or 0) > 0]
+        history_rows.sort(
+            key=lambda r: (r["_practice_last_attempt_key"] or "",
+                           r["created_at"] or "", r["_practice_q_rowid"] or 0),
+            reverse=True)
+        answerable_count = len(answerable_rows)
+        history_count = len(history_rows)
+
+        if total == 0:
+            state = "empty"
+            warnings.append("该知识点下暂无可用题目。")
+        elif mode == "answerable":
+            state = "ready" if answerable_count else "exhausted"
+            if state == "exhausted":
+                warnings.append("该知识点的题目已全部作答；可显式选择「重练已做过的题」。")
+        else:
+            state = "ready" if history_count else "empty"
+            if state == "empty":
+                warnings.append("该知识点还没有已作答的题目可重练。")
+
+        if mode == "review":
+            selected_questions = history_rows[:effective_limit]
+            selected_history = history_rows[:effective_limit]
+        else:
+            selected_questions = answerable_rows[:effective_limit]
+            selected_history = history_rows[:effective_limit]
+
+        summary_ids = [r["id"] for r in selected_history] + [r["id"] for r in selected_questions]
+        summaries = _latest_practice_attempts(conn, user_id, summary_ids)
+
+        def _build_item(row, history_item: bool) -> Dict[str, Any]:
+            item = to_public(row)
+            summary = summaries.get(row["id"])
+            item["attempt_count"] = int(row["_practice_attempt_count"] or 0)
+            item["latest_attempt"] = summary
+            # history 卡片带 attempt 摘要（只读）；answerable / review 的 question
+            # attempt 为 None，保证仅 review 显式重练可提交。
+            item["attempt"] = summary if history_item else None
+            return item
+
+        questions = [_build_item(r, False) for r in selected_questions]
+        history_questions = [_build_item(r, True) for r in selected_history]
+
+        return {
+            "mode": mode,
+            "state": state,
+            "kp": kp,
+            "requested": requested,
+            "questions": questions,
+            "history_questions": history_questions,
+            "counts": {"total": total, "answerable": answerable_count, "history": history_count},
+            "warnings": warnings,
+        }
+    except sqlite3.Error as e:
+        logger.error(f"知识点练习选题查询失败: {e}", exc_info=True)
+        raise QuizServiceError("题目查询失败，请稍后重试", "database_error")
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
