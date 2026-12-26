@@ -215,11 +215,38 @@ def to_public(row: Any) -> Dict[str, Any]:
         ]
     if isinstance(raw_hints, list) and raw_hints:
         item["hints"] = [str(h).strip() for h in raw_hints if str(h).strip()]
+    else:
+        item["scaffold_hints"] = build_scaffold_hints(item)
     if isinstance(raw_ref_steps, list) and raw_ref_steps:
         item["has_reference_steps"] = True
     if isinstance(raw_tb, dict) and raw_tb:
         item["textbook_source"] = raw_tb
     return item
+
+
+def build_scaffold_hints(public_item: Dict[str, Any]) -> List[str]:
+    """为未预设教师提示的题目生成确定性、零答案泄露的苏格拉底阶梯引导（仅读取公开字段）。"""
+    kp = str(public_item.get("knowledge_point") or "").strip()
+    qtype = str(public_item.get("type") or "").strip()
+    sp_labels = [
+        str(sp.get("label") or "").strip()
+        for sp in (public_item.get("scoring_point_labels") or [])
+        if isinstance(sp, dict) and str(sp.get("label") or "").strip()
+    ]
+    step1 = (
+        f"第 1 步（审题定位）：先确认本题围绕「{kp}」考查的核心定义或法则，圈出题干中的已知项、符号与限制条件。"
+        if kp and kp != "待确认"
+        else "第 1 步（审题定位）：先圈出题干中的已知条件、关键符号与所求目标，不要急于一步跳出结论。"
+    )
+    if sp_labels:
+        step2 = f"第 2 步（要点自检）：按本题评分要点逐一推进并核对：{' → '.join(sp_labels[:3])}。"
+    elif qtype == "judgement":
+        step2 = "第 2 步（反例检验）：尝试代入边界值或特殊情形（如 0、负数、括号前负号），看命题是否始终成立。"
+    elif qtype == "short_answer":
+        step2 = "第 2 步（分步书写）：把关键变形或推理拆成 2–3 行中间步骤，逐行核对符号、系数与适用条件。"
+    else:
+        step2 = "第 2 步（逐步排查）：先写出第一步变形或关键关系式，再逐项对比各选项与中间结果的符号、系数差异。"
+    return [step1, step2]
 
 
 # ==================== 选项与答案构建 ====================
@@ -498,9 +525,11 @@ def reveal_answer(question_id: str, user_id: str) -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"记录查看答案事件失败（不影响返回）: {e}")
 
+    options = json.loads(q["options_json"] or "[]")
     return {
         "question_id": question_id,
         "correct_option_id": q["correct_option_id"],
+        "correct_option_text": _option_text(options, q["correct_option_id"]),
         "reference_answer": q["reference_answer"],
         "explanation": q["explanation"],
     }
@@ -1402,7 +1431,8 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
     try:
         q = """
         SELECT a.*, qs.stem, qs.options_json, qs.explanation, qs.reference_answer,
-               qs.correct_option_id AS question_correct_option_id
+               qs.correct_option_id AS question_correct_option_id,
+               qs.textbook_source_json AS question_textbook_source_json
         FROM quiz_attempts a
         JOIN (
             SELECT question_id, MAX(created_at || '|' || rowid) AS latest
@@ -1455,6 +1485,11 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
                 ),
                 "teacher_graded_at": (
                     r["teacher_graded_at"] if "teacher_graded_at" in r.keys() else None
+                ),
+                "textbook_source": (
+                    json.loads(r["question_textbook_source_json"])
+                    if ("question_textbook_source_json" in r.keys() and r["question_textbook_source_json"])
+                    else None
                 ),
             }
             if expose:

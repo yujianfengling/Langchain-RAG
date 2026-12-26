@@ -168,6 +168,7 @@ export const setNodeStatus = async (subjectId: string, nodeId: string, status: s
 export const answerPractice = async (payload: {
   subject_id: string; question_id: string; answer?: string;
   node_id?: string | null; client_token?: string;
+  used_hint?: boolean; student_steps?: string[];
 }): Promise<any> => {
   const res: any = await apiClient.post('/tutor/practice/answer', payload);
   return res?.data ?? res;

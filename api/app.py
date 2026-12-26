@@ -12,6 +12,7 @@
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,12 +35,19 @@ from api.exceptions import (
 )
 from utils.logger import logger
 
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    _start_rag_warmup()
+    yield
+
+
 app = FastAPI(
     title="智慧教育RAG系统API",
     description="基于RAG的教育知识问答系统API接口",
     version=APP_VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=_app_lifespan,
 )
 
 # CORS配置
@@ -260,7 +268,6 @@ def _rag_state_for_health() -> bool:
     return os.path.exists(_VECTOR_STORE_DIR)
 
 
-@app.on_event("startup")
 def _start_rag_warmup() -> None:
     from services import tutor_session
     tutor_session.recover_interrupted_turns()

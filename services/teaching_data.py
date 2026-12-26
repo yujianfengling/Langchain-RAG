@@ -325,6 +325,7 @@ def _ensure_assignment_columns(conn: sqlite3.Connection) -> None:
     for name, ddl in (
         ("source_review_plan_id", "TEXT"),
         ("purpose", "TEXT NOT NULL DEFAULT 'regular'"),
+        ("target_student_ids_json", "TEXT"),
     ):
         if name not in cols:
             conn.execute(f"ALTER TABLE assignments ADD COLUMN {name} {ddl}")
@@ -1130,6 +1131,24 @@ def update_lesson_plan_meta(plan_id: str, *, title: Optional[str] = None,
 
 # ==================== 作业 / 练习 ====================
 
+def _parse_target_student_ids(raw: Any) -> Optional[List[str]]:
+    vals = _json_load(raw, None) if isinstance(raw, str) else raw
+    if not isinstance(vals, list):
+        return None
+    cleaned = list(dict.fromkeys(str(x).strip() for x in vals if str(x or "").strip()))
+    return cleaned or None
+
+
+def assignment_targets_student(assignment: Optional[Dict[str, Any]], user_id: str) -> bool:
+    """判断作业是否面向该学生：target_student_ids 为空表示整班派发，非空表示分层定向派发。"""
+    if not assignment:
+        return False
+    targets = assignment.get("target_student_ids")
+    if targets is None and "target_student_ids_json" in assignment:
+        targets = _parse_target_student_ids(assignment.get("target_student_ids_json"))
+    return (not targets) or (str(user_id) in set(targets))
+
+
 def create_assignment(course_id: str, class_id: str, subject_id: str, created_by: str, *,
                       title: str, description: Optional[str] = None,
                       assign_type: str = "quiz",
@@ -1138,7 +1157,8 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
                       estimated_minutes: int = 30,
                       question_ids: Optional[List[str]] = None,
                       source_review_plan_id: Optional[str] = None,
-                      purpose: str = "regular") -> Dict[str, Any]:
+                      purpose: str = "regular",
+                      target_student_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     title = (title or "").strip()
     if not title:
         raise TeachingError("作业标题不能为空", "invalid_request")
@@ -1146,6 +1166,7 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
         raise TeachingError("作业类型只能是 quiz / task", "invalid_request")
     if purpose not in ("regular", "remedial", "pretest"):
         purpose = "regular"
+    clean_targets = _parse_target_student_ids(target_student_ids)
     aid = new_id("asg")
     now = _now()
     conn = _get_db()
@@ -1154,11 +1175,14 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
             """INSERT INTO assignments
                (id, course_id, class_id, subject_id, title, description, assign_type,
                 knowledge_points_json, due_date, status, estimated_minutes,
-                source_review_plan_id, purpose, created_by, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?, 'draft', ?, ?, ?, ?, ?, ?)""",
+                source_review_plan_id, purpose, target_student_ids_json,
+                created_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'draft', ?, ?, ?, ?, ?, ?, ?)""",
             (aid, course_id, class_id, subject_id, title, description, assign_type,
              _dumps(knowledge_points or []), due_date, int(estimated_minutes or 30),
-             source_review_plan_id, purpose, created_by, now, now))
+             source_review_plan_id, purpose,
+             _dumps(clean_targets) if clean_targets else None,
+             created_by, now, now))
         for seq, qid in enumerate(question_ids or []):
             conn.execute(
                 """INSERT OR IGNORE INTO assignment_questions (id, assignment_id, question_id, seq)
@@ -1203,6 +1227,7 @@ def get_assignment(assignment_id: str) -> Optional[Dict[str, Any]]:
             return None
         d = dict(row)
         d["knowledge_points"] = _json_load(d.pop("knowledge_points_json", "[]"), [])
+        d["target_student_ids"] = _parse_target_student_ids(d.pop("target_student_ids_json", None))
         d["question_ids"] = [r["question_id"] for r in conn.execute(
             "SELECT question_id FROM assignment_questions WHERE assignment_id=? ORDER BY seq",
             (assignment_id,)).fetchall()]
@@ -1228,6 +1253,7 @@ def list_assignments(course_id: Optional[str] = None, class_id: Optional[str] = 
         for r in conn.execute(q, params).fetchall():
             d = dict(r)
             d["knowledge_points"] = _json_load(d.pop("knowledge_points_json", "[]"), [])
+            d["target_student_ids"] = _parse_target_student_ids(d.pop("target_student_ids_json", None))
             d["question_count"] = conn.execute(
                 "SELECT COUNT(*) FROM assignment_questions WHERE assignment_id=?",
                 (d["id"],)).fetchone()[0]
@@ -1254,6 +1280,7 @@ def list_assignments_for_classes(class_ids: List[str],
         for r in conn.execute(q, params).fetchall():
             d = dict(r)
             d["knowledge_points"] = _json_load(d.pop("knowledge_points_json", "[]"), [])
+            d["target_student_ids"] = _parse_target_student_ids(d.pop("target_student_ids_json", None))
             d["question_count"] = conn.execute(
                 "SELECT COUNT(*) FROM assignment_questions WHERE assignment_id=?",
                 (d["id"],)).fetchone()[0]

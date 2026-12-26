@@ -33,7 +33,11 @@ const StepDiffDrawer: React.FC<StepDiffDrawerProps> = ({ open, attempt, onClose 
   const diff = useMemo(() => buildDiff(refSteps, stuSteps), [refSteps, stuSteps]);
 
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  useEffect(() => { setSelectedIdx(null); }, [attempt?.attempt_id]);
+  const [showFullRef, setShowFullRef] = useState(false);
+  useEffect(() => {
+    setSelectedIdx(null);
+    setShowFullRef(false);
+  }, [attempt?.attempt_id]);
 
   const activeIdx = selectedIdx ?? diff.first;
   const activeRow = activeIdx != null ? diff.rows[activeIdx] : null;
@@ -168,9 +172,48 @@ const StepDiffDrawer: React.FC<StepDiffDrawerProps> = ({ open, attempt, onClose 
                   </button>
                 ))}
               </div>
-              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8 }}>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: diff.remainingRefSteps.length > 0 ? 6 : undefined }}>
                 首个分歧步之后的步骤受其影响，不单独判对错；线性整式等价写法（如 4a-7b 与 -7b+4a）判对；其余题型退回人工核对。
               </Paragraph>
+
+              {diff.remainingRefSteps.length > 0 && (
+                <div style={{ marginBottom: 10 }}>
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0 }}
+                    data-testid="stepdiff-toggle-remaining-ref"
+                    onClick={() => setShowFullRef((v) => !v)}
+                  >
+                    {showFullRef
+                      ? '收起首分歧后的参考步骤'
+                      : `展开首分歧后的其余 ${diff.remainingRefSteps.length} 步完整参考解法`}
+                  </Button>
+                  {showFullRef && (
+                    <div
+                      data-testid="stepdiff-remaining-ref"
+                      style={{
+                        marginTop: 6,
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: 'var(--color-bg-subtle)',
+                        border: '1px solid var(--color-border)',
+                        fontSize: 13,
+                      }}
+                    >
+                      <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                        完整后续参考步骤（供人工核对评分点）
+                      </Text>
+                      {diff.remainingRefSteps.map((step) => (
+                        <div key={step.refIdx} style={{ padding: '3px 0' }}>
+                          <Tag style={{ marginInlineEnd: 6 }}>参考第 {step.refIdx + 1} 步</Tag>
+                          <span>{step.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {activeRow && hint && (
                 <div className="tf-stepdiff-hint">

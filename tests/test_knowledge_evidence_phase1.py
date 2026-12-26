@@ -232,11 +232,11 @@ class TestKnowledgeEvidencePhase1:
         assert f"REF_ANSWER_SECRET_{tag}" not in raw
         assert f"REF_STEP_A_{tag}" not in raw and f"EXPLANATION_SECRET_{tag}" not in raw
 
-        # 错题本仅当前 KP、不含答案
+        # 错题本仅当前 KP、不含答案（第三阶段新增脱敏课件定位元数据 textbook_source，支持直达原页对照）
         assert {w["question_id"] for w in data["wrong_questions"]} == {q1["id"], q2["id"]}
         for w in data["wrong_questions"]:
             assert set(w) == {"question_id", "stem", "error_code", "error_label",
-                              "error_note", "last_attempt_at"}
+                              "error_note", "last_attempt_at", "textbook_source"}
             assert "correct_option_text" not in w and "reference_answer" not in w
 
         # 只能访问本人：s2 看到的是自己的 1 条作答（不是 s1 的）

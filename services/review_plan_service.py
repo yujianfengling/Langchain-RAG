@@ -326,6 +326,33 @@ def generate_review_plan(
     lecture_task_count = sum(len(it["lost_students"]) for it in priority_items)
     pretest_task_count = len(observation_pretests)
 
+    # 汇总推荐分层补弱目标学生（失分学生优先；补测观察学生仅在存在未答优先题或补测策略下纳入，绝不把全对满分生拉入补弱）
+    target_reasons: Dict[str, List[str]] = defaultdict(list)
+    unanswered_any_priority: set = set()
+    for it in priority_items:
+        kp_label = it.get("knowledge_point") or "重点题"
+        for stu in it.get("lost_students") or []:
+            uid = stu.get("user_id")
+            if uid and kp_label not in target_reasons[uid]:
+                target_reasons[uid].append(kp_label)
+        for stu in it.get("unobserved_students") or []:
+            uid = stu.get("user_id")
+            if uid:
+                unanswered_any_priority.add(uid)
+    for ob in observation_pretests:
+        uid = ob.get("user_id")
+        if uid and (strategy == "pretest" or uid in unanswered_any_priority):
+            if "待补测观察" not in target_reasons[uid]:
+                target_reasons[uid].append("待补测观察")
+    recommended_target_students = [
+        {
+            "user_id": uid,
+            "display_name": name_map.get(uid, uid),
+            "reason": "、".join(reasons[:3]),
+        }
+        for uid, reasons in target_reasons.items()
+    ]
+
     plan_payload: Dict[str, Any] = {
         "strategy": strategy,
         "strategy_label": strategy_label,
@@ -338,6 +365,7 @@ def generate_review_plan(
         "priority_items": priority_items,
         "deferred_items": deferred_items,
         "observation_pretests": observation_pretests,
+        "recommended_target_students": recommended_target_students,
         "naive_comparison": naive_top,
         "workload": {
             "priority_questions": len(priority_items),
@@ -382,8 +410,9 @@ def publish_review_plan_as_assignment(
     due_date: Optional[str] = None,
     estimated_minutes: int = 20,
     include_deferred: bool = False,
+    target_student_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """将讲评方案一键发布为真实补弱作业（物化学生端 learning_tasks，闭环回流）。"""
+    """将讲评方案一键发布为真实补弱作业（支持全班派发或仅向失分/待补弱学生精准分层派发）。"""
     from services import assignment_service
 
     rp = td.get_review_plan(plan_id)
@@ -406,10 +435,13 @@ def publish_review_plan_as_assignment(
         it["knowledge_point"] for it in items
         if it.get("knowledge_point") and it["knowledge_point"] != "未标注知识点"
     ))
+    valid_targets = assignment_service.validate_target_students(
+        rp["class_id"], target_student_ids)
     final_title = (title or "").strip() or f"补弱巩固作业（{plan_body.get('strategy_label', '讲评方案')[:12]}）"
+    scope_note = f"分层派发 {len(valid_targets)} 人。" if valid_targets else ""
     desc = (
         f"由讲评方案 {plan_id} 自动生成，覆盖知识点：{'、'.join(kps) or '综合薄弱点'}。"
-        f"共 {len(qids)} 题，预计 {int(estimated_minutes or 20)} 分钟。"
+        f"共 {len(qids)} 题，预计 {int(estimated_minutes or 20)} 分钟。{scope_note}"
     )
     assignment = td.create_assignment(
         course["id"], rp["class_id"], course["subject_id"], created_by=user_id,
@@ -419,6 +451,7 @@ def publish_review_plan_as_assignment(
         question_ids=qids,
         source_review_plan_id=plan_id,
         purpose="remedial",
+        target_student_ids=valid_targets,
     )
     pub_result = assignment_service.publish(user_id, assignment["id"])
     updated_plan = td.mark_review_plan_published(plan_id, assignment["id"])

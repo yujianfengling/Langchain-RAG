@@ -160,6 +160,7 @@ class AssignmentCreateRequest(BaseModel):
     due_date: Optional[str] = None
     estimated_minutes: int = 30
     question_ids: Optional[List[str]] = None
+    target_student_ids: Optional[List[str]] = None
 
 
 class AssignmentUpdateRequest(BaseModel):
@@ -169,6 +170,7 @@ class AssignmentUpdateRequest(BaseModel):
     knowledge_points: Optional[List[str]] = None
     estimated_minutes: Optional[int] = None
     question_ids: Optional[List[str]] = None
+    target_student_ids: Optional[List[str]] = None
 
 
 class GenerateQuestionsRequest(BaseModel):
@@ -180,6 +182,11 @@ class GenerateQuestionsRequest(BaseModel):
 
 class VisibilityRequest(BaseModel):
     visibility: str
+
+
+class KpMappingBindRequest(BaseModel):
+    kp_id: str
+    graph_node_id: Optional[str] = None
 
 
 # ==================== 教师开通（受控流程） ====================
@@ -453,6 +460,7 @@ class ReviewPlanPublishRequest(BaseModel):
     due_date: Optional[str] = None
     estimated_minutes: int = 20
     include_deferred: bool = False
+    target_student_ids: Optional[List[str]] = None
 
 
 class LivePretestCreateRequest(BaseModel):
@@ -800,7 +808,8 @@ async def create_assignment(course_id: str, request: AssignmentCreateRequest,
             user_id, course_id, class_id=request.class_id, title=request.title,
             description=request.description, assign_type=request.assign_type,
             knowledge_points=request.knowledge_points, due_date=request.due_date,
-            estimated_minutes=request.estimated_minutes, question_ids=request.question_ids)
+            estimated_minutes=request.estimated_minutes, question_ids=request.question_ids,
+            target_student_ids=request.target_student_ids)
         return SuccessResponse(data=data, message="作业已创建（草稿）")
     except TeachingError as e:
         return _err(e)
@@ -844,7 +853,8 @@ async def update_assignment(assignment_id: str, request: AssignmentUpdateRequest
         data = assignment_service.update_assignment(
             user_id, assignment_id, title=request.title, description=request.description,
             due_date=request.due_date, knowledge_points=request.knowledge_points,
-            estimated_minutes=request.estimated_minutes, question_ids=request.question_ids)
+            estimated_minutes=request.estimated_minutes, question_ids=request.question_ids,
+            target_student_ids=request.target_student_ids)
         return SuccessResponse(data=data, message="作业已更新")
     except TeachingError as e:
         return _err(e)
@@ -1036,6 +1046,45 @@ async def list_course_page_index_pages(course_id: str,
         return _err(e)
 
 
+@router.get("/teacher/courses/{course_id}/kp-mappings")
+async def list_course_kp_mappings(course_id: str,
+                                  user_id: str = Depends(require_current_user)):
+    """获取课程全部知识点与知识图谱节点的映射状态及待确认候选"""
+    from services import graph_bridge
+    from services import teaching_access as access
+    try:
+        course = await run_in_threadpool(access.require_course_teacher, user_id, course_id)
+        data = await run_in_threadpool(graph_bridge.list_course_kp_mappings, course["subject_id"])
+        return SuccessResponse(data=data, message="获取知识点映射列表成功")
+    except TeachingError as e:
+        return _err(e)
+
+
+@router.post("/teacher/courses/{course_id}/kp-mappings")
+async def bind_course_kp_mapping(course_id: str, request: KpMappingBindRequest,
+                                 user_id: str = Depends(require_current_user)):
+    """显式确认/绑定（或解除绑定）知识点对应的知识图谱节点"""
+    from services import graph_bridge
+    from services import teaching_access as access
+    from services import teaching_data as td
+    try:
+        course = await run_in_threadpool(access.require_course_teacher, user_id, course_id)
+        data = await run_in_threadpool(
+            graph_bridge.set_explicit_kp_graph_mapping,
+            course["subject_id"],
+            request.kp_id,
+            request.graph_node_id,
+        )
+        await run_in_threadpool(
+            td.audit, course_id, user_id, "kp_mapping.bind", "knowledge_point",
+            request.kp_id, {"graph_node_id": request.graph_node_id},
+        )
+        msg = "知识点已绑定到图谱节点" if request.graph_node_id else "已解除显式绑定"
+        return SuccessResponse(data=data, message=msg)
+    except TeachingError as e:
+        return _err(e)
+
+
 @router.post("/teacher/classes/{class_id}/review-plans")
 async def generate_review_plan(class_id: str, request: ReviewPlanGenerateRequest,
                                user_id: str = Depends(require_current_user)):
@@ -1085,6 +1134,7 @@ async def publish_review_plan(plan_id: str, request: ReviewPlanPublishRequest,
                 due_date=request.due_date,
                 estimated_minutes=request.estimated_minutes,
                 include_deferred=request.include_deferred,
+                target_student_ids=request.target_student_ids,
             )
         )
         return SuccessResponse(data=data, message="补弱任务已发布给本班学生")

@@ -100,7 +100,11 @@ async def submit_answer(request: SubmitAnswerRequest,
 
 @router.post("/quiz/reveal/{question_id}")
 async def reveal(question_id: str, user_id: str = Depends(require_current_user)):
-    """查看答案（此后该题的再次作答不计入独立掌握证据）"""
+    """查看答案（需具备该题所属学科读取权限；此后该题的再次作答不计入独立掌握证据）"""
+    question = await run_in_threadpool(quiz_service.get_question_admin, question_id)
+    if not question:
+        return _quiz_error(QuizServiceError("题目不存在", "not_found"))
+    await require_subject_read(question["subject_id"], user_id)
     try:
         data = await run_in_threadpool(quiz_service.reveal_answer, question_id, user_id)
         return SuccessResponse(data=data, message="已显示答案")

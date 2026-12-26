@@ -92,6 +92,15 @@ export const ERROR_CAUSE_LABELS: Record<string, string> = {
   expression: '表达不规范',
 };
 
+export const ERROR_CAUSE_ADVICE: Record<string, string> = {
+  concept_confusion: '容易混淆相近概念，建议回到知识图谱对比前置与易混概念的定义边界。',
+  misread: '审题阶段容易漏条件或看反问法，建议作答前先划出已知量与限定词。',
+  formula_recall: '公式记忆或适用条件不够稳固，建议结合推导过程和单位量纲做间隔复测。',
+  calculation: '推导思路基本正确但代入计算易错，建议关键中间量分步书写并做量级验算。',
+  step_omission: '容易漏写关键推导或边界讨论步骤，建议对照标准解析补齐检查清单。',
+  expression: '理解要点但专业表述不够规范，建议用教材标准术语重述核心结论。',
+};
+
 export interface AttemptResult {
   attempt_id: string;
   question_id: string;
@@ -364,6 +373,18 @@ export interface KnowledgeEvidenceAttempt {
   error_code?: string | null;
   error_label?: string | null;
   error_note?: string | null;
+  used_hint?: boolean;
+  textbook_source?: {
+    doc_id?: string | null;
+    file_name?: string | null;
+    page?: number | null;
+    display_page?: number | null;
+    printed_page?: string | number | null;
+    snippet?: string | null;
+    bbox?: number[] | null;
+    image_width?: number | null;
+    image_height?: number | null;
+  } | null;
   counted_in_mastery?: boolean;
   latest_effective?: boolean;
   /** 仅教师证据接口下发（沿用教师查看原答卷权限）。 */
@@ -381,6 +402,10 @@ export interface KnowledgePointLink {
   evidence_count: number;
   correct_count: number;
   wrong_count: number;
+  review_count?: number;
+  review_correct_count?: number;
+  review_wrong_count?: number;
+  excluded_count?: number;
   mistake_count: number;
   display_status: LearningDisplayStatus | string;
   display_status_label: string;
@@ -398,6 +423,11 @@ export interface KnowledgeLearningState {
   evidence_count: number;
   correct_count: number;
   wrong_count: number;
+  review_count?: number;
+  review_correct_count?: number;
+  review_wrong_count?: number;
+  excluded_count?: number;
+  after_reveal_count?: number;
   mistake_count: number;
   consolidated?: boolean;
   spaced_review?: boolean;
@@ -414,6 +444,35 @@ export interface KnowledgeLearningState {
   unassessed_children_count?: number;
   has_unassessed_children?: boolean;
   evidence_scope?: string;
+}
+
+export interface KnowledgeAttemptBreakdown {
+  independent_count: number;
+  independent_correct: number;
+  independent_wrong: number;
+  effective_review_count: number;
+  review_correct: number;
+  review_wrong: number;
+  after_reveal_count: number;
+  excluded_count: number;
+  pending_count: number;
+  total_attempts: number;
+}
+
+export interface KnowledgeErrorClinicCause {
+  code: string;
+  label: string;
+  count: number;
+  ratio: number;
+  advice?: string | null;
+}
+
+export interface KnowledgeErrorClinic {
+  total_wrong_attempts: number;
+  tagged_wrong_attempts: number;
+  untagged_wrong_attempts: number;
+  top_cause?: KnowledgeErrorClinicCause | null;
+  causes: KnowledgeErrorClinicCause[];
 }
 
 export interface KnowledgePointEvidence {
@@ -435,6 +494,8 @@ export interface KnowledgePointEvidence {
   prerequisite_diagnosis?: PrerequisiteDiagnosis | null;
   attempts: KnowledgeEvidenceAttempt[];
   attempts_total: number;
+  attempt_breakdown?: KnowledgeAttemptBreakdown | null;
+  error_clinic?: KnowledgeErrorClinic | null;
   wrong_questions: {
     question_id: string;
     stem: string;
@@ -442,6 +503,15 @@ export interface KnowledgePointEvidence {
     error_label?: string | null;
     error_note?: string | null;
     last_attempt_at?: string | null;
+    textbook_source?: {
+      doc_id?: string | null;
+      file_name?: string | null;
+      page?: number | null;
+      display_page?: number | null;
+      printed_page?: string | number | null;
+      snippet?: string | null;
+      bbox?: number[] | null;
+    } | null;
   }[];
   practice_feedback?: PracticePretestFeedbackItem[];
   statistics_scope?: Record<string, unknown>;
@@ -708,6 +778,7 @@ export const revealAnswer = async (questionId: string)
   : Promise<ApiResponse<{
     question_id: string;
     correct_option_id?: string | null;
+    correct_option_text?: string | null;
     reference_answer?: string | null;
     explanation?: string | null;
   }>> => {

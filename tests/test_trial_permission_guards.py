@@ -381,14 +381,11 @@ class IsolationPathTests(IsolatedDataTestCase):
         """验收时发现：视觉/图片描述缓存此前是相对路径，会把缓存写进正式 data/"""
         from rag.enrichment import multimodal_enricher
         from rag.multimodal import document_converter
-        from rag.multimodal.pdf.processors import vision_processor
 
         self._assert_inside(multimodal_enricher.image_description_cache_dir(),
                             "图片描述缓存目录（enricher）")
         self._assert_inside(document_converter.image_description_cache_dir(),
                             "图片描述缓存目录（converter）")
-        self._assert_inside(vision_processor.VisionProcessor.cache_dir(),
-                            "视觉描述缓存目录（processor）")
 
     def test_config_paths_do_not_point_into_repo(self):
         """学科资料目录与日志目录不得再硬编码到 <仓库>/data、<仓库>/logs"""

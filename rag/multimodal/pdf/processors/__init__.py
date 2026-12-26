@@ -1,19 +1,15 @@
 """
 PDF 处理器模块
 
-提供视觉处理、公式处理、表格处理等功能。
-
-⚠️ 注意（2026-10-02）：本包的 `VisionProcessor` **未接入生产链路**——
-PDF 导入实际走 `rag/enrichment/multimodal_enricher.py` 的 `MultimodalEnricher`
-（见 `rag/loaders/pdf_loader.py`）。改视觉行为请改那一套，否则改了看不到效果。
+提供公式处理、表格处理等功能。
+（注：历史未接线的重复视觉处理器 VisionProcessor 已清理，PDF 视觉增强统一走
+`rag/enrichment/multimodal_enricher.py` 的 `MultimodalEnricher`。）
 """
 
-from .vision_processor import VisionProcessor
 from .formula_processor import FormulaProcessor
 from .table_processor import TableProcessor
 
 __all__ = [
-    'VisionProcessor',
     'FormulaProcessor',
     'TableProcessor',
 ]

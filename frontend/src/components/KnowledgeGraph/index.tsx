@@ -787,6 +787,7 @@ function NodePopup({
             <Space size={8} wrap>
               <span>掌握估计 <strong>{stMastery}%</strong></span>
               <span>证据 {st.evidence_count} 次</span>
+              {(st.review_count || 0) > 0 && <span>有效复习 {st.review_count} 题</span>}
               <span>独立对 {st.correct_count ?? '—'} · 错 {st.wrong_count ?? '—'}</span>
               {st.mistake_count != null && <span>错题本 {st.mistake_count} 题</span>}
               {st.bkt_p_known != null && <Text type="secondary">预测 {Math.round(st.bkt_p_known * 100)}%</Text>}

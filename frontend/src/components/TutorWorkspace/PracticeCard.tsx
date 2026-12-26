@@ -1,8 +1,18 @@
 import React, { useRef, useState } from 'react';
 import { Alert, Button, Input, Radio, Space, Tag, Typography, message } from 'antd';
-import { AimOutlined, CheckCircleOutlined, ClockCircleOutlined, CloseCircleOutlined, SendOutlined } from '@ant-design/icons';
+import {
+  AimOutlined, BookOutlined, BulbOutlined, CheckCircleOutlined, ClockCircleOutlined,
+  CloseCircleOutlined, EyeOutlined, SendOutlined,
+} from '@ant-design/icons';
+import TextbookPageDrawer, {
+  formatTextbookSourceLabel,
+  type TextbookSourceMeta,
+} from '../TextbookPageDrawer';
 import { answerPractice } from '../../api/tutor';
-import { ERROR_CAUSE_LABELS, reportErrorCause, type ProfileAdaptation } from '../../api/student';
+import {
+  ERROR_CAUSE_ADVICE, ERROR_CAUSE_LABELS, reportErrorCause, revealAnswer,
+  type ProfileAdaptation,
+} from '../../api/student';
 
 const { Text } = Typography;
 
@@ -13,6 +23,10 @@ export interface PracticeQuestion {
   options?: any[];
   knowledge_point?: string;
   node_id?: string | null;
+  hints?: string[];
+  scaffold_hints?: string[];
+  scoring_point_labels?: { id: string; label: string; full_score: number }[];
+  textbook_source?: TextbookSourceMeta | null;
   /** 后端带回的"我上次的作答"（历史回看时用；本次会话内的提交走内部 state） */
   attempt?: any;
   /** review 视图/历史单列的最新作答摘要（脱敏，无标准答案） */
@@ -57,18 +71,30 @@ const PracticeCard: React.FC<{
   onAnswered?: (result: any) => void;
   onAskExplain?: () => void;
   onPracticeMore?: () => void;
+  /** 离线题库优先的同考点巩固入口（优先切到题库下一题或复测题，不自动发起模型生成） */
+  onConsolidateBank?: () => void;
   onFixPrereq?: (concept: string) => void;
   onNextNode?: () => void;
   nextNodeLabel?: string | null;
   /** 用户显式选择“重练已做过的题”：带历史作答的题仍可重新选择/提交（服务端自动标 review / after_reveal） */
   reviewMode?: boolean;
 }> = ({ questions, subjectId, nodeId, adaptation, onAnswered,
-       onAskExplain, onPracticeMore, onFixPrereq, onNextNode, nextNodeLabel, reviewMode = false }) => {
+       onAskExplain, onPracticeMore, onConsolidateBank, onFixPrereq, onNextNode, nextNodeLabel, reviewMode = false }) => {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [results, setResults] = useState<Record<string, any>>({});
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [taggedCause, setTaggedCause] = useState<Record<string, string>>({});
   const [taggingId, setTaggingId] = useState<string | null>(null);
+  const [hintStep, setHintStep] = useState<Record<string, number>>({});
+  const [revealedMap, setRevealedMap] = useState<Record<string, {
+    correct_option_id?: string | null;
+    correct_option_text?: string | null;
+    reference_answer?: string | null;
+    explanation?: string | null;
+  }>>({});
+  const [revealingId, setRevealingId] = useState<string | null>(null);
+  const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
+  const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   // 幂等 token：同一题在成功前始终复用同一个 client_token（双击/网络重试不会重复计分）；
   // 成功后才轮换，并立即用 result 禁用该题输入与提交按钮。
   const tokensRef = useRef<Record<string, string>>({});
@@ -96,6 +122,7 @@ const PracticeCard: React.FC<{
         answer: value,
         node_id: nodeId || q.node_id || null,
         client_token: clientToken,
+        used_hint: (hintStep[q.id] || 0) > 0,
       });
       // 成功后轮换 token：即使未来题目被重新挂载/重置，也不会复用已计分的那一次。
       tokensRef.current[key] = makeClientToken(q.id);
@@ -126,6 +153,56 @@ const PracticeCard: React.FC<{
     } finally {
       setTaggingId(null);
     }
+  };
+
+  const getHintsFor = (q: PracticeQuestion): string[] => {
+    const teacherHints = (q.hints || []).map((h) => String(h || '').trim()).filter(Boolean);
+    if (teacherHints.length > 0) return teacherHints;
+    const scaffold = (q.scaffold_hints || []).map((h) => String(h || '').trim()).filter(Boolean);
+    if (scaffold.length > 0) return scaffold;
+    const kpLabel = q.knowledge_point && q.knowledge_point !== '待确认' ? `「${q.knowledge_point}」` : '本题';
+    return [
+      `第 1 步（审题定位）：先确认${kpLabel}考查的核心定义或法则，圈出已知条件与符号限制。`,
+      '第 2 步（逐步自检）：分步写出关键变形或排除依据，逐项核对正负号、括号与系数变化。',
+    ];
+  };
+
+  const handleAdvanceHint = (q: PracticeQuestion) => {
+    const list = getHintsFor(q);
+    if (!list.length) return;
+    setHintStep((prev) => ({
+      ...prev,
+      [q.id]: Math.min(list.length, (prev[q.id] || 0) + 1),
+    }));
+  };
+
+  const handleReveal = async (q: PracticeQuestion) => {
+    if (revealedMap[q.id] || revealingId) return;
+    setRevealingId(q.id);
+    try {
+      const res = await revealAnswer(q.id);
+      if (res?.data) {
+        setRevealedMap((prev) => ({ ...prev, [q.id]: res.data! }));
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || e?.response?.data?.detail || '获取解析失败，请稍后重试');
+    } finally {
+      setRevealingId(null);
+    }
+  };
+
+  const findNextUnansweredId = (currentId: string): string | null => {
+    const idx = questions.findIndex((item) => item.id === currentId);
+    const ordered = idx >= 0
+      ? [...questions.slice(idx + 1), ...questions.slice(0, idx)]
+      : questions;
+    const hit = ordered.find((item) => item.id !== currentId && !results[item.id] && (reviewMode || !item.attempt));
+    return hit ? hit.id : null;
+  };
+
+  const focusQuestion = (targetId: string) => {
+    const el = itemRefs.current[targetId];
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
   return (
@@ -173,8 +250,20 @@ const PracticeCard: React.FC<{
           const found = options.find((o: any) => o.id === id);
           return found ? found.text : (id || '');
         };
+        const hintsList = getHintsFor(q);
+        const shownHintCount = hintStep[q.id] || 0;
+        const revealed = revealedMap[q.id] || null;
+        const isAfterRevealAttempt = attempt?.attempt_kind === 'after_reveal' || Boolean(revealed);
+        const activeCauseCode = taggedCause[q.id] || attempt?.error_code || '';
+        const nextSiblingId = findNextUnansweredId(q.id);
         return (
-          <div className="tutor-practice-item" key={q.id} data-testid="practice-item" data-question-id={q.id}>
+          <div
+            className="tutor-practice-item"
+            key={q.id}
+            ref={(el) => { itemRefs.current[q.id] = el; }}
+            data-testid="practice-item"
+            data-question-id={q.id}
+          >
             <div className="tutor-practice-head">
               <Tag color="blue">{TYPE_LABEL[q.type || ''] || q.type || '题目'}</Tag>
               <span className="tutor-practice-index">第 {index + 1} 题</span>
@@ -226,28 +315,137 @@ const PracticeCard: React.FC<{
               />
             )}
             {!result && (
-              <Button type="primary" size="small" icon={<SendOutlined />}
-                      data-testid="practice-submit"
-                      loading={Boolean(busy[q.id])} onClick={() => submit(q)} style={{ marginTop: 8 }}>
-                提交作答
-              </Button>
+              <div style={{ marginTop: 8 }}>
+                {shownHintCount > 0 && (
+                  <div
+                    data-testid="practice-hints-box"
+                    style={{
+                      marginBottom: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: '#f8fafc',
+                      border: '1px solid #cbd5e1',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, color: '#334155', marginBottom: 4 }}>
+                      <BulbOutlined style={{ color: '#4f46e5', marginRight: 5 }} />
+                      阶梯引导（已展开 {shownHintCount}/{hintsList.length}）
+                    </div>
+                    <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                      {hintsList.slice(0, shownHintCount).map((h, hIdx) => (
+                        <div key={hIdx} data-testid="practice-hint-step" style={{ color: '#475569' }}>
+                          {h}
+                        </div>
+                      ))}
+                    </Space>
+                  </div>
+                )}
+                {revealed && (
+                  <div
+                    data-testid="practice-reveal-panel"
+                    style={{
+                      marginBottom: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: '#fffbeb',
+                      border: '1px solid #fde68a',
+                      fontSize: 12.5,
+                      color: '#92400e',
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, marginBottom: 3 }}>
+                      参考解析已展开（已登记：随后提交本题记为「看答案后练习」，仅留练习记录，不虚增掌握度）
+                    </div>
+                    {(revealed.correct_option_id || revealed.reference_answer) && (
+                      <div>
+                        参考答案：
+                        <strong>
+                          {revealed.correct_option_id
+                            ? `${revealed.correct_option_id}${revealed.correct_option_text ? `（${revealed.correct_option_text}）` : ''}`
+                            : revealed.reference_answer}
+                        </strong>
+                      </div>
+                    )}
+                    {revealed.explanation && <div style={{ marginTop: 2 }}>解析：{revealed.explanation}</div>}
+                    {q.textbook_source && (q.textbook_source.file_name || q.textbook_source.doc_id) && (
+                      <div style={{ marginTop: 4 }}>
+                        <Button
+                          size="small"
+                          type="link"
+                          icon={<BookOutlined />}
+                          style={{ padding: 0, height: 'auto' }}
+                          data-testid="practice-open-textbook"
+                          onClick={() => setPreviewTextbook(q.textbook_source!)}
+                        >
+                          查看课件原页：{formatTextbookSourceLabel(q.textbook_source)} →
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <Space size={8} wrap>
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<SendOutlined />}
+                    data-testid="practice-submit"
+                    loading={Boolean(busy[q.id])}
+                    onClick={() => submit(q)}
+                  >
+                    提交作答
+                  </Button>
+                  {hintsList.length > 0 && shownHintCount < hintsList.length && (
+                    <Button
+                      size="small"
+                      icon={<BulbOutlined />}
+                      data-testid="practice-hint-btn"
+                      onClick={() => handleAdvanceHint(q)}
+                    >
+                      {shownHintCount === 0 ? `阶梯提示 (1/${hintsList.length})` : `下一条提示 (${shownHintCount + 1}/${hintsList.length})`}
+                    </Button>
+                  )}
+                  {!revealed && (
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<EyeOutlined />}
+                      data-testid="practice-reveal-btn"
+                      loading={revealingId === q.id}
+                      onClick={() => void handleReveal(q)}
+                    >
+                      卡住了，先看解析
+                    </Button>
+                  )}
+                </Space>
+              </div>
             )}
             {attempt && (
               <Alert
                 data-testid="practice-result"
                 data-verdict={verdictKey}
+                data-attempt-kind={attempt.attempt_kind || ''}
                 style={{ marginTop: 8 }}
                 type={isCorrect === true ? 'success' : isCorrect === false ? 'warning' : 'info'}
                 showIcon
                 icon={isCorrect === true ? <CheckCircleOutlined /> : isCorrect === false ? <CloseCircleOutlined /> : <ClockCircleOutlined />}
                 message={verdictLabel
-                  + ((result as any)?.prior ? '（这是你上次的作答）' : (reviewMode ? '（本次复测）' : '本次'))}
+                  + ((result as any)?.prior
+                    ? '（这是你上次的作答）'
+                    : isAfterRevealAttempt
+                      ? '（看答案后练习 · 不计入掌握度）'
+                      : (reviewMode ? '（本次复测）' : '本次'))}
                 description={(
                   <div style={{ fontSize: 12 }}>
                     {isCorrect == null && (
                       <div style={{ marginBottom: 4 }}>已收到作答，待老师/系统判分；判分前不按「答错」计入，返回学情档案可查看最新状态。</div>
                     )}
-                    {reviewMode && (
+                    {isAfterRevealAttempt && !(result as any)?.prior && (
+                      <div style={{ marginBottom: 4, color: '#92400e' }} data-testid="practice-after-reveal-note">
+                        本题在提交前已查看解析，系统已按「看答案后作答」保留在历史记录中，不会冲掉原错题或虚增掌握度；建议继续做一道同考点题独立检验。
+                      </div>
+                    )}
+                    {reviewMode && !isAfterRevealAttempt && (
                       <div style={{ marginBottom: 4 }}>本次为复测重练，服务端会标记为复测 / 查看答案后的重练，不计为独立首次证据。</div>
                     )}
                     {(result as any)?.prior && selected && (
@@ -255,6 +453,20 @@ const PracticeCard: React.FC<{
                     )}
                     {attempt.explanation && <div>{attempt.explanation}</div>}
                     {attempt.standard_answer && <div>参考答案：{attempt.standard_answer}</div>}
+                    {q.textbook_source && (q.textbook_source.file_name || q.textbook_source.doc_id) && (
+                      <div style={{ marginTop: 4 }}>
+                        <Button
+                          size="small"
+                          type="link"
+                          icon={<BookOutlined />}
+                          style={{ padding: 0, height: 'auto' }}
+                          data-testid="practice-open-textbook"
+                          onClick={() => setPreviewTextbook(q.textbook_source!)}
+                        >
+                          对照课件原页：{formatTextbookSourceLabel(q.textbook_source)} →
+                        </Button>
+                      </div>
+                    )}
                     {(result as any)?.prior && attempt.correct_option_id && (
                       <div>正确答案：{optionText(attempt.correct_option_id) || attempt.correct_option_id}</div>
                     )}
@@ -285,20 +497,29 @@ const PracticeCard: React.FC<{
                         )}
                       </div>
                     )}
-                    {/* 错因一键归档：直接写回个人学情档案，驱动后续定制出题与规划 */}
+                    {/* 错因诊所归档：直接写回个人学情档案与图谱证据，附带确定性改进策略 */}
                     {isCorrect === false && attempt.attempt_id && (
-                      <div style={{ marginTop: 8 }}>
-                        {(taggedCause[q.id] || attempt.error_code) ? (
-                          <Tag color="orange" style={{ margin: 0 }}>
-                            已归档错因：{ERROR_CAUSE_LABELS[taggedCause[q.id] || attempt.error_code] || attempt.error_label || '已记录'}（后续出题与规划将重点防范）
-                          </Tag>
+                      <div style={{ marginTop: 8 }} data-testid="practice-error-clinic">
+                        {activeCauseCode ? (
+                          <div style={{ padding: '6px 8px', borderRadius: 6, background: '#fff7ed', border: '1px solid #fed7aa' }}>
+                            <Tag color="orange" style={{ margin: 0 }} data-testid="practice-cause-archived">
+                              已归档错因：{ERROR_CAUSE_LABELS[activeCauseCode] || attempt.error_label || '已记录'}
+                            </Tag>
+                            {ERROR_CAUSE_ADVICE[activeCauseCode] && (
+                              <div style={{ marginTop: 4, color: '#9a3412' }} data-testid="practice-cause-advice">
+                                改进建议：{ERROR_CAUSE_ADVICE[activeCauseCode]}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <div>
-                            <span style={{ color: '#64748b', marginRight: 6 }}>标记错因（回流个人学情档案）：</span>
+                            <span style={{ color: '#64748b', marginRight: 6 }}>标记错因（同步至图谱错因诊所）：</span>
                             <Space size={4} wrap style={{ marginTop: 4 }}>
                               {Object.entries(ERROR_CAUSE_LABELS).map(([code, label]) => (
                                 <Tag
                                   key={code}
+                                  data-testid="practice-cause-tag"
+                                  data-cause-code={code}
                                   style={{ cursor: 'pointer', margin: 0 }}
                                   onClick={() => void handleTagErrorCause(q.id, attempt.attempt_id, code)}
                                 >
@@ -310,14 +531,36 @@ const PracticeCard: React.FC<{
                         )}
                       </div>
                     )}
-                    {/* 作答后明确下一步——答错可直接换例子讲解/再练一道；答对可继续下一知识点 */}
-                    {isCorrect === false && (onAskExplain || onPracticeMore) && (
-                      <Space size={4} wrap style={{ marginTop: 8 }}>
+                    {/* 作答后明确下一步——优先提供离线题库同考点巩固，其次讲解与 AI 变式 */}
+                    {(isCorrect === false || (isAfterRevealAttempt && !(result as any)?.prior))
+                      && (nextSiblingId || onConsolidateBank || onAskExplain || onPracticeMore) && (
+                      <Space size={6} wrap style={{ marginTop: 8 }}>
+                        {nextSiblingId ? (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            data-testid="practice-next-sibling"
+                            onClick={() => focusQuestion(nextSiblingId)}
+                          >
+                            巩固下一道同考点题
+                          </Button>
+                        ) : onConsolidateBank ? (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            data-testid="practice-consolidate-bank"
+                            onClick={onConsolidateBank}
+                          >
+                            同考点题库巩固
+                          </Button>
+                        ) : null}
                         {onAskExplain && (
                           <Button size="small" onClick={onAskExplain}>换个例子讲解</Button>
                         )}
                         {onPracticeMore && (
-                          <Button size="small" onClick={onPracticeMore}>按错因再练一道</Button>
+                          <Button size="small" onClick={onPracticeMore}>按错因生成变式（AI）</Button>
                         )}
                       </Space>
                     )}
@@ -338,6 +581,12 @@ const PracticeCard: React.FC<{
           </div>
         );
       })}
+      <TextbookPageDrawer
+        open={Boolean(previewTextbook)}
+        subjectId={subjectId}
+        source={previewTextbook}
+        onClose={() => setPreviewTextbook(null)}
+      />
     </div>
   );
 };

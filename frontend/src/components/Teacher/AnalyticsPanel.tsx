@@ -22,6 +22,7 @@ import EChart from '../EChart';
 import StudentAttemptsDrawer from './StudentAttemptsDrawer';
 import BarCompare from './fusion/BarCompare';
 import ClassRanking from './fusion/ClassRanking';
+import KpMappingDrawer from './fusion/KpMappingDrawer';
 import StudentProfileDrawer from './fusion/StudentProfileDrawer';
 import type { KnowledgeGraphAction } from '../KnowledgeGraph';
 
@@ -193,6 +194,8 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const [detail, setDetail] = useState<KnowledgePointDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailKpId, setDetailKpId] = useState<string | null>(null);
+  const [kpMappingOpen, setKpMappingOpen] = useState(false);
+  const [graphMappingKey, setGraphMappingKey] = useState(0);
 
   const loadClasses = useCallback(async () => {
     try {
@@ -856,9 +859,23 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                   ),
                   children: (
                     <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                        <Text type="secondary" style={{ fontSize: 12.5 }}>
+                          多候选歧义或弱包含的知识点默认挂起不自动绑图谱，可随时打开映射核对工作台一键认领。
+                        </Text>
+                        <Button
+                          size="small"
+                          icon={<NodeIndexOutlined />}
+                          data-testid="open-kp-mapping-drawer"
+                          onClick={() => setKpMappingOpen(true)}
+                        >
+                          知识点映射核对
+                        </Button>
+                      </div>
                       {effectiveSubjectId && (
                         <React.Suspense fallback={<Card size="small"><LoadingBlock tip="加载班级知识图谱…" /></Card>}>
                           <KnowledgeGraph
+                            key={`teacher-kg-${effectiveSubjectId}-${graphMappingKey}`}
                             subjectId={effectiveSubjectId}
                             mode="teacher"
                             classId={classId}
@@ -1343,6 +1360,17 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
         onClose={() => setAttemptsFor(null)}
         onRegraded={() => {
           // 改判会联动掌握度/错题本：刷新班级学情，并让个人档案抽屉刷新档案 + 图谱
+          setProfileRefresh((n) => n + 1);
+          void load(classId, days, assignmentId);
+        }}
+      />
+
+      <KpMappingDrawer
+        open={kpMappingOpen}
+        courseId={courseId}
+        onClose={() => setKpMappingOpen(false)}
+        onChanged={() => {
+          setGraphMappingKey((n) => n + 1);
           setProfileRefresh((n) => n + 1);
           void load(classId, days, assignmentId);
         }}

@@ -106,6 +106,8 @@ class PracticeAnswerRequest(BaseModel):
     client_token: Optional[str] = None
     conversation_id: Optional[str] = None
     duration_sec: Optional[int] = None
+    used_hint: bool = False
+    student_steps: Optional[List[str]] = None
 
 
 class NodeStatusRequest(BaseModel):

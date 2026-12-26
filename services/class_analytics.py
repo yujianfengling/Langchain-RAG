@@ -86,13 +86,19 @@ def _assignment_scope_context(class_id: str, student_ids: List[str],
     if assignment["class_id"] != class_id:
         raise TeachingError("该作业不属于当前班级", "forbidden")
     qids = list(assignment.get("question_ids") or [])
-    tasks_multi = learning_service.find_teacher_tasks_multi(student_ids, [assignment_id]) \
-        if student_ids else {}
+    target_ids = assignment.get("target_student_ids")
+    scoped_students = (
+        [uid for uid in student_ids if uid in set(target_ids)]
+        if target_ids else list(student_ids)
+    )
+    tasks_multi = learning_service.find_teacher_tasks_multi(scoped_students, [assignment_id]) \
+        if scoped_students else {}
     task_ids = [t["id"] for ts in tasks_multi.values() for t in ts]
     return {
         "assignment": assignment,
         "question_ids": qids,
         "task_ids": task_ids,
+        "scoped_student_ids": scoped_students,
     }
 
 
@@ -403,6 +409,7 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
             "due_date": a.get("due_date"), "published_at": a.get("published_at"),
             "question_count": len(assignment_scope["question_ids"]),
             "knowledge_points": a.get("knowledge_points") or [],
+            "target_student_ids": a.get("target_student_ids"),
         }
 
     assignment_list, assignment_trends = _class_assignment_list_and_trends(
@@ -424,7 +431,12 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
                 "task_completion": None, "knowledge_points": [],
                 "weak_knowledge_points": [], "trend": []}
 
-    raw_rows = _load_attempt_rows(student_ids, subject_id, rng=rng, assignment_scope=assignment_scope)
+    effective_student_ids = (
+        assignment_scope["scoped_student_ids"]
+        if assignment_scope is not None else student_ids
+    )
+    raw_rows = _load_attempt_rows(
+        effective_student_ids, subject_id, rng=rng, assignment_scope=assignment_scope)
     attempt_rows = _enrich_attempts(raw_rows)
     # 修复 B1（2026-10-03）：此前只把 `grade_status == "graded"`（客观题自动判分）
     # 计入统计，把**简答题 AI 判分**（ai_graded）与**学生自评**（self_evaluated）
@@ -438,10 +450,11 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
               and a.get("is_correct") is not None]
     answered_students = {a["user_id"] for a in attempt_rows}
 
-    # 参与情况
+    # 参与情况（分层作业仅以目标指派学生为分母，不把未指派学生算成缺交）
     distinct_pairs = {(a["user_id"], a["question_id"]) for a in attempt_rows}
     participation = {
-        "student_count": len(student_ids),
+        "student_count": len(effective_student_ids),
+        "class_total_student_count": len(student_ids),
         "answered_student_count": len(answered_students),
         # 原始作答次数（含重复提交/重做）
         "attempt_count": len(attempt_rows),
@@ -450,17 +463,21 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
         "average_attempts_per_question": (round(len(attempt_rows) / len(distinct_pairs), 2)
                                           if distinct_pairs else None),
         "graded_count": len(graded),
-        "attempt_student_ratio": (round(len(answered_students) / len(student_ids), 3)
-                                  if student_ids else None),
+        "attempt_student_ratio": (round(len(answered_students) / len(effective_student_ids), 3)
+                                  if effective_student_ids else None),
         "source": DATA_SOURCE_QUIZ,
         "note": "attempt_count 含重做；判定掌握情况时以每题最新一次为准",
     }
 
-    # 任务完成情况（教师布置的作业任务 + 全部任务）
-    completed, total = _task_completion(student_ids, subject_id, rng)
+    # 任务完成情况（严格按本班已发布/已关闭作业任务统计，不再混入学生私人计划或其他班任务）
+    completed, total = _task_completion(
+        effective_student_ids, subject_id, rng,
+        class_id=class_id, assignment_id=assignment_id,
+    )
     task_completion = {
         "total": total, "completed": completed,
         "ratio": round(completed / total, 3) if total else None,
+        "scope": "selected_assignment" if assignment_id else "class_assignments",
         "source": DATA_SOURCE_TASK,
     }
 
@@ -468,8 +485,8 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
     latest = _latest_attempts_per_question(graded)
     latest_all = _latest_attempts_per_question(attempt_rows)
     expected_qids = assignment_scope["question_ids"] if assignment_scope else None
-    score_pack = _score_summary_and_bands(student_ids, latest_all, expected_qids=expected_qids)
-    ranking = _build_ranking(student_ids, score_pack["by_student"], latest_all)
+    score_pack = _score_summary_and_bands(effective_student_ids, latest_all, expected_qids=expected_qids)
+    ranking = _build_ranking(effective_student_ids, score_pack["by_student"], latest_all)
 
     # 知识点作答情况（最新口径 + 原始计数 + 合并口径得分率/五状态）
     kp_stats = _knowledge_point_stats(graded, latest, latest_all=latest_all)
@@ -480,7 +497,7 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
     # 全班错因分布（聚合学生自报的 ERROR_CAUSES）
     error_causes = _error_causes(attempt_rows)
     # 班级学生分层与预警（严格依据真实作答证据）
-    student_tiers = _student_tiers(student_ids, latest)
+    student_tiers = _student_tiers(effective_student_ids, latest)
     # 知识图谱前置溯因预警（仅对班级薄弱知识点）
     weak_kps = [
         k for k in kp_stats
@@ -528,18 +545,45 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
 
 
 def _task_completion(student_ids: List[str], subject_id: str,
-                     rng: Dict[str, str]) -> tuple:
-    # 任务在 learning.db（services.learning_service），不是 learning_loop.db
+                     rng: Dict[str, str], *,
+                     class_id: Optional[str] = None,
+                     assignment_id: Optional[str] = None) -> tuple:
+    """严格按当前班级已发布/已关闭作业物化的任务计算完成率，不混入跨班或私人学习计划任务。"""
+    if not student_ids:
+        return 0, 0
+    if assignment_id:
+        scoped_aids = [assignment_id]
+    elif class_id:
+        scoped_aids = [
+            a["id"] for a in td.list_assignments(class_id=class_id)
+            if a.get("status") in ("published", "closed")
+        ]
+    else:
+        scoped_aids = []
+    if not scoped_aids:
+        return 0, 0
+
     from services import learning_service
+    td._ensure_business_columns()
     conn = learning_service._get_db()
     try:
-        marks = ",".join("?" for _ in student_ids)
-        rows = conn.execute(
-            f"""SELECT status, COUNT(*) AS c FROM learning_tasks
-                WHERE user_id IN ({marks}) AND subject_id=?
-                  AND COALESCE(planned_date, substr(created_at,1,10)) BETWEEN ? AND ?
-                GROUP BY status""",
-            [*student_ids, subject_id, rng["start"], rng["end"]]).fetchall()
+        umarks = ",".join("?" for _ in student_ids)
+        amarks = ",".join("?" for _ in scoped_aids)
+        if assignment_id:
+            rows = conn.execute(
+                f"""SELECT status, COUNT(*) AS c FROM learning_tasks
+                    WHERE user_id IN ({umarks}) AND subject_id=?
+                      AND assignment_id IN ({amarks})
+                    GROUP BY status""",
+                [*student_ids, subject_id, *scoped_aids]).fetchall()
+        else:
+            rows = conn.execute(
+                f"""SELECT status, COUNT(*) AS c FROM learning_tasks
+                    WHERE user_id IN ({umarks}) AND subject_id=?
+                      AND assignment_id IN ({amarks})
+                      AND COALESCE(planned_date, substr(created_at,1,10)) BETWEEN ? AND ?
+                    GROUP BY status""",
+                [*student_ids, subject_id, *scoped_aids, rng["start"], rng["end"]]).fetchall()
         total = sum(r["c"] for r in rows)
         completed = sum(r["c"] for r in rows if r["status"] == "COMPLETED")
         return completed, total

@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Empty, Space, Spin, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Empty, Space, Spin, Tag, Tooltip, Typography, message } from 'antd';
 import {
-  ArrowLeftOutlined, CheckCircleOutlined, CloseCircleOutlined, InfoCircleOutlined,
+  ArrowLeftOutlined, BookOutlined, CheckCircleOutlined, CloseCircleOutlined, InfoCircleOutlined,
   ReloadOutlined, RightOutlined, WarningOutlined,
 } from '@ant-design/icons';
+import TextbookPageDrawer, {
+  formatTextbookSourceLabel,
+  type TextbookSourceMeta,
+} from '../TextbookPageDrawer';
 import {
+  ERROR_CAUSE_ADVICE,
+  ERROR_CAUSE_LABELS,
   getStudentKnowledgePointEvidence,
+  reportErrorCause,
   type KnowledgeEvidenceAttempt,
   type KnowledgeLearningState,
   type KnowledgePointEvidence,
@@ -153,7 +160,19 @@ function prereqAction(entry: PrereqWithIds): RecommendedLearningAction {
 /* 单条真实作答（原题摘要 / 本人作答 / 判分 / 改判 / 错因 / 步骤）          */
 /* ------------------------------------------------------------------ */
 
-function AttemptCard({ attempt, teacherMode }: { attempt: KnowledgeEvidenceAttempt; teacherMode: boolean }) {
+function AttemptCard({
+  attempt,
+  teacherMode,
+  onTagErrorCause,
+  taggingBusy,
+  onOpenTextbook,
+}: {
+  attempt: KnowledgeEvidenceAttempt;
+  teacherMode: boolean;
+  onTagErrorCause?: (attemptId: string, code: string) => void;
+  taggingBusy?: boolean;
+  onOpenTextbook?: (tb: TextbookSourceMeta) => void;
+}) {
   // 后端历史布尔可能以 0/1 数值出现：统一成 boolean|null（true/false/null），避免误判为待判分。
   const rawCorrect: unknown = attempt.is_correct;
   const isCorrect: boolean | null = rawCorrect === true || rawCorrect === 1 || rawCorrect === '1'
@@ -184,6 +203,7 @@ function AttemptCard({ attempt, teacherMode }: { attempt: KnowledgeEvidenceAttem
         {attempt.latest_effective && <Tag color="blue" style={{ marginInlineEnd: 0 }}>最新有效</Tag>}
         {attempt.counted_in_mastery === false && <Tag style={{ marginInlineEnd: 0 }}>未计入掌握</Tag>}
         {attempt.counted_in_mastery === true && <Tag color="green" style={{ marginInlineEnd: 0 }}>计入掌握</Tag>}
+        {attempt.used_hint && <Tag color="gold" style={{ marginInlineEnd: 0 }}>用过提示</Tag>}
         {attempt.teacher_regraded && <Tag color="purple" style={{ marginInlineEnd: 0 }}>教师已改判</Tag>}
         {attempt.result_status && (
           <Tag color={attempt.result_status === 'valid_zero' ? 'error' : 'default'} style={{ marginInlineEnd: 0 }}>
@@ -217,9 +237,49 @@ function AttemptCard({ attempt, teacherMode }: { attempt: KnowledgeEvidenceAttem
         <div className="le-attempt-note">AI 判分说明：{attempt.ai_feedback}</div>
       )}
       {(attempt.error_label || attempt.error_code || attempt.error_note) && (
-        <div className="le-attempt-note">
-          错因：{attempt.error_label || attempt.error_code || '已记录'}
+        <div className="le-attempt-note" data-testid="evidence-attempt-error-cause">
+          错因：{attempt.error_label || ERROR_CAUSE_LABELS[attempt.error_code || ''] || '已记录'}
           {attempt.error_note ? `（${attempt.error_note}）` : ''}
+          {attempt.error_code && ERROR_CAUSE_ADVICE[attempt.error_code] && (
+            <div className="le-muted" style={{ marginTop: 2 }}>{ERROR_CAUSE_ADVICE[attempt.error_code]}</div>
+          )}
+        </div>
+      )}
+      {!teacherMode && isCorrect === false && !attempt.error_code && onTagErrorCause && attempt.attempt_id && (
+        <div className="le-attempt-note" data-testid="evidence-attempt-cause-picker">
+          <span className="le-muted" style={{ marginRight: 6 }}>归档本次错因：</span>
+          <Space size={4} wrap style={{ marginTop: 4 }}>
+            {Object.entries(ERROR_CAUSE_LABELS).map(([code, label]) => (
+              <Tag
+                key={code}
+                data-testid="evidence-attempt-tag-cause"
+                data-cause-code={code}
+                style={{ cursor: taggingBusy ? 'not-allowed' : 'pointer', margin: 0 }}
+                onClick={() => { if (!taggingBusy) onTagErrorCause(attempt.attempt_id, code); }}
+              >
+                + {label}
+              </Tag>
+            ))}
+          </Space>
+        </div>
+      )}
+      {attempt.textbook_source && (attempt.textbook_source.file_name || attempt.textbook_source.doc_id) && (
+        <div className="le-attempt-note" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          <span>
+            <BookOutlined style={{ color: '#4f46e5', marginRight: 5 }} />
+            课件出处：{formatTextbookSourceLabel(attempt.textbook_source)}
+          </span>
+          {onOpenTextbook && (
+            <Button
+              size="small"
+              type="link"
+              style={{ padding: 0, height: 'auto' }}
+              data-testid="evidence-open-textbook"
+              onClick={() => onOpenTextbook(attempt.textbook_source!)}
+            >
+              查看课件原页 →
+            </Button>
+          )}
         </div>
       )}
       <div className="le-attempt-steps">
@@ -272,6 +332,8 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [wrongExpanded, setWrongExpanded] = useState(false);
+  const [taggingAttemptId, setTaggingAttemptId] = useState<string | null>(null);
+  const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
   const requestSeq = useRef(0);
 
   const reload = useCallback(() => {
@@ -282,11 +344,29 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
     reload();
   }, [onRefresh, reload]);
 
+  const handleTagAttemptCause = useCallback(async (attemptId: string, code: string) => {
+    if (!attemptId || taggingAttemptId) return;
+    setTaggingAttemptId(attemptId);
+    try {
+      await reportErrorCause(attemptId, code);
+      message.success(`已记录错因：${ERROR_CAUSE_LABELS[code] || '已归档'}`);
+      reload();
+      onRefresh?.();
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setTaggingAttemptId(null);
+    }
+  }, [taggingAttemptId, reload, onRefresh]);
+
+  useEffect(() => {
+    setHistoryExpanded(false);
+    setWrongExpanded(false);
+  }, [activeKpId, nodeId, studentId, classId, subjectId]);
+
   useEffect(() => {
     // 切换 KP / 节点 / 刷新：立刻清空旧证据并只接受最新序号响应，杜绝旧响应覆盖新选择。
     const seq = ++requestSeq.current;
-    setHistoryExpanded(false);
-    setWrongExpanded(false);
     if (!activeKpId) {
       setEvidence(null);
       setError(null);
@@ -789,6 +869,25 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
               <div className="le-metric"><span>有效证据</span><strong><span data-testid="evidence-count">{state.evidence_count ?? 0}</span> 次</strong></div>
               <div className="le-metric"><span>独立答对</span><strong>{state.correct_count ?? 0} 次</strong></div>
               <div className="le-metric"><span>独立答错</span><strong style={{ color: state.wrong_count > 0 ? '#b91c1c' : undefined }}>{state.wrong_count ?? 0} 次</strong></div>
+              <div className="le-metric">
+                <span>有效复习</span>
+                <strong data-testid="evidence-review-count">
+                  {(() => {
+                    const rc = evidence.attempt_breakdown?.review_correct ?? state.review_correct_count ?? 0;
+                    const rw = evidence.attempt_breakdown?.review_wrong ?? state.review_wrong_count ?? 0;
+                    const totalRev = evidence.attempt_breakdown?.effective_review_count ?? state.review_count ?? (rc + rw);
+                    return totalRev > 0 ? `${totalRev} 题（对 ${rc}/错 ${rw}）` : '0 题';
+                  })()}
+                </strong>
+              </div>
+              {((evidence.attempt_breakdown?.after_reveal_count ?? state.after_reveal_count ?? 0) > 0) && (
+                <div className="le-metric">
+                  <span>看答案后练习</span>
+                  <strong data-testid="evidence-after-reveal-count">
+                    {evidence.attempt_breakdown?.after_reveal_count ?? state.after_reveal_count ?? 0} 次（不计掌握）
+                  </strong>
+                </div>
+              )}
               <div className="le-metric"><span>错题本</span><strong>{state.mistake_count != null ? `${state.mistake_count} 题` : '—'}</strong></div>
               <div className="le-metric"><span>最近作答</span><strong>{state.last_evidence_at ? fmtTime(state.last_evidence_at) : '暂无'}</strong></div>
               <div className="le-metric"><span>间隔复测</span><strong>{state.spaced_review == null ? '—' : (state.spaced_review ? '已满足' : '未满足')}</strong></div>
@@ -796,13 +895,41 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
               <div className="le-metric"><span>记忆保持率</span><strong>{state.retrievability != null ? `${Math.round(state.retrievability * 100)}%` : '—'}</strong></div>
             </div>
             <div className="le-footnote">
-              证据口径：全部历史有效作答；独立对错与错题本数分开统计，错题本数按题目去重；未评估不显示 0%。
+              证据口径：有效证据统计独立作答（权重 1），有效复习按每题最新一次计入（权重 0.5），看答案后练习仅留历史不虚增掌握度；未评估不显示 0%。
             </div>
           </section>
 
           {/* ② 判断依据 */}
           <section className="le-section" data-testid="learning-evidence-basis">
             <div className="le-section-title">② 判断依据 <span className="le-scope">最近 {attempts.length} 条真实作答</span></div>
+            {evidence.error_clinic && evidence.error_clinic.total_wrong_attempts > 0 && (
+              <div
+                className="le-subblock"
+                data-testid="evidence-error-clinic"
+                style={{ marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: '#fff7ed', border: '1px solid #fed7aa' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <Space size={6} wrap>
+                    <Text strong style={{ fontSize: 12.5, color: '#9a3412' }}>错因诊所</Text>
+                    {evidence.error_clinic.causes.map((c) => (
+                      <Tag key={c.code} color="orange" style={{ margin: 0 }}>
+                        {c.label} {c.count} 次
+                      </Tag>
+                    ))}
+                  </Space>
+                  {!teacherMode && evidence.error_clinic.untagged_wrong_attempts > 0 && (
+                    <Text style={{ fontSize: 11.5, color: '#c2410c' }}>
+                      还有 {evidence.error_clinic.untagged_wrong_attempts} 次错答可在下方标记错因
+                    </Text>
+                  )}
+                </div>
+                {evidence.error_clinic.top_cause?.advice && (
+                  <div style={{ fontSize: 12, color: '#9a3412', marginTop: 4 }}>
+                    改进建议：{evidence.error_clinic.top_cause.advice}
+                  </div>
+                )}
+              </div>
+            )}
             {attempts.length === 0 ? (
               <div className="le-empty-basis" data-testid="evidence-empty">
                 {state.evidence_count > 0
@@ -812,7 +939,14 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
             ) : (
               <div className="le-attempts" data-testid="evidence-attempts">
                 {visibleAttempts.map((attempt) => (
-                  <AttemptCard key={attempt.attempt_id} attempt={attempt} teacherMode={teacherMode} />
+                  <AttemptCard
+                    key={attempt.attempt_id}
+                    attempt={attempt}
+                    teacherMode={teacherMode}
+                    onTagErrorCause={!teacherMode ? handleTagAttemptCause : undefined}
+                    taggingBusy={Boolean(taggingAttemptId)}
+                    onOpenTextbook={(tb) => setPreviewTextbook(tb)}
+                  />
                 ))}
               </div>
             )}
@@ -842,6 +976,18 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
                     <div className="le-wrong-meta">
                       {w.error_label && <Tag color="orange" style={{ marginInlineEnd: 0 }}>{w.error_label}</Tag>}
                       {w.error_note && <span className="le-muted">错因备注：{w.error_note}</span>}
+                      {w.textbook_source && (w.textbook_source.file_name || w.textbook_source.doc_id) && (
+                        <Button
+                          size="small"
+                          type="link"
+                          icon={<BookOutlined />}
+                          style={{ padding: 0, height: 'auto' }}
+                          data-testid="evidence-wrong-open-textbook"
+                          onClick={() => setPreviewTextbook(w.textbook_source!)}
+                        >
+                          {formatTextbookSourceLabel(w.textbook_source)}
+                        </Button>
+                      )}
                       {w.last_attempt_at && <span className="le-muted">{fmtTime(w.last_attempt_at)}</span>}
                     </div>
                   </div>
@@ -1034,6 +1180,12 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
       ) : (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无证据数据" data-testid="evidence-empty" />
       )}
+      <TextbookPageDrawer
+        open={Boolean(previewTextbook)}
+        subjectId={subjectId}
+        source={previewTextbook}
+        onClose={() => setPreviewTextbook(null)}
+      />
     </div>
   );
 };

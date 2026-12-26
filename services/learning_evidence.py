@@ -35,6 +35,15 @@ EVIDENCE_SOURCES = [
     "live_pretest_records（现场补测，非正式成绩）",
 ]
 
+ERROR_CAUSE_ADVICE: Dict[str, str] = {
+    "concept_confusion": "容易混淆相近概念，建议回到知识图谱对比前置与易混概念的定义边界。",
+    "misread": "审题阶段容易漏条件或看反问法，建议作答前先划出已知量与限定词。",
+    "formula_recall": "公式记忆或适用条件不够稳固，建议结合推导过程和单位量纲做间隔复测。",
+    "calculation": "推导思路基本正确但代入计算易错，建议关键中间量分步书写并做量级验算。",
+    "step_omission": "容易漏写关键推导或边界讨论步骤，建议对照标准解析补齐检查清单。",
+    "expression": "理解要点但专业表述不够规范，建议用教材标准术语重述核心结论。",
+}
+
 
 # ==================== 通用小工具 ====================
 
@@ -181,6 +190,7 @@ def serialize_evidence_attempt(
     derived = learning_data.derive_attempt_score_and_status(dict(row), full_fallback)
     code = row.get("error_code") or None
     raw_steps = _json_load(row.get("student_steps_json"), None)
+    raw_tb = _json_load(row.get("question_textbook_source_json"), None)
     item: Dict[str, Any] = {
         "attempt_id": row.get("id"),
         "question_id": row.get("question_id"),
@@ -208,6 +218,8 @@ def serialize_evidence_attempt(
         "error_code": code,
         "error_label": master_error_label(code),
         "error_note": row.get("error_note"),
+        "used_hint": bool(row.get("used_hint")),
+        "textbook_source": raw_tb if isinstance(raw_tb, dict) and raw_tb else None,
         "counted_in_mastery": attempt_counts_in_mastery(row),
         "latest_effective": bool(latest_effective),
     }
@@ -235,6 +247,68 @@ def master_error_label(code: Optional[str]) -> Optional[str]:
         return quiz_service.ERROR_CAUSES.get(code)
     except Exception:
         return None
+
+
+def summarize_kp_attempt_breakdown(
+    all_rows: List[Dict[str, Any]],
+    eff: Optional[Dict[str, Any]] = None,
+) -> Dict[str, int]:
+    """按掌握度契约分列单知识点的作答构成：独立证据 / 有效复习 / 看答案后练习 / 未计入 / 待判分。"""
+    eff = eff or {}
+    rev_c = int(eff.get("review_correct_count") or 0)
+    rev_w = int(eff.get("review_wrong_count") or 0)
+    rows = list(all_rows or [])
+    after_reveal_n = sum(1 for r in rows if r.get("attempt_kind") == "after_reveal")
+    pending_n = sum(1 for r in rows if r.get("is_correct") is None)
+    excluded_n = sum(
+        1 for r in rows
+        if r.get("is_correct") is not None and not attempt_counts_in_mastery(r)
+    )
+    return {
+        "independent_count": int(eff.get("evidence_count") or 0),
+        "independent_correct": int(eff.get("correct_count") or 0),
+        "independent_wrong": int(eff.get("wrong_count") or 0),
+        "effective_review_count": rev_c + rev_w,
+        "review_correct": rev_c,
+        "review_wrong": rev_w,
+        "after_reveal_count": after_reveal_n,
+        "excluded_count": excluded_n,
+        "pending_count": pending_n,
+        "total_attempts": len(rows),
+    }
+
+
+def summarize_kp_error_clinic(all_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """聚合单知识点全部错答的错因分布与改进建议（不调用模型，仅基于学生真实自报错因）。"""
+    wrong_rows = [
+        r for r in (all_rows or [])
+        if r.get("is_correct") is not None and not bool(r.get("is_correct"))
+    ]
+    counts: Dict[str, int] = {}
+    tagged = 0
+    for r in wrong_rows:
+        code = str(r.get("error_code") or "").strip()
+        label = master_error_label(code)
+        if code and label:
+            counts[code] = counts.get(code, 0) + 1
+            tagged += 1
+    causes: List[Dict[str, Any]] = []
+    denom = max(tagged, 1)
+    for code, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        causes.append({
+            "code": code,
+            "label": master_error_label(code) or code,
+            "count": cnt,
+            "ratio": round(cnt / denom, 4),
+            "advice": ERROR_CAUSE_ADVICE.get(code),
+        })
+    return {
+        "total_wrong_attempts": len(wrong_rows),
+        "tagged_wrong_attempts": tagged,
+        "untagged_wrong_attempts": max(0, len(wrong_rows) - tagged),
+        "top_cause": causes[0] if causes else None,
+        "causes": causes,
+    }
 
 
 # ==================== 课程/班级上下文与快照 ====================
@@ -545,8 +619,10 @@ def build_knowledge_point_state(
         "evidence_count": eff["evidence_count"],
         "correct_count": eff["correct_count"],
         "wrong_count": eff["wrong_count"],
+        "review_count": int(eff["review_correct_count"] or 0) + int(eff["review_wrong_count"] or 0),
         "review_correct_count": eff["review_correct_count"],
         "review_wrong_count": eff["review_wrong_count"],
+        "excluded_count": int(eff.get("excluded_count") or 0),
         "mistake_count": metric.get("mistake_count") or 0,
         "consolidated": bool(eff["consolidated"]),
         "spaced_review": bool(eff["spaced_review"]),
@@ -745,7 +821,8 @@ def _load_kp_attempt_rows(user_id: str, subject_id: str, kp_id: str,
                       q.reference_steps_json AS question_reference_steps_json,
                       q.reference_answer AS question_reference_answer,
                       q.correct_option_id AS question_correct_option_id,
-                      q.options_json AS question_options_json
+                      q.options_json AS question_options_json,
+                      q.textbook_source_json AS question_textbook_source_json
                FROM quiz_attempts a
                LEFT JOIN quiz_questions q ON q.id = a.question_id
                WHERE a.user_id=? AND a.subject_id=?
@@ -779,6 +856,7 @@ def _wrong_questions_for(user_id: str, subject_id: str, kp_id: str,
             continue
         seen.add(qid)
         code = w.get("error_code") or None
+        tb_src = w.get("textbook_source")
         out.append({
             "question_id": qid,
             "stem": w.get("stem") or "",
@@ -786,6 +864,7 @@ def _wrong_questions_for(user_id: str, subject_id: str, kp_id: str,
             "error_label": w.get("error_label") or master_error_label(code),
             "error_note": w.get("error_note"),
             "last_attempt_at": w.get("last_attempt_at"),
+            "textbook_source": tb_src if isinstance(tb_src, dict) and tb_src else None,
         })
     return out
 
@@ -845,6 +924,10 @@ def _build_evidence_payload(
     )
     all_rows = _load_kp_attempt_rows(user_id, subject_id, kp_id, kp_name)
     latest_ids = compute_latest_effective_ids(all_rows)
+    attempt_breakdown = summarize_kp_attempt_breakdown(all_rows, state_pack["metrics"])
+    error_clinic = summarize_kp_error_clinic(all_rows)
+    state_pack["learning_state"]["after_reveal_count"] = attempt_breakdown["after_reveal_count"]
+    state_pack["learning_state"]["excluded_count"] = attempt_breakdown["excluded_count"]
     legacy_rows = [
         r for r in all_rows
         if not str(r.get("knowledge_point_id") or "").strip()
@@ -881,6 +964,8 @@ def _build_evidence_payload(
         "prerequisite_diagnosis": state_pack["prerequisite_diagnosis"],
         "attempts": attempts,
         "attempts_total": len(all_rows),
+        "attempt_breakdown": attempt_breakdown,
+        "error_clinic": error_clinic,
         "wrong_questions": _wrong_questions_for(user_id, subject_id, kp_id, kp_name),
         "practice_feedback": get_student_practice_feedback_for_kp(
             user_id, subject_id, kp_id, kp_name),
@@ -1087,6 +1172,8 @@ __all__ = [
     "attempt_counts_in_mastery",
     "compute_latest_effective_ids",
     "serialize_evidence_attempt",
+    "summarize_kp_attempt_breakdown",
+    "summarize_kp_error_clinic",
     "count_mistake_questions",
     "build_learning_snapshot",
     "build_knowledge_point_state",

@@ -74,6 +74,162 @@ def _token_overlap(a: str, b: str) -> float:
 _GRAPH_MEM_CACHE: Dict[Tuple[str, str], Tuple[float, int, Dict[str, Any]]] = {}
 
 
+def invalidate_graph_cache(subject_id: Optional[str] = None) -> None:
+    """清理图谱内存缓存（显式修改图谱映射或重建图谱后调用，避免同毫秒 mtime 命中旧缓存）。"""
+    if not subject_id:
+        _GRAPH_MEM_CACHE.clear()
+        return
+    stale = [k for k in _GRAPH_MEM_CACHE if k[1] == subject_id]
+    for k in stale:
+        _GRAPH_MEM_CACHE.pop(k, None)
+
+
+def list_course_kp_mappings(subject_id: str) -> Dict[str, Any]:
+    """列出学科全部知识点的图谱映射状态与候选节点（供教师端映射治理工作台使用）。"""
+    from services import learning_data
+    graph = load_subject_graph(subject_id)
+    raw_nodes = (graph or {}).get("nodes") or []
+    nodes_meta = [
+        {
+            "id": str(n.get("id") or n.get("label") or ""),
+            "label": str(n.get("label") or n.get("id") or ""),
+            "type": n.get("type") or "concept",
+        }
+        for n in raw_nodes
+        if isinstance(n, dict) and str(n.get("id") or n.get("label") or "").strip()
+    ]
+    kp_rows = [
+        r for r in (learning_data.list_knowledge_points(subject_id) or [])
+        if str(r.get("name") or "").strip() and str(r.get("name") or "").strip() != "待确认"
+    ]
+    ctx = build_mapping_context(subject_id, graph=graph, kp_rows=kp_rows)
+    items: List[Dict[str, Any]] = []
+    bound_n = 0
+    pending_n = 0
+    unmatched_n = 0
+    for r in kp_rows:
+        kid = str(r.get("id") or "")
+        kname = str(r.get("name") or "").strip()
+        m = resolve_knowledge_point_mapping(
+            subject_id, kid, label=kname, graph=graph, context=ctx)
+        ms = m.get("match_status") or "unmatched"
+        is_bound = is_auto_bound_match(ms) and bool(m.get("graph_node_id"))
+        needs_conf = bool(m.get("needs_confirmation")) or ms in ("ambiguous", "contained")
+        if is_bound:
+            bound_n += 1
+        elif needs_conf:
+            pending_n += 1
+        else:
+            unmatched_n += 1
+        items.append({
+            "knowledge_point_id": kid,
+            "knowledge_point": kname,
+            "match_status": ms,
+            "graph_node_id": m.get("graph_node_id"),
+            "graph_node_label": m.get("graph_node_label"),
+            "needs_confirmation": needs_conf,
+            "is_bound": is_bound,
+            "is_explicit": ms == "explicit",
+            "candidates": m.get("graph_match_candidates") or [],
+        })
+    order_rank = {"ambiguous": 0, "contained": 1, "unmatched": 2, "explicit": 3, "alias": 4, "normalized": 5, "exact": 6}
+    items.sort(key=lambda x: (order_rank.get(x["match_status"], 9), x["knowledge_point"]))
+    return {
+        "subject_id": subject_id,
+        "has_graph": bool(nodes_meta),
+        "nodes": nodes_meta,
+        "items": items,
+        "summary": {
+            "total": len(items),
+            "bound": bound_n,
+            "pending_confirmation": pending_n,
+            "unmatched": unmatched_n,
+            "actionable": pending_n + unmatched_n,
+        },
+    }
+
+
+def set_explicit_kp_graph_mapping(
+    subject_id: str,
+    kp_id: str,
+    graph_node_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将知识点显式绑定到指定图谱节点（或传空解除显式绑定），原子落盘并立即清理缓存。"""
+    import json
+    import os
+    from config.path_config import get_data_dir
+    from rag.vector_store import _safe_dir_name
+    from services import learning_data
+    from services.teaching_data import TeachingError
+
+    kp_id = str(kp_id or "").strip()
+    target_nid = str(graph_node_id or "").strip() or None
+    if not subject_id or not kp_id:
+        raise TeachingError("缺少知识点参数", "invalid_request")
+    kp = learning_data.get_knowledge_point(kp_id)
+    if not kp or kp.get("subject_id") != subject_id:
+        raise TeachingError("知识点不存在或不属于当前课程", "not_found")
+
+    graph = load_subject_graph(subject_id)
+    if not graph or not isinstance(graph.get("nodes"), list) or not graph.get("nodes"):
+        raise TeachingError("当前课程尚未生成知识图谱，请先生成图谱后再绑定", "invalid_request")
+
+    doc = json.loads(json.dumps(graph))
+    nodes = doc.get("nodes") or []
+    target_node = None
+    if target_nid:
+        for n in nodes:
+            if isinstance(n, dict) and str(n.get("id") or n.get("label") or "") == target_nid:
+                target_node = n
+                break
+        if target_node is None:
+            raise TeachingError("目标图谱节点不存在", "not_found")
+
+    # 先从所有节点移除该 kp_id 的旧显式绑定，确保唯一归属不产生二次歧义
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        if str(n.get("knowledge_point_id") or "").strip() == kp_id:
+            n.pop("knowledge_point_id", None)
+        many = n.get("knowledge_point_ids")
+        if isinstance(many, list):
+            cleaned = [str(x).strip() for x in many if str(x or "").strip() and str(x).strip() != kp_id]
+            if cleaned:
+                n["knowledge_point_ids"] = cleaned
+            else:
+                n.pop("knowledge_point_ids", None)
+
+    if target_node is not None:
+        cur_ids = [
+            str(x).strip()
+            for x in (target_node.get("knowledge_point_ids") or [])
+            if str(x or "").strip()
+        ]
+        if kp_id not in cur_ids:
+            cur_ids.append(kp_id)
+        target_node["knowledge_point_ids"] = cur_ids
+
+    gdir = os.path.join(str(get_data_dir()), "knowledge_graph")
+    os.makedirs(gdir, exist_ok=True)
+    gpath = os.path.join(gdir, f"{_safe_dir_name(subject_id)}.json")
+    tmp_path = gpath + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, gpath)
+    invalidate_graph_cache(subject_id)
+
+    resolved = resolve_knowledge_point_mapping(subject_id, kp_id, label=kp.get("name") or "")
+    return {
+        "knowledge_point_id": kp_id,
+        "knowledge_point": kp.get("name") or "",
+        "match_status": resolved.get("match_status"),
+        "graph_node_id": resolved.get("graph_node_id"),
+        "graph_node_label": resolved.get("graph_node_label"),
+        "needs_confirmation": bool(resolved.get("needs_confirmation")),
+        "candidates": resolved.get("graph_match_candidates") or [],
+    }
+
+
 def load_subject_graph(subject_id: str) -> Optional[Dict[str, Any]]:
     """安全加载学科知识图谱（带 (mtime, size) 校验的内存缓存，避免每次检索重复读盘解析 JSON）。"""
     if not subject_id:
@@ -1134,8 +1290,10 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
             "evidence_count": ev,
             "correct_count": eff["correct_count"],
             "wrong_count": eff["wrong_count"],
+            "review_count": int(eff["review_correct_count"] or 0) + int(eff["review_wrong_count"] or 0),
             "review_correct_count": eff["review_correct_count"],
             "review_wrong_count": eff["review_wrong_count"],
+            "excluded_count": int(eff.get("excluded_count") or 0),
             "mistake_count": learning_evidence.count_mistake_questions(wrongs, kp_id, kp_name),
             "consolidated": eff["consolidated"],
             "spaced_review": eff["spaced_review"],
@@ -1173,8 +1331,10 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
             "evidence_count": r["evidence_count"],
             "correct_count": r["correct_count"],
             "wrong_count": r["wrong_count"],
+            "review_count": r["review_count"],
             "review_correct_count": r["review_correct_count"],
             "review_wrong_count": r["review_wrong_count"],
+            "excluded_count": r["excluded_count"],
             "mistake_count": r["mistake_count"],
             "display_status": r["display_status"],
             "display_status_label": r["display_status_label"],
@@ -1230,8 +1390,10 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
                 "evidence_count": 0,
                 "correct_count": 0,
                 "wrong_count": 0,
+                "review_count": 0,
                 "review_correct_count": 0,
                 "review_wrong_count": 0,
+                "excluded_count": 0,
                 "mistake_count": sum(r["mistake_count"] for r in node_recs),
                 "retrievability": None,
                 "due_date": None,
@@ -1260,6 +1422,7 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
         total_wrong = sum(r["wrong_count"] for r in assessed)
         total_review_correct = sum(r["review_correct_count"] for r in assessed)
         total_review_wrong = sum(r["review_wrong_count"] for r in assessed)
+        total_excluded = sum(int(r.get("excluded_count") or 0) for r in assessed)
         total_mistake = sum(r["mistake_count"] for r in node_recs)
         consolidated = all(r["consolidated"] for r in assessed)
         spaced_review = all(r.get("spaced_review") for r in assessed)
@@ -1336,8 +1499,10 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
             "evidence_count": total_ev,
             "correct_count": total_correct,
             "wrong_count": total_wrong,
+            "review_count": total_review_correct + total_review_wrong,
             "review_correct_count": total_review_correct,
             "review_wrong_count": total_review_wrong,
+            "excluded_count": total_excluded,
             "mistake_count": total_mistake,
             "retrievability": ret_val,
             "due_date": due_val,

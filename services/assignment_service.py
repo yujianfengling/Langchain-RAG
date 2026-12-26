@@ -70,18 +70,35 @@ def _parse_questions(raw: str) -> List[Dict[str, Any]]:
 
 # ==================== 教师侧 ====================
 
+def validate_target_students(class_id: str,
+                             target_student_ids: Optional[List[str]]) -> Optional[List[str]]:
+    """校验分层指派目标学生：为空表示整班；非空时必须全部是当前班级在读学生。"""
+    if target_student_ids is None:
+        return None
+    cleaned = list(dict.fromkeys(str(x).strip() for x in target_student_ids if str(x or "").strip()))
+    if not cleaned:
+        return None
+    active_ids = {m["user_id"] for m in td.list_members(class_id, status="active")}
+    invalid = [sid for sid in cleaned if sid not in active_ids]
+    if invalid:
+        raise TeachingError("分层指派包含非本班在读学生，请刷新名单后重试", "invalid_request")
+    return cleaned
+
+
 def create_assignment(user_id: str, course_id: str, *, class_id: str, title: str,
                       description: Optional[str] = None,
                       assign_type: str = "quiz",
                       knowledge_points: Optional[List[str]] = None,
                       due_date: Optional[str] = None,
                       estimated_minutes: int = 30,
-                      question_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                      question_ids: Optional[List[str]] = None,
+                      target_student_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     course = access.require_course_teacher(user_id, course_id)
     klass = access.require_class_teacher(user_id, class_id)
     if klass["course_id"] != course_id:
         raise TeachingError("班级不属于该课程", "invalid_request")
     _validate_due(due_date)
+    valid_targets = validate_target_students(class_id, target_student_ids)
 
     # 手工指定的题目必须属于本课程学科（防止挂载别的课程/学科的题）
     if question_ids:
@@ -91,9 +108,11 @@ def create_assignment(user_id: str, course_id: str, *, class_id: str, title: str
         course_id, class_id, course["subject_id"], created_by=user_id, title=title,
         description=description, assign_type=assign_type,
         knowledge_points=knowledge_points, due_date=due_date,
-        estimated_minutes=estimated_minutes, question_ids=question_ids)
+        estimated_minutes=estimated_minutes, question_ids=question_ids,
+        target_student_ids=valid_targets)
     td.audit(course_id, user_id, "assignment.create", "assignment", assignment["id"],
-             {"class_id": class_id, "due_date": due_date})
+             {"class_id": class_id, "due_date": due_date,
+              "targeted_count": len(valid_targets) if valid_targets else None})
     return assignment
 
 
@@ -259,8 +278,13 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
     due = assignment.get("due_date")
     _validate_due(due)
 
+    all_members = td.list_members(assignment["class_id"], status="active")
+    target_ids = assignment.get("target_student_ids")
+    target_set = set(target_ids) if target_ids else None
+    scoped_members = [m for m in all_members if target_set is None or m["user_id"] in target_set]
+
     created, skipped, failed = [], [], []
-    for member in td.list_members(assignment["class_id"], status="active"):
+    for member in scoped_members:
         student_id = member["user_id"]
         try:
             r = _ensure_student_task(student_id, course, assignment)
@@ -277,11 +301,13 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
 
     published = td.mark_assignment_published(assignment_id, due_date=due)
     td.audit(course["id"], user_id, "assignment.publish", "assignment", assignment_id,
-             {"created": len(created), "failed": len(failed), "due_date": due})
+             {"created": len(created), "failed": len(failed), "due_date": due,
+              "targeted_count": len(scoped_members) if target_set is not None else None})
     logger.info(f"发布作业: id={assignment_id} 学生任务 {len(created)} 个, 失败 {len(failed)}")
     return {"assignment": published, "already_published": False,
             "created": created, "skipped": skipped, "failed": failed,
-            "student_count": len(td.list_members(assignment["class_id"], status="active"))}
+            "student_count": len(scoped_members),
+            "targeted": target_set is not None}
 
 
 def _ensure_student_task(student_id: str, course: Dict[str, Any],
@@ -327,6 +353,8 @@ def materialize_published_tasks(user_id: str, class_id: str) -> int:
         return 0
     ensured = 0
     for a in td.list_assignments_for_classes([class_id], status="published"):
+        if not td.assignment_targets_student(a, user_id):
+            continue
         r = _ensure_student_task(user_id, course, a)
         if r["task_id"]:
             ensured += 1
@@ -339,7 +367,8 @@ def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] 
                       description: Optional[str] = None, due_date: Optional[str] = None,
                       knowledge_points: Optional[List[str]] = None,
                       estimated_minutes: Optional[int] = None,
-                      question_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                      question_ids: Optional[List[str]] = None,
+                      target_student_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     assignment = td.get_assignment(assignment_id)
     if not assignment:
         raise TeachingError("作业不存在", "not_found")
@@ -365,6 +394,10 @@ def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] 
         sets.append("knowledge_points_json=?"); params.append(json.dumps(knowledge_points, ensure_ascii=False))
     if estimated_minutes is not None:
         sets.append("estimated_minutes=?"); params.append(int(estimated_minutes))
+    if target_student_ids is not None:
+        valid_targets = validate_target_students(assignment["class_id"], target_student_ids)
+        sets.append("target_student_ids_json=?")
+        params.append(json.dumps(valid_targets, ensure_ascii=False) if valid_targets else None)
     if sets:
         conn = td._get_db()
         try:
@@ -463,7 +496,12 @@ def _publish_stats_batch(assignments: List[Dict[str, Any]]) -> Dict[str, Dict[st
     answered = _answered_user_task_pairs(all_uids, all_qids, all_tids)
     for a in published:
         qids = qmap.get(a["id"], [])
-        members = members_by_class[a["class_id"]]
+        target_ids = a.get("target_student_ids")
+        target_set = set(target_ids) if target_ids else None
+        members = [
+            m for m in members_by_class[a["class_id"]]
+            if target_set is None or m["user_id"] in target_set
+        ]
         attempted_students, completed = set(), 0
         for member in members:
             uid = member["user_id"]
@@ -474,6 +512,7 @@ def _publish_stats_batch(assignments: List[Dict[str, Any]]) -> Dict[str, Dict[st
                 attempted_students.add(uid)
         out[a["id"]] = {
             "published": True,
+            "targeted": target_set is not None,
             "student_count": len(members),
             "task_completed_count": completed,
             "answered_student_count": len(attempted_students),
@@ -515,6 +554,7 @@ def list_student_assignments(user_id: str, course_id: Optional[str] = None,
         access.require_class_member(user_id, class_id)
     rows = [a for a in td.list_assignments_for_classes(class_ids, status=None)
             if a["status"] != "draft"  # 草稿对学生完全不可见
+            and td.assignment_targets_student(a, user_id)
             and (not course_id or a["course_id"] == course_id)]
     if not rows:
         return []
@@ -632,6 +672,8 @@ def assignment_for_student(user_id: str, assignment_id: str) -> Dict[str, Any]:
     if assignment["status"] == "draft":
         raise TeachingError("作业不存在", "not_found")  # 草稿对外一律"不存在"
     access.require_class_member(user_id, assignment["class_id"])
+    if not td.assignment_targets_student(assignment, user_id):
+        raise TeachingError("该定向练习未指派给你", "forbidden")
     course = td.get_course(assignment["course_id"]) or {}
     tasks = _student_tasks(user_id, assignment_id)
     if not tasks and assignment["status"] == "published" and course:
@@ -664,6 +706,8 @@ def complete_assignment_task(user_id: str, assignment_id: str) -> Dict[str, Any]
     if not assignment:
         raise TeachingError("作业不存在", "not_found")
     access.require_class_member(user_id, assignment["class_id"])
+    if not td.assignment_targets_student(assignment, user_id):
+        raise TeachingError("该定向练习未指派给你", "forbidden")
     qids = assignment.get("question_ids") or []
     tasks = _student_tasks(user_id, assignment_id)
     answered = _student_attempt_map(user_id, qids, [t["id"] for t in tasks])

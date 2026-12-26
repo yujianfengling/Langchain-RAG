@@ -1686,6 +1686,10 @@ const includeNodeSources = useCallback(() => {
                     onAnswered={(data) => recordAnswerReceipt(data, true)}
                     onAskExplain={() => startNodeActivity('learn')}
                     onPracticeMore={() => startNodeActivity('practice')}
+                    onConsolidateBank={() => {
+                      if ((tp.counts?.answerable || 0) > (tp.questions?.length || 0)) tp.onRetry();
+                      else tp.onStartReview();
+                    }}
                     onFixPrereq={(concept) => {
                       setAbility('explain');
                       void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
@@ -1720,6 +1724,10 @@ const includeNodeSources = useCallback(() => {
                     onAnswered={(data) => recordAnswerReceipt(data, false)}
                     onAskExplain={() => startNodeActivity('learn')}
                     onPracticeMore={() => startNodeActivity('practice')}
+                    onConsolidateBank={() => {
+                      if ((tp.counts?.answerable || 0) > 0) tp.onBackAnswerable();
+                      else tp.onRetry();
+                    }}
                     onFixPrereq={(concept) => {
                       setAbility('explain');
                       void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');

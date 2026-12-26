@@ -25,6 +25,8 @@ export interface StepDiff {
   refCount: number;
   stuCount: number;
   hasNonLinear: boolean;
+  /** 首个分歧点之后未在主表逐行对齐的后续参考步骤（默认折叠，供教师按需一键展开完整参考解法） */
+  remainingRefSteps: { refIdx: number; text: string }[];
 }
 
 const clean = (s: string): string => stripPrefix(
@@ -87,8 +89,12 @@ export function buildDiff(refSteps: string[], stuSteps: string[]): StepDiff {
     });
     first = rows.length - 1;
     firstKind = kind;
+    if (expected !== null) {
+      ri += 1;
+    }
   });
 
+  const remainingRefSteps: { refIdx: number; text: string }[] = [];
   if (first === null) {
     for (let j = ri; j < refSteps.length; j += 1) {
       rows.push({
@@ -100,8 +106,20 @@ export function buildDiff(refSteps: string[], stuSteps: string[]): StepDiff {
         firstKind = 'missing';
       }
     }
+  } else {
+    for (let j = ri; j < refSteps.length; j += 1) {
+      remainingRefSteps.push({ refIdx: j, text: refSteps[j] });
+    }
   }
-  return { rows, first, firstKind, refCount: refSteps.length, stuCount: stuSteps.length, hasNonLinear };
+  return {
+    rows,
+    first,
+    firstKind,
+    refCount: refSteps.length,
+    stuCount: stuSteps.length,
+    hasNonLinear,
+    remainingRefSteps,
+  };
 }
 
 /** 分歧步两层本地提示（不依赖大模型，先定位再给单步行动）。 */

@@ -1087,9 +1087,52 @@ export const listReviewPlans = async (
 ): Promise<ApiResponse<{ plans: ReviewPlanRecord[] }>> =>
   apiClient.get(`/teacher/classes/${encodeURIComponent(classId)}/review-plans`, { params: { limit } });
 
+export interface CourseKpMappingItem {
+  knowledge_point_id: string;
+  knowledge_point: string;
+  match_status: string;
+  graph_node_id: string | null;
+  graph_node_label: string | null;
+  needs_confirmation: boolean;
+  is_bound: boolean;
+  is_explicit: boolean;
+  candidates: { graph_node_id?: string | null; graph_node_label?: string; label?: string; match_status?: string; score?: number }[];
+}
+
+export interface CourseKpMappingOverview {
+  subject_id: string;
+  has_graph: boolean;
+  nodes: { id: string; label: string; type?: string }[];
+  items: CourseKpMappingItem[];
+  summary: {
+    total: number;
+    bound: number;
+    pending_confirmation: number;
+    unmatched: number;
+    actionable: number;
+  };
+}
+
+export const getCourseKpMappings = async (
+  courseId: string,
+): Promise<ApiResponse<CourseKpMappingOverview>> =>
+  apiClient.get(`/teacher/courses/${encodeURIComponent(courseId)}/kp-mappings`);
+
+export const bindCourseKpMapping = async (
+  courseId: string,
+  payload: { kp_id: string; graph_node_id: string | null },
+): Promise<ApiResponse<any>> =>
+  apiClient.post(`/teacher/courses/${encodeURIComponent(courseId)}/kp-mappings`, payload);
+
 export const publishReviewPlan = async (
   planId: string,
-  payload: { title?: string; due_date?: string; estimated_minutes?: number; include_deferred?: boolean } = {},
+  payload: {
+    title?: string;
+    due_date?: string;
+    estimated_minutes?: number;
+    include_deferred?: boolean;
+    target_student_ids?: string[];
+  } = {},
 ): Promise<ApiResponse<{ review_plan: ReviewPlanRecord; assignment: Assignment; already_published: boolean }>> =>
   apiClient.post(`/teacher/review-plans/${encodeURIComponent(planId)}/publish`, payload);
 

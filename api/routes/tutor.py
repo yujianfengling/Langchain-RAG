@@ -493,7 +493,7 @@ async def practice_answer(request: PracticeAnswerRequest,
         result = await run_in_threadpool(
             quiz_service.submit_attempt, user_id, request.question_id, request.answer,
             request.client_token, request.subject_id, None, request.conversation_id,
-            request.duration_sec)
+            request.duration_sec, request.used_hint, request.student_steps)
     except quiz_service.QuizServiceError as e:
         raise HTTPException(status_code=400, detail=e.message)
     node_update = None

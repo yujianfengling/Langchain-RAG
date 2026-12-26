@@ -98,7 +98,8 @@ def get_student_feedback_summary(
                       q.reference_steps_json AS question_reference_steps_json,
                       q.reference_answer AS question_reference_answer,
                       q.correct_option_id AS question_correct_option_id,
-                      q.options_json AS question_options_json
+                      q.options_json AS question_options_json,
+                      q.textbook_source_json AS question_textbook_source_json
                FROM quiz_attempts a
                LEFT JOIN quiz_questions q ON q.id = a.question_id
                WHERE a.user_id=? AND a.subject_id=?
@@ -430,8 +431,10 @@ def get_student_feedback_summary(
             "evidence_count": eff["evidence_count"],
             "correct_count": eff["correct_count"],
             "wrong_count": eff["wrong_count"],
+            "review_count": int(eff["review_correct_count"] or 0) + int(eff["review_wrong_count"] or 0),
             "review_correct_count": eff["review_correct_count"],
             "review_wrong_count": eff["review_wrong_count"],
+            "excluded_count": int(eff.get("excluded_count") or 0),
             "mistake_count": rec["mistake_count"],
             "consolidated": bool(eff["consolidated"]),
             "spaced_review": bool(eff["spaced_review"]),

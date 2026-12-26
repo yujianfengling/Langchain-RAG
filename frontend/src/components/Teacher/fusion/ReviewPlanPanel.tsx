@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Card, Col, DatePicker, Empty, Input, InputNumber, List, Modal, Radio, Row,
+  Alert, Button, Card, Checkbox, Col, DatePicker, Empty, Input, InputNumber, List, Modal, Radio, Row,
   Select, Space, Statistic, Switch, Tag, Typography, message,
 } from 'antd';
 import {
@@ -52,6 +52,8 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
   const [pubTitle, setPubTitle] = useState('');
   const [pubDue, setPubDue] = useState<Dayjs | null>(null);
   const [pubMinutes, setPubMinutes] = useState<number>(20);
+  const [pubTargetMode, setPubTargetMode] = useState<'all' | 'targeted'>('all');
+  const [pubTargetIds, setPubTargetIds] = useState<string[]>([]);
   const [publishing, setPublishing] = useState(false);
 
   useEffect(() => {
@@ -111,20 +113,61 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
     }
   };
 
+  const p = active?.plan;
+
+  const weakCandidates = useMemo(() => {
+    if (!p) return [] as { user_id: string; display_name: string; reason: string }[];
+    const serverList = (p as any).recommended_target_students;
+    if (Array.isArray(serverList) && serverList.length > 0) return serverList;
+    const byId = new Map<string, { user_id: string; display_name: string; reasons: string[] }>();
+    (p.priority_items || []).forEach((it) => {
+      (it.lost_students || []).forEach((stu) => {
+        if (!stu?.user_id) return;
+        const cur = byId.get(stu.user_id) || { user_id: stu.user_id, display_name: stu.display_name || stu.user_id, reasons: [] };
+        if (it.knowledge_point && !cur.reasons.includes(it.knowledge_point)) cur.reasons.push(it.knowledge_point);
+        byId.set(stu.user_id, cur);
+      });
+    });
+    (p.observation_pretests || []).forEach((ob) => {
+      if (!ob?.user_id) return;
+      const cur = byId.get(ob.user_id) || { user_id: ob.user_id, display_name: ob.display_name || ob.user_id, reasons: [] };
+      if (!cur.reasons.includes('待补测观察')) cur.reasons.push('待补测观察');
+      byId.set(ob.user_id, cur);
+    });
+    return Array.from(byId.values()).map((x) => ({
+      user_id: x.user_id,
+      display_name: x.display_name,
+      reason: x.reasons.slice(0, 3).join('、'),
+    }));
+  }, [p]);
+
+  useEffect(() => {
+    if (pubOpen) {
+      setPubTargetMode('all');
+      setPubTargetIds(weakCandidates.map((c) => c.user_id));
+    }
+  }, [pubOpen, weakCandidates]);
+
   const handlePublish = async () => {
     if (!active) return;
+    if (pubTargetMode === 'targeted' && pubTargetIds.length === 0) {
+      message.warning('请至少勾选 1 名需要分层补弱的学生，或切回全班派发');
+      return;
+    }
     setPublishing(true);
     try {
       const res = await publishReviewPlan(active.id, {
         title: pubTitle.trim() || undefined,
         due_date: pubDue ? pubDue.format('YYYY-MM-DD') : undefined,
         estimated_minutes: pubMinutes,
+        target_student_ids: pubTargetMode === 'targeted' ? pubTargetIds : undefined,
       });
       const assigned = res?.data?.assignment;
       if (res?.data?.already_published) {
         message.info('该讲评方案此前已发布为补弱作业');
       } else {
-        message.success(`补弱作业《${assigned?.title || ''}》已发布并下发到学生任务列表`);
+        const suffix = pubTargetMode === 'targeted' ? `（已精准派发给 ${pubTargetIds.length} 名待补弱学生）` : '';
+        message.success(`补弱作业《${assigned?.title || ''}》已发布${suffix}`);
       }
       setPubOpen(false);
       await loadPlans(classId);
@@ -135,8 +178,6 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
       setPublishing(false);
     }
   };
-
-  const p = active?.plan;
 
   return (
     <div data-testid="review-plan-panel">
@@ -368,6 +409,54 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
           <div>
             <Text strong>作业标题</Text>
             <Input value={pubTitle} onChange={(e) => setPubTitle(e.target.value)} maxLength={80} />
+          </div>
+          <div>
+            <Text strong>派发范围</Text>
+            <div style={{ marginTop: 4 }}>
+              <Radio.Group
+                data-testid="remedial-target-mode"
+                value={pubTargetMode}
+                onChange={(e) => setPubTargetMode(e.target.value)}
+              >
+                <Radio value="all">全班统一派发</Radio>
+                <Radio value="targeted" disabled={weakCandidates.length === 0}>
+                  仅分层派发给失分 / 待补测学生（{weakCandidates.length} 人，不打扰已掌握学生）
+                </Radio>
+              </Radio.Group>
+            </div>
+            {pubTargetMode === 'targeted' && weakCandidates.length > 0 && (
+              <div
+                data-testid="remedial-target-students"
+                style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--color-bg-subtle)',
+                  border: '1px solid var(--color-border)',
+                  maxHeight: 160,
+                  overflowY: 'auto',
+                }}
+              >
+                <Checkbox.Group
+                  value={pubTargetIds}
+                  onChange={(vals) => setPubTargetIds(vals as string[])}
+                  style={{ width: '100%' }}
+                >
+                  <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                    {weakCandidates.map((stu) => (
+                      <Checkbox key={stu.user_id} value={stu.user_id}>
+                        <Text strong>{stu.display_name}</Text>
+                        {stu.reason && (
+                          <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>
+                            （{stu.reason}）
+                          </Text>
+                        )}
+                      </Checkbox>
+                    ))}
+                  </Space>
+                </Checkbox.Group>
+              </div>
+            )}
           </div>
           <div>
             <Text strong>截止日期（可选）</Text>

@@ -8,50 +8,16 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import rag.multimodal.pdf.processors as pdf_processors
 from rag.multimodal.pdf.models import PDFElement, ElementType
-from rag.multimodal.pdf.processors import VisionProcessor, FormulaProcessor, TableProcessor
+from rag.multimodal.pdf.processors import FormulaProcessor, TableProcessor
 
 
-class TestVisionProcessor(unittest.TestCase):
-    """视觉处理器测试"""
-    
-    def test_init(self):
-        """测试初始化"""
-        processor = VisionProcessor()
-        self.assertIsNone(processor.vision_provider)
-    
-    def test_process_element_text(self):
-        """测试处理文本元素"""
-        processor = VisionProcessor()
-        
-        element = PDFElement(
-            type=ElementType.TEXT,
-            content="Hello World",
-            page=0,
-            bbox=(0, 0, 100, 20)
-        )
-        
-        result = processor.process_element(element, Path("test.pdf"))
-        
-        self.assertEqual(result['type'], 'text')
-        self.assertFalse(result['processed'])
-    
-    def test_process_element_table(self):
-        """测试处理表格元素"""
-        processor = VisionProcessor()
-        
-        element = PDFElement(
-            type=ElementType.TABLE,
-            content={'data': [['A', 'B'], ['1', '2']], 'rows': 2, 'cols': 2},
-            page=0,
-            bbox=(0, 0, 200, 100)
-        )
-        
-        result = processor.process_element(element, Path("test.pdf"))
-        
-        self.assertEqual(result['type'], 'table')
-        self.assertTrue(result['processed'])
-        self.assertEqual(result['row_count'], 2)
+class TestProcessorsSurface(unittest.TestCase):
+    """处理器导出面检查（未接线的重复 VisionProcessor 已清理，统一走 MultimodalEnricher）"""
+
+    def test_dead_vision_processor_removed(self):
+        self.assertFalse(hasattr(pdf_processors, "VisionProcessor"))
 
 
 class TestFormulaProcessor(unittest.TestCase):
