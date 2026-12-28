@@ -11,6 +11,7 @@ alwaysApply: true
 - `docs/integration/PROJECT_HANDOFF.md`（当前全局状态与下一步）
 - `docs/development/TECHNICAL_CONVENTIONS.md`（改动代码/跑测试前的模块约定）
 - `CONTRIBUTING.md`（分支命名、任务归属、PR 交接）
+- `.agents/skills/zhixue-{test,e2e,review,handoff}/SKILL.md`（按场景读取测试/E2E/审查/交接技能）
 
 核心红线：
 - 必须用 `python -m pytest` 运行测试（禁止 `unittest discover`），绝不写入正式 `data/`。

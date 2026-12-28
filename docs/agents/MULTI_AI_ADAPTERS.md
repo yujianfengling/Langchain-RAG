@@ -50,12 +50,16 @@
 
 ---
 
-## 4. 项目级可复用工具与技能评估结论
+## 4. 仓库级 Skills 与可复用工具
 
-本阶段评估后**仅落地高收益、零维护负担的项**：
-- **已落地**：
-  - `CLAUDE.md` 与 `.cursor/rules/project.mdc`（薄适配入口）
-  - `scripts/check_docs.py`（跨工具通用的文档链接与个人绝对路径检查脚本，零第三方依赖）
-  - [WORKFLOW_TEMPLATES.md](WORKFLOW_TEMPLATES.md)（可直接复制到任意 AI 聊天的 6 类标准指令模板）
-- **暂不新增**：
-  - 不强行绑定某一家的私有 Skill JSON/目录格式，避免跨工具失效和重复维护；待团队实际长期固定使用某种工具后，再按需沉淀薄封装技能。
+已采用通用 `.agents/skills/<名称>/SKILL.md` 目录结构，与 Antigravity、Codex 共用同一份规则源；不支持自动发现的工具可按路径直接读取：
+
+- `zhixue-test`：[../../.agents/skills/zhixue-test/SKILL.md](../../.agents/skills/zhixue-test/SKILL.md)（分层回归与隔离检查）
+- `zhixue-e2e`：[../../.agents/skills/zhixue-e2e/SKILL.md](../../.agents/skills/zhixue-e2e/SKILL.md)（真实浏览器走查与依赖预检）
+- `zhixue-review`：[../../.agents/skills/zhixue-review/SKILL.md](../../.agents/skills/zhixue-review/SKILL.md)（交付 SHA 审查与风险清单）
+- `zhixue-handoff`：[../../.agents/skills/zhixue-handoff/SKILL.md](../../.agents/skills/zhixue-handoff/SKILL.md)（无聊天记录领取/交接/收口）
+
+配套通用工具（零工具私有绑定）：
+- `CLAUDE.md` 与 `.cursor/rules/project.mdc`（薄适配入口）
+- `scripts/check_docs.py`（跨工具通用的文档链接、越界/`file://`、个人路径与密钥形态检查，已自动覆盖 `.agents/skills/`）
+- [WORKFLOW_TEMPLATES.md](WORKFLOW_TEMPLATES.md)（可直接复制到任意 AI 聊天的 6 类人工协作指令模板）

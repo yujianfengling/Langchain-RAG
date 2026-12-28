@@ -5,7 +5,7 @@
 - **第一阶段（个人学情档案与知识图谱融合）**：**用户已正式签收**（`phase1-profile-graph-20261226`）
 - **第二、三阶段（错因诊断/巩固 + 课件原页/分层补弱/讲评闭环）**：**用户已正式签收**（`phase23-acceptance-20261228`）
 - **第 3.5 阶段（工程治理、多 AI 适配与团队协作体系建设）**：**用户已正式签收**（`phase35-governance-20261228`）
-- **下一阶段**：**第四阶段规划准备，尚未正式启动**（见 [PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md)）
+- **下一阶段**：第四阶段准备（`P4-PREP`）已完成，首批任务 `P4-01`（`feature/p4-learning-loop`）**待组员领取**（见 [PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md)）
 
 ## 文档快速入口
 

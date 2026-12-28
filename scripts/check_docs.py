@@ -47,8 +47,9 @@ CORE_ACTIVE_FILES = [
     "docs/TRIAL_RUNBOOK.md",
 ]
 
-# 自动发现的有效协作文档目录（未来新增任务记录等文档自动纳入检查）
+# 自动发现的有效协作文档目录（未来新增任务记录与 Skills 自动纳入检查）
 AUTO_DISCOVER_DIRS = [
+    ".agents/skills",
     "docs/development",
     "docs/agents",
     "docs/tasks",

@@ -8,6 +8,9 @@
 2. [docs/integration/PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md)
 3. [docs/development/TECHNICAL_CONVENTIONS.md](docs/development/TECHNICAL_CONVENTIONS.md)（改动代码或跑测试前）
 
+常用仓库级 Skills（不支持自动发现时直接按路径读取）：
+- `.agents/skills/zhixue-test/SKILL.md` · `zhixue-e2e` · `zhixue-review` · `zhixue-handoff`
+
 常用命令（必须使用 `pytest`，禁止 `unittest discover`）：
 
 - 静态检查：`python -m ruff check .`
