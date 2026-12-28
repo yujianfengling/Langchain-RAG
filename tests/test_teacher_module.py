@@ -486,7 +486,13 @@ class TestAssignmentFlow(TeacherBase):
         # A 班学生：同一题连错 3 次（只有最新一次算数）
         for i in range(3):
             quiz_service.submit_attempt(self.student_a, qid, "B", client_token=f"b2-a{i}")
-        # B 班学生：连错 5 次（绝不能被 A 班的下钻统计进来）
+        # B 班学生：连错 5 次（先为 B 班发布含 qid 的合法作业满足 P1-03 权限校验；绝不能被 A 班下钻统计进来）
+        from services import assignment_service
+        asg_b = assignment_service.create_assignment(
+            self.teacher_a, course["id"], class_id=klass_b["id"],
+            title="B班同题测验", question_ids=[qid],
+        )
+        assignment_service.publish(self.teacher_a, asg_b["id"])
         for i in range(5):
             quiz_service.submit_attempt(self.student_b, qid, "B", client_token=f"b2-b{i}")
 

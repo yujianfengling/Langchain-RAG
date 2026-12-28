@@ -123,6 +123,73 @@ def emit_event(
             "duplicated": duplicated, "handler_errors": handler_errors}
 
 
+def record_event_sync_done(
+    event_type: str,
+    idempotency_key: str,
+    user_id: Optional[str] = None,
+    subject_id: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    在单个连接与单次提交中原子写入 status='DONE' 的事件（无 PENDING -> DONE 窗口）。
+
+    适用于必须先可靠落库再放行响应的关键留痕（如查看答案记录）；
+    任何数据库写入异常均抛出 LearningEventError，不静默吞错。
+    """
+    if not event_type:
+        raise LearningEventError("event_type 不能为空", "invalid_request")
+    if not idempotency_key:
+        raise LearningEventError("idempotency_key 不能为空", "invalid_request")
+
+    payload_json = json.dumps(payload or {}, ensure_ascii=False)
+    now = _now()
+    event_id = _new_id("evt")
+    conn = None
+    try:
+        conn = _get_db()
+        conn.execute(
+            """INSERT INTO learning_events
+               (id, event_type, idempotency_key, user_id, subject_id, payload_json,
+                status, attempts, last_error, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?, 1, NULL, ?, ?)
+               ON CONFLICT(idempotency_key) DO UPDATE SET
+                   status = excluded.status,
+                   last_error = NULL,
+                   attempts = CASE WHEN learning_events.status = ? THEN learning_events.attempts
+                                   ELSE learning_events.attempts + 1 END,
+                   updated_at = excluded.updated_at""",
+            (event_id, event_type, idempotency_key, user_id, subject_id, payload_json,
+             EVENT_DONE, now, now, EVENT_DONE),
+        )
+        row = conn.execute(
+            "SELECT id, status FROM learning_events WHERE idempotency_key=?",
+            (idempotency_key,),
+        ).fetchone()
+        conn.commit()
+        if not row or row["status"] != EVENT_DONE:
+            raise LearningEventError("事件状态确认失败", "database_error")
+        return {
+            "event_id": row["id"],
+            "status": EVENT_DONE,
+            "duplicated": row["id"] != event_id,
+            "handler_errors": [],
+        }
+    except LearningEventError:
+        raise
+    except sqlite3.Error as e:
+        logger.error(f"原子事件写入失败: {e}", exc_info=True)
+        raise LearningEventError("事件写入失败", "database_error")
+    except Exception as e:
+        logger.error(f"原子事件写入异常: {e}", exc_info=True)
+        raise LearningEventError("事件写入失败", "database_error")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _finish(event_id: str, ok: bool, error: Optional[str]) -> None:
     conn = _get_db()
     try:
@@ -236,6 +303,7 @@ __all__ = [
     "LearningEventError",
     "register_handler",
     "emit_event",
+    "record_event_sync_done",
     "retry_failed_events",
     "get_event",
     "list_events",

@@ -41,16 +41,22 @@ def find_textbook_sources(subject_id: str, keyword: str, limit: int = 3) -> List
         hits = page_index.search_pages(subject_id, keyword, top_k=limit)
         out: List[Dict[str, Any]] = []
         for h in hits or []:
-            page_no = h.get("page_no")
-            if page_no is None:
+            raw_page = h.get("page")
+            if raw_page is None or isinstance(raw_page, bool) or raw_page == "":
+                continue
+            try:
+                page_no = int(raw_page)
+            except (TypeError, ValueError):
+                continue
+            if page_no < 1:
                 continue
             out.append({
                 "doc_id": h.get("doc_id"),
                 "file_name": h.get("file_name"),
-                "page": int(page_no),  # 0 基（遵循 AGENTS.md §12 约定）
-                "display_page": int(page_no) + 1,
+                "page": page_no - 1,  # 0 基（遵循 AGENTS.md §12 约定）
+                "display_page": page_no,  # 1 基展示页码
                 "snippet": str(h.get("snippet") or h.get("text") or "")[:160],
-                "image_url": h.get("image_url"),
+                "image_url": h.get("page_image_url"),
             })
         return out
     except Exception as e:
@@ -120,8 +126,13 @@ def generate_review_plan(
         class_analytics._assignment_scope_context(class_id, student_ids, assignment_id)
         if assignment_id else None
     )
+    effective_student_ids = (
+        list(a_scope["scoped_student_ids"]) if a_scope is not None else list(student_ids)
+    )
+    effective_student_set = set(effective_student_ids)
     raw = class_analytics._enrich_attempts(
-        class_analytics._load_attempt_rows(student_ids, subject_id, rng=rng, assignment_scope=a_scope))
+        class_analytics._load_attempt_rows(
+            effective_student_ids, subject_id, rng=rng, assignment_scope=a_scope))
     latest_all = class_analytics._latest_attempts_per_question(raw)
     kp_filter = {str(k).strip() for k in (knowledge_points or []) if str(k).strip()}
 
@@ -135,6 +146,8 @@ def generate_review_plan(
     # 按题聚合失分事实
     by_q: Dict[str, Dict[str, Any]] = {}
     student_valid_count: Dict[str, int] = defaultdict(int)
+    student_lost_count: Dict[str, int] = defaultdict(int)
+    student_pending_count: Dict[str, int] = defaultdict(int)
     for r in scoped_latest:
         qid = r["question_id"]
         slot = by_q.setdefault(qid, {
@@ -157,6 +170,7 @@ def generate_review_plan(
             slot["earned_sum"] += float(r["_score"] or 0.0)
             slot["full_sum"] += float(r["_full_score"] or 1.0)
             if (r["_score"] or 0.0) < (r["_full_score"] or 1.0):
+                student_lost_count[r["user_id"]] += 1
                 slot["lost_students"].add(r["user_id"])
                 pts = lost_sp_map.get(r["id"], [])
                 if pts:
@@ -173,6 +187,7 @@ def generate_review_plan(
                 else:
                     slot["unlocated_losses"] += 1
         else:
+            student_pending_count[r["user_id"]] += 1
             slot["pending_students"].add(r["user_id"])
 
     # 若指定作业，把未作答学生计入观察补测对象
@@ -180,8 +195,8 @@ def generate_review_plan(
     for qid in expected_qids:
         slot = by_q.get(qid)
         if slot is None:
-            q_info = quiz_service.get_question_public(qid) or {}
-            kp_n = q_info.get("knowledge_point") or "未标注知识点"
+            q_info = quiz_service.get_question_admin(qid) or {}
+            kp_n = q_info.get("knowledge_point_name") or "未标注知识点"
             if kp_filter and kp_n not in kp_filter:
                 continue
             slot = by_q.setdefault(qid, {
@@ -200,25 +215,38 @@ def generate_review_plan(
 
     # 现场补测记录（仅影响方案排序/依据，不改写正式成绩）
     live_rows = td.list_live_pretest_records(class_id, limit=200) if include_live_evidence else []
+    if a_scope is not None:
+        live_rows = [lr for lr in live_rows if lr.get("student_id") in effective_student_set]
     live_by_kp: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for lr in live_rows:
         if kp_filter and (lr.get("knowledge_point_name") or "") not in kp_filter:
             continue
         live_by_kp[lr.get("knowledge_point_name") or ""].append(lr)
 
-    # 证据不足学生（无有效作答或 < 2 题有效记录）
+    # 证据不足学生（仅限当前范围有效学生：无有效作答或 < 2 题有效记录）
     low_evidence_students = [
-        uid for uid in student_ids
+        uid for uid in effective_student_ids
         if student_valid_count[uid] < 2
     ]
 
+    _ALLOWED_TB_KEYS = ("doc_id", "file_name", "page", "display_page", "printed_page", "snippet")
     candidates: List[Dict[str, Any]] = []
     for qid, slot in by_q.items():
         q_pub = quiz_service.get_question_admin(qid) or {}
         tb_raw = q_pub.get("textbook_source_json")
-        tb_src = json.loads(tb_raw) if isinstance(tb_raw, str) and tb_raw else (
-            tb_raw if isinstance(tb_raw, dict) else None
-        )
+        tb_src = None
+        if isinstance(tb_raw, str) and tb_raw.strip():
+            try:
+                tb_src = json.loads(tb_raw)
+            except (ValueError, TypeError):
+                logger.debug(f"题目教材出处 JSON 解析失败，已跳过: qid={qid}")
+                tb_src = None
+        elif isinstance(tb_raw, dict):
+            tb_src = tb_raw
+        if isinstance(tb_src, dict):
+            tb_src = {k: tb_src[k] for k in _ALLOWED_TB_KEYS if k in tb_src} or None
+        else:
+            tb_src = None
         if not tb_src:
             hits = find_textbook_sources(subject_id, slot["knowledge_point_name"], limit=1)
             tb_src = hits[0] if hits else None
@@ -326,7 +354,7 @@ def generate_review_plan(
     lecture_task_count = sum(len(it["lost_students"]) for it in priority_items)
     pretest_task_count = len(observation_pretests)
 
-    # 汇总推荐分层补弱目标学生（失分学生优先；补测观察学生仅在存在未答优先题或补测策略下纳入，绝不把全对满分生拉入补弱）
+    # 汇总推荐分层补弱目标学生（失分学生优先；满分且无失分/待评/未答优先题的学生绝不因题量<2被拉入补弱）
     target_reasons: Dict[str, List[str]] = defaultdict(list)
     unanswered_any_priority: set = set()
     for it in priority_items:
@@ -339,9 +367,18 @@ def generate_review_plan(
             uid = stu.get("user_id")
             if uid:
                 unanswered_any_priority.add(uid)
+    full_score_students = {
+        uid for uid in effective_student_ids
+        if student_valid_count[uid] > 0
+        and student_lost_count[uid] == 0
+        and student_pending_count[uid] == 0
+        and uid not in unanswered_any_priority
+    }
     for ob in observation_pretests:
         uid = ob.get("user_id")
-        if uid and (strategy == "pretest" or uid in unanswered_any_priority):
+        if not uid or uid in full_score_students:
+            continue
+        if strategy == "pretest" or uid in unanswered_any_priority:
             if "待补测观察" not in target_reasons[uid]:
                 target_reasons[uid].append("待补测观察")
     recommended_target_students = [
@@ -424,36 +461,140 @@ def publish_review_plan_as_assignment(
         if existing:
             return {"review_plan": rp, "assignment": existing, "already_published": True}
 
+    # 跨库恢复：若此前作业已发布成功但 mark_review_plan_published 失败，
+    # 重试时直接关联既有已发布作业，不重复新建作业或学生任务。
+    existing_by_plan = td.find_assignment_by_review_plan(plan_id)
+    if existing_by_plan and existing_by_plan.get("status") in ("published", "closed"):
+        updated_plan = td.mark_review_plan_published(plan_id, existing_by_plan["id"])
+        return {
+            "review_plan": updated_plan,
+            "assignment": existing_by_plan,
+            "already_published": True,
+            "recovered": True,
+        }
+
     plan_body = rp.get("plan") or {}
     items = list(plan_body.get("priority_items") or [])
     if include_deferred:
         items += list(plan_body.get("deferred_items") or [])
-    qids = [it["question_id"] for it in items if it.get("question_id")]
+    qids = list(dict.fromkeys(it["question_id"] for it in items if it.get("question_id")))
     if not qids:
         raise TeachingError("讲评方案没有可发布的题目（请先积累作答证据）", "invalid_request")
+    # 在创建草稿作业之前完成全部输入与在班目标生校验，避免生成孤儿草稿
+    assignment_service._validate_due(due_date)
+    try:
+        est_minutes = 20 if estimated_minutes is None else int(estimated_minutes)
+    except (TypeError, ValueError):
+        raise TeachingError("预计时长必须是正整数分钟数", "invalid_request")
+    if est_minutes <= 0 or est_minutes > 600:
+        raise TeachingError("预计时长应在 1-600 分钟之间", "invalid_request")
+    assignment_service._assert_questions_belong(course["subject_id"], qids)
+    valid_targets = assignment_service.validate_target_students(
+        rp["class_id"], target_student_ids)
+    active_members = td.list_members(rp["class_id"], status="active")
+    active_ids = {m["user_id"] for m in active_members}
+    scoped_ids = (
+        [sid for sid in valid_targets if sid in active_ids]
+        if valid_targets is not None else [m["user_id"] for m in active_members]
+    )
+    if not scoped_ids:
+        raise TeachingError("当前班级暂无可派发的在读目标学生，无法发布补弱作业", "invalid_request")
     kps = list(dict.fromkeys(
         it["knowledge_point"] for it in items
         if it.get("knowledge_point") and it["knowledge_point"] != "未标注知识点"
     ))
-    valid_targets = assignment_service.validate_target_students(
-        rp["class_id"], target_student_ids)
     final_title = (title or "").strip() or f"补弱巩固作业（{plan_body.get('strategy_label', '讲评方案')[:12]}）"
     scope_note = f"分层派发 {len(valid_targets)} 人。" if valid_targets else ""
     desc = (
         f"由讲评方案 {plan_id} 自动生成，覆盖知识点：{'、'.join(kps) or '综合薄弱点'}。"
-        f"共 {len(qids)} 题，预计 {int(estimated_minutes or 20)} 分钟。{scope_note}"
+        f"共 {len(qids)} 题，预计 {est_minutes} 分钟。{scope_note}"
     )
-    assignment = td.create_assignment(
-        course["id"], rp["class_id"], course["subject_id"], created_by=user_id,
-        title=final_title, description=desc, assign_type="quiz",
-        knowledge_points=kps, due_date=due_date,
-        estimated_minutes=int(estimated_minutes or 20),
-        question_ids=qids,
-        source_review_plan_id=plan_id,
-        purpose="remedial",
-        target_student_ids=valid_targets,
-    )
-    pub_result = assignment_service.publish(user_id, assignment["id"])
+    if existing_by_plan and existing_by_plan.get("status") == "draft":
+        existing_targets = existing_by_plan.get("target_student_ids")
+        targets_changed = (
+            (existing_targets is None) != (valid_targets is None)
+            or (existing_targets is not None and set(existing_targets) != set(valid_targets))
+        )
+        existing_title = (existing_by_plan.get("title") or "").strip()
+        existing_due = existing_by_plan.get("due_date") or None
+        existing_est = int(existing_by_plan.get("estimated_minutes") or 0)
+        existing_qids = list(existing_by_plan.get("question_ids") or [])
+        params_changed = (
+            targets_changed
+            or existing_title != final_title
+            or existing_due != (due_date or None)
+            or existing_est != est_minutes
+            or existing_qids != qids
+        )
+        if not params_changed:
+            assignment = existing_by_plan
+        else:
+            from services import learning_service
+            try:
+                leftover = learning_service.count_teacher_tasks_for_assignment(existing_by_plan["id"])
+            except Exception as check_err:
+                logger.warning(
+                    f"检查补弱草稿残留任务失败（拒绝静默覆盖）: assignment={existing_by_plan['id']} err={check_err}"
+                )
+                raise TeachingError(
+                    "无法确认该讲评方案既有草稿作业的残留任务状态，已拒绝修改发布参数；"
+                    "请稍后重试或联系管理员核对。",
+                    "database_error",
+                )
+            if leftover > 0:
+                raise TeachingError(
+                    f"该讲评方案存在未完成发布的草稿作业（{existing_by_plan['id']}），"
+                    f"且学习任务库中仍有 {leftover} 条关联残留任务；为避免派发范围与作业参数不一致，"
+                    "拒绝静默修改或复用旧参数。请保持原参数重试恢复，或先核对清理残留任务后再调整参数发布。",
+                    "conflict",
+                )
+            assignment = td.update_assignment_atomic(
+                existing_by_plan["id"],
+                fields={
+                    "title": final_title,
+                    "description": desc,
+                    "due_date": due_date,
+                    "knowledge_points_json": json.dumps(kps, ensure_ascii=False),
+                    "estimated_minutes": est_minutes,
+                    "target_student_ids_json": (
+                        json.dumps(valid_targets, ensure_ascii=False)
+                        if valid_targets is not None else None
+                    ),
+                },
+                question_ids=qids,
+            )
+    else:
+        assignment = td.create_assignment(
+            course["id"], rp["class_id"], course["subject_id"], created_by=user_id,
+            title=final_title, description=desc, assign_type="quiz",
+            knowledge_points=kps, due_date=due_date,
+            estimated_minutes=est_minutes,
+            question_ids=qids,
+            source_review_plan_id=plan_id,
+            purpose="remedial",
+            target_student_ids=valid_targets,
+        )
+    # 跨库边界说明：teaching.db 与 learning.db 无统一事务（非 2PC）；
+    # 若发布失败，仅在确认 learning.db 中无残留任务时才删除刚创建的草稿作业，
+    # 否则保留 draft 父记录（学生任务视图已屏蔽 draft 作业），便于安全重试恢复。
+    try:
+        pub_result = assignment_service.publish(user_id, assignment["id"])
+    except Exception:
+        try:
+            from services import learning_service
+            leftover = learning_service.count_teacher_tasks_for_assignment(assignment["id"])
+            if leftover == 0:
+                td.delete_assignment_draft(assignment["id"])
+            else:
+                logger.warning(
+                    f"补弱作业发布失败且 learning.db 仍存在 {leftover} 条关联任务，保留草稿便于重试恢复: "
+                    f"assignment={assignment['id']}"
+                )
+        except Exception as cleanup_err:
+            logger.warning(
+                f"补弱作业发布失败后检查/清理草稿失败（保留草稿防悬空）: id={assignment['id']} err={cleanup_err}"
+            )
+        raise
     updated_plan = td.mark_review_plan_published(plan_id, assignment["id"])
     td.audit(course["id"], user_id, "review_plan.publish", "review_plan", plan_id,
              {"assignment_id": assignment["id"], "question_count": len(qids)})

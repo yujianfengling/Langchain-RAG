@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Radio, Space, Tag, Typography, message } from 'antd';
 import {
   AimOutlined, BookOutlined, BulbOutlined, CheckCircleOutlined, ClockCircleOutlined,
@@ -22,6 +22,7 @@ export interface PracticeQuestion {
   type?: string;
   options?: any[];
   knowledge_point?: string;
+  knowledge_point_id?: string | null;
   node_id?: string | null;
   hints?: string[];
   scaffold_hints?: string[];
@@ -32,6 +33,17 @@ export interface PracticeQuestion {
   /** review 视图/历史单列的最新作答摘要（脱敏，无标准答案） */
   latest_attempt?: any;
   attempt_count?: number;
+}
+
+/** 严格按同一知识点匹配下一题：优先比较 knowledge_point_id，仅当双方均无 ID 时按精确名称匹配。 */
+function sameKnowledgePoint(a: PracticeQuestion, b: PracticeQuestion): boolean {
+  const aId = a.knowledge_point_id ? String(a.knowledge_point_id).trim() : '';
+  const bId = b.knowledge_point_id ? String(b.knowledge_point_id).trim() : '';
+  if (aId && bId) return aId === bId;
+  if (aId || bId) return false;
+  const aName = a.knowledge_point ? String(a.knowledge_point).trim() : '';
+  const bName = b.knowledge_point ? String(b.knowledge_point).trim() : '';
+  return Boolean(aName && bName && aName === bName);
 }
 
 /** 后端可能以 0/1 数值返回 is_correct：统一成 boolean|null，避免 `is_correct && ...` 把 0 渲染成文字「0」。 */
@@ -99,6 +111,24 @@ const PracticeCard: React.FC<{
   // 成功后才轮换，并立即用 result 禁用该题输入与提交按钮。
   const tokensRef = useRef<Record<string, string>>({});
   const submittingRef = useRef<Record<string, boolean>>({});
+  const questionSignature = questions.map((q) => q.id).join('|');
+  const prevResetKeyRef = useRef<string>(`${subjectId}::${questionSignature}`);
+
+  useEffect(() => {
+    const nextKey = `${subjectId}::${questionSignature}`;
+    if (prevResetKeyRef.current === nextKey) return;
+    prevResetKeyRef.current = nextKey;
+    setAnswers({});
+    setResults({});
+    setHintStep({});
+    setRevealedMap({});
+    setTaggedCause({});
+    setBusy({});
+    setTaggingId(null);
+    setRevealingId(null);
+    submittingRef.current = {};
+  }, [subjectId, questionSignature]);
+
   const tokenKeyOf = (questionId: string) => `${subjectId}:${questionId}`;
   const tokenFor = (questionId: string): string => {
     const key = tokenKeyOf(questionId);
@@ -192,11 +222,19 @@ const PracticeCard: React.FC<{
   };
 
   const findNextUnansweredId = (currentId: string): string | null => {
+    const current = questions.find((item) => item.id === currentId);
+    if (!current) return null;
     const idx = questions.findIndex((item) => item.id === currentId);
     const ordered = idx >= 0
       ? [...questions.slice(idx + 1), ...questions.slice(0, idx)]
       : questions;
-    const hit = ordered.find((item) => item.id !== currentId && !results[item.id] && (reviewMode || !item.attempt));
+    const hit = ordered.find(
+      (item) =>
+        item.id !== currentId
+        && sameKnowledgePoint(current, item)
+        && !results[item.id]
+        && (reviewMode || !item.attempt),
+    );
     return hit ? hit.id : null;
   };
 

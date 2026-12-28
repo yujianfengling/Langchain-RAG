@@ -76,9 +76,64 @@ def _status_label_for_kp(valid_count: int, score_sum: float, full_sum: float,
     return "正常"
 
 
+def _load_assignment_target_raw_map(assignment_ids: List[str]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """直读 teaching.db 中作业原始 target_student_ids_json 与状态（避免损坏 JSON 被提前折叠为 None）。"""
+    clean = list({str(a).strip() for a in (assignment_ids or []) if str(a or "").strip()})
+    if not clean:
+        return {}
+    try:
+        conn = td._get_db()
+        try:
+            marks = ",".join("?" for _ in clean)
+            rows = conn.execute(
+                f"SELECT id, status, target_student_ids_json FROM assignments WHERE id IN ({marks})",
+                clean,
+            ).fetchall()
+            return {
+                str(r["id"]): {
+                    "status": r["status"],
+                    "raw_target_json": r["target_student_ids_json"],
+                }
+                for r in rows
+            }
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"读取作业原始定向名单失败（fail-closed）: {e}")
+        return None
+
+
+def _resolve_assignment_scope(
+    assignment: Dict[str, Any],
+    raw_map: Optional[Dict[str, Dict[str, Any]]],
+) -> tuple[Optional[List[str]], bool]:
+    """严格区分整班（NULL）、合法定向（非空字符串列表）、异常名单（fail-closed）；委派至单一权威解析模块。"""
+    from services.assignment_scope import parse_target_scope_raw
+    if raw_map is None:
+        return [], True
+    aid = str(assignment.get("id") or "")
+    raw_info = raw_map.get(aid)
+    if raw_info is not None:
+        return parse_target_scope_raw(
+            raw_info["raw_target_json"],
+            has_raw=True,
+            parsed_fallback=assignment.get("target_student_ids"),
+        )
+    return parse_target_scope_raw(
+        None,
+        has_raw=False,
+        parsed_fallback=assignment.get("target_student_ids"),
+    )
+
+
+def _targets_student(targets: Optional[List[str]], user_id: str) -> bool:
+    from services.assignment_scope import is_student_in_scope
+    return is_student_in_scope(targets, user_id)
+
+
 def _assignment_scope_context(class_id: str, student_ids: List[str],
                               assignment_id: str) -> Dict[str, Any]:
-    """严格按 source_task_id 归属获取单次作业的题目与任务映射。"""
+    """严格按 source_task_id 归属获取单次作业的题目与任务映射（含已归档任务，防并发丢失有效成绩）。"""
     from services import learning_service
     assignment = td.get_assignment(assignment_id)
     if not assignment:
@@ -86,19 +141,20 @@ def _assignment_scope_context(class_id: str, student_ids: List[str],
     if assignment["class_id"] != class_id:
         raise TeachingError("该作业不属于当前班级", "forbidden")
     qids = list(assignment.get("question_ids") or [])
-    target_ids = assignment.get("target_student_ids")
-    scoped_students = (
-        [uid for uid in student_ids if uid in set(target_ids)]
-        if target_ids else list(student_ids)
-    )
-    tasks_multi = learning_service.find_teacher_tasks_multi(scoped_students, [assignment_id]) \
-        if scoped_students else {}
+    raw_map = _load_assignment_target_raw_map([assignment_id])
+    target_ids, is_targeted = _resolve_assignment_scope(assignment, raw_map)
+    scoped_students = [uid for uid in student_ids if _targets_student(target_ids, uid)]
+    tasks_multi = learning_service.find_teacher_tasks_multi(
+        scoped_students, [assignment_id], include_archived=True
+    ) if scoped_students else {}
     task_ids = [t["id"] for ts in tasks_multi.values() for t in ts]
     return {
         "assignment": assignment,
         "question_ids": qids,
         "task_ids": task_ids,
         "scoped_student_ids": scoped_students,
+        "target_student_ids": target_ids,
+        "targeted": is_targeted,
     }
 
 
@@ -322,7 +378,10 @@ def _class_assignment_list_and_trends(class_id: str, student_ids: List[str],
     """返回该班已发布/已关闭作业清单 + 历次作业得分率趋势（严格按任务归属）。"""
     assigns = [a for a in td.list_assignments(class_id=class_id)
                if a.get("status") in ("published", "closed")]
-    qmap = td.assignment_questions_map([a["id"] for a in assigns]) if assigns else {}
+    assign_ids = [a["id"] for a in assigns]
+    qmap = td.assignment_questions_map(assign_ids) if assigns else {}
+    raw_map = _load_assignment_target_raw_map(assign_ids) if assigns else {}
+    scopes = {a["id"]: _resolve_assignment_scope(a, raw_map) for a in assigns}
     assignment_list = [
         {
             "id": a["id"],
@@ -333,6 +392,8 @@ def _class_assignment_list_and_trends(class_id: str, student_ids: List[str],
             "published_at": a.get("published_at"),
             "question_count": len(qmap.get(a["id"], [])),
             "knowledge_points": a.get("knowledge_points") or [],
+            "target_student_ids": scopes[a["id"]][0],
+            "targeted": scopes[a["id"]][1],
         }
         for a in assigns
     ]
@@ -342,17 +403,19 @@ def _class_assignment_list_and_trends(class_id: str, student_ids: List[str],
         if trend_assigns:
             from services import learning_service
             tmap_all = learning_service.find_teacher_tasks_multi(
-                student_ids, [a["id"] for a in trend_assigns])
+                student_ids, [a["id"] for a in trend_assigns], include_archived=True)
             for a in trend_assigns:  # 从旧到新，最多最近 12 次
                 qids = qmap.get(a["id"], [])
                 aid = a["id"]
-                tids = [t["id"] for uid in student_ids for t in tmap_all.get((uid, aid), [])]
+                targets, _is_targeted = scopes[aid]
+                scoped_ids = [uid for uid in student_ids if _targets_student(targets, uid)]
+                tids = [t["id"] for uid in scoped_ids for t in tmap_all.get((uid, aid), [])]
                 raw = _load_attempt_rows(
-                    student_ids, subject_id,
+                    scoped_ids, subject_id,
                     assignment_scope={"assignment": a, "question_ids": qids, "task_ids": tids})
                 enriched = _enrich_attempts(raw)
                 latest_any = _latest_attempts_per_question(enriched)
-                ss = _score_summary_and_bands(student_ids, latest_any, expected_qids=qids)["score_summary"]
+                ss = _score_summary_and_bands(scoped_ids, latest_any, expected_qids=qids)["score_summary"]
                 trends.append({
                     "assignment_id": aid,
                     "title": a["title"],
@@ -409,7 +472,8 @@ def class_overview(user_id: str, class_id: str, days: int = 30,
             "due_date": a.get("due_date"), "published_at": a.get("published_at"),
             "question_count": len(assignment_scope["question_ids"]),
             "knowledge_points": a.get("knowledge_points") or [],
-            "target_student_ids": a.get("target_student_ids"),
+            "target_student_ids": assignment_scope["target_student_ids"],
+            "targeted": assignment_scope["targeted"],
         }
 
     assignment_list, assignment_trends = _class_assignment_list_and_trends(
@@ -548,22 +612,41 @@ def _task_completion(student_ids: List[str], subject_id: str,
                      rng: Dict[str, str], *,
                      class_id: Optional[str] = None,
                      assignment_id: Optional[str] = None) -> tuple:
-    """严格按当前班级已发布/已关闭作业物化的任务计算完成率，不混入跨班或私人学习计划任务。"""
+    """严格按当前班级已发布/已关闭作业物化的任务计算完成率（与 publish_stats 同口径）。
+
+    去重与完成口径：
+    - 分母按去重后的 (student_id, assignment_id) 计数，绝不按任务物理行数重复计数；
+    - 仅纳入符合目标名单（fail-closed）且状态为 published/closed 的作业；
+    - 存在活跃任务（archived_at IS NULL）时，仅以活跃任务判定 `all(status == 'COMPLETED')`
+      （与 assignment_service._publish_stats_batch 完全一致）；
+    - 无活跃任务但存在被真实 quiz_attempts 引用的已归档任务时，仍计为 1 个 (student_id, assignment_id)
+      并以这些被引用已归档任务判定完成状态；无引用的已归档任务一律忽略。
+    """
     if not student_ids:
         return 0, 0
     if assignment_id:
-        scoped_aids = [assignment_id]
+        a = td.get_assignment(assignment_id)
+        if not a or a.get("status") not in ("published", "closed"):
+            return 0, 0
+        scoped_assigns = [a]
     elif class_id:
-        scoped_aids = [
-            a["id"] for a in td.list_assignments(class_id=class_id)
+        scoped_assigns = [
+            a for a in td.list_assignments(class_id=class_id)
             if a.get("status") in ("published", "closed")
         ]
     else:
-        scoped_aids = []
-    if not scoped_aids:
+        scoped_assigns = []
+    if not scoped_assigns:
         return 0, 0
 
-    from services import learning_service
+    scoped_aids = [a["id"] for a in scoped_assigns]
+    raw_map = _load_assignment_target_raw_map(scoped_aids)
+    targets_by_aid = {
+        a["id"]: _resolve_assignment_scope(a, raw_map)[0]
+        for a in scoped_assigns
+    }
+
+    from services import learning_data, learning_service
     td._ensure_business_columns()
     conn = learning_service._get_db()
     try:
@@ -571,24 +654,81 @@ def _task_completion(student_ids: List[str], subject_id: str,
         amarks = ",".join("?" for _ in scoped_aids)
         if assignment_id:
             rows = conn.execute(
-                f"""SELECT status, COUNT(*) AS c FROM learning_tasks
-                    WHERE user_id IN ({umarks}) AND subject_id=?
-                      AND assignment_id IN ({amarks})
-                    GROUP BY status""",
+                f"""SELECT id, user_id, assignment_id, status, archived_at
+                    FROM learning_tasks
+                    WHERE source='teacher_assignment'
+                      AND user_id IN ({umarks}) AND subject_id=?
+                      AND assignment_id IN ({amarks})""",
                 [*student_ids, subject_id, *scoped_aids]).fetchall()
         else:
             rows = conn.execute(
-                f"""SELECT status, COUNT(*) AS c FROM learning_tasks
-                    WHERE user_id IN ({umarks}) AND subject_id=?
+                f"""SELECT id, user_id, assignment_id, status, archived_at
+                    FROM learning_tasks
+                    WHERE source='teacher_assignment'
+                      AND user_id IN ({umarks}) AND subject_id=?
                       AND assignment_id IN ({amarks})
-                      AND COALESCE(planned_date, substr(created_at,1,10)) BETWEEN ? AND ?
-                    GROUP BY status""",
-                [*student_ids, subject_id, *scoped_aids, rng["start"], rng["end"]]).fetchall()
-        total = sum(r["c"] for r in rows)
-        completed = sum(r["c"] for r in rows if r["status"] == "COMPLETED")
-        return completed, total
+                      AND (
+                          COALESCE(planned_date, substr(created_at,1,10)) BETWEEN ? AND ?
+                          OR (planned_date > ? AND COALESCE(substr(created_at,1,10), '') <= ?)
+                      )""",
+                [*student_ids, subject_id, *scoped_aids,
+                 rng["start"], rng["end"], rng["end"], rng["end"]]).fetchall()
     finally:
         conn.close()
+
+    grouped: Dict[tuple, Dict[str, List[Dict[str, Any]]]] = {}
+    for r in rows:
+        uid = str(r["user_id"])
+        aid = str(r["assignment_id"])
+        if not _targets_student(targets_by_aid.get(aid), uid):
+            continue
+        slot = grouped.setdefault((uid, aid), {"active": [], "archived": []})
+        item = {"id": str(r["id"]), "status": r["status"]}
+        if r["archived_at"]:
+            slot["archived"].append(item)
+        else:
+            slot["active"].append(item)
+
+    candidate_archived_ids = [
+        t["id"]
+        for slot in grouped.values()
+        if not slot["active"]
+        for t in slot["archived"]
+    ]
+    referenced_archived_ids: set = set()
+    if candidate_archived_ids:
+        loop_conn = None
+        try:
+            loop_conn = learning_data._get_db()
+            if loop_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiz_attempts'"
+            ).fetchone():
+                cmarks = ",".join("?" for _ in candidate_archived_ids)
+                ref_rows = loop_conn.execute(
+                    f"SELECT DISTINCT source_task_id FROM quiz_attempts WHERE source_task_id IN ({cmarks})",
+                    candidate_archived_ids,
+                ).fetchall()
+                referenced_archived_ids = {str(x[0]) for x in ref_rows if x[0]}
+        except Exception as e:
+            logger.warning(f"核查已归档任务作答引用失败（忽略无确认引用归档行）: {e}")
+        finally:
+            if loop_conn is not None:
+                loop_conn.close()
+
+    completed = 0
+    total = 0
+    for slot in grouped.values():
+        if slot["active"]:
+            total += 1
+            if all(t["status"] == "COMPLETED" for t in slot["active"]):
+                completed += 1
+        else:
+            ref_arch = [t for t in slot["archived"] if t["id"] in referenced_archived_ids]
+            if ref_arch:
+                total += 1
+                if all(t["status"] == "COMPLETED" for t in ref_arch):
+                    completed += 1
+    return completed, total
 
 
 def _latest_attempts_per_question(graded: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1238,8 +1378,12 @@ def question_wrong_students(user_id: str, class_id: str, question_id: str,
         _assignment_scope_context(class_id, student_ids, assignment_id)
         if assignment_id else None
     )
+    effective_student_ids = (
+        assignment_scope["scoped_student_ids"]
+        if assignment_scope is not None else student_ids
+    )
     rows = _enrich_attempts(_load_attempt_rows(
-        student_ids, subject_id, rng=rng, assignment_scope=assignment_scope))
+        effective_student_ids, subject_id, rng=rng, assignment_scope=assignment_scope))
     latest = _latest_attempts_per_question([r for r in rows if r["question_id"] == question_id])
     by_user = {r["user_id"]: r for r in latest}
     q = quiz_service.get_question_admin(question_id) or {}
@@ -1247,7 +1391,7 @@ def question_wrong_students(user_id: str, class_id: str, question_id: str,
         raise TeachingError("该题目不属于当前课程", "forbidden")
 
     items: List[Dict[str, Any]] = []
-    for uid in student_ids:
+    for uid in effective_student_ids:
         r = by_user.get(uid)
         try:
             u = auth_service.get_user(uid) or {}
@@ -1320,10 +1464,15 @@ def compare_classes(user_id: str, course_id: str, class_a_id: str, class_b_id: s
             _assignment_scope_context(cid, sids, assignment_id)
             if assignment_id else None
         )
-        raw = _enrich_attempts(_load_attempt_rows(sids, subject_id, rng=rng, assignment_scope=a_scope))
+        effective_student_ids = (
+            a_scope["scoped_student_ids"]
+            if a_scope is not None else sids
+        )
+        raw = _enrich_attempts(_load_attempt_rows(
+            effective_student_ids, subject_id, rng=rng, assignment_scope=a_scope))
         counted = [r for r in raw if r.get("grade_status") in ("graded", "ai_graded", "self_evaluated", "teacher_regraded")
                    and r.get("is_correct") is not None]
-        return _latest_attempts_per_question(counted), len(sids)
+        return _latest_attempts_per_question(counted), len(effective_student_ids)
 
     lat_a, size_a = _class_latest(class_a_id)
     lat_b, size_b = _class_latest(class_b_id)
@@ -1544,23 +1693,32 @@ def student_profile_detail(user_id: str, class_id: str, student_id: str,
                if a.get("status") in ("published", "closed")]
     history: List[Dict[str, Any]] = []
     qmap = td.assignment_questions_map([a["id"] for a in assigns]) if assigns else {}
-    valid_assigns = [a for a in assigns if qmap.get(a["id"])]
+    raw_map = _load_assignment_target_raw_map([a["id"] for a in assigns]) if assigns else {}
+    hist_scopes = {a["id"]: _resolve_assignment_scope(a, raw_map) for a in assigns}
+    valid_assigns = [
+        a for a in assigns
+        if qmap.get(a["id"]) and _targets_student(hist_scopes[a["id"]][0], student_id)
+    ]
     tmap_batch = (
-        learning_service.find_teacher_tasks_multi(class_members, [a["id"] for a in valid_assigns])
+        learning_service.find_teacher_tasks_multi(
+            class_members, [a["id"] for a in valid_assigns], include_archived=True
+        )
         if (valid_assigns and class_members) else {}
     )
     for a in valid_assigns:
         qids = qmap.get(a["id"], [])
         aid = a["id"]
-        all_tids = [t["id"] for uid in class_members for t in tmap_batch.get((uid, aid), [])]
+        targets, _is_targeted = hist_scopes[aid]
+        scoped_members = [uid for uid in class_members if _targets_student(targets, uid)]
+        all_tids = [t["id"] for uid in scoped_members for t in tmap_batch.get((uid, aid), [])]
         arows = _enrich_attempts(_load_attempt_rows(
-            class_members, subject_id,
+            scoped_members, subject_id,
             assignment_scope={"assignment": a, "question_ids": qids, "task_ids": all_tids}))
         lat_cls = _latest_attempts_per_question(
             [r for r in arows if r.get("grade_status") in counted_statuses and r.get("is_correct") is not None])
         lat_stu = _latest_attempts_per_question([r for r in arows if r["user_id"] == student_id])
         stu_pack = _score_summary_and_bands([student_id], lat_stu, expected_qids=qids)["score_summary"]
-        cls_pack = _score_summary_and_bands(class_members, lat_cls, expected_qids=qids)["score_summary"]
+        cls_pack = _score_summary_and_bands(scoped_members, lat_cls, expected_qids=qids)["score_summary"]
         history.append({
             "assignment_id": a["id"],
             "title": a["title"],

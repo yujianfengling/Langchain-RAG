@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Empty, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select,
   Space, Table, Tag, Tooltip, Typography, message,
@@ -143,9 +143,28 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
     }
   }, [courseId]);
 
+  useEffect(() => {
+    setSearchInput(initialSearch);
+    setSearch(initialSearch);
+  }, [initialSearch]);
+
+  useEffect(() => {
+    setQtype(initialType);
+  }, [initialType]);
+
+  useEffect(() => {
+    setPage(Math.max(1, initialPage));
+  }, [initialPage]);
+
   useEffect(() => { void loadList(search, qtype, page); }, [search, qtype, page, loadList]);
   useEffect(() => { void loadDocs(); }, [loadDocs]);
+
+  const firstFilterEffectRef = useRef(true);
   useEffect(() => {
+    if (firstFilterEffectRef.current) {
+      firstFilterEffectRef.current = false;
+      return;
+    }
     onFilterChange?.({
       qSearch: search || undefined,
       qType: qtype || undefined,

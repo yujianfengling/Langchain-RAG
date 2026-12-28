@@ -116,6 +116,7 @@ export const MATCH_STATUS_LABEL: Record<string, string> = {
   alias: '别名匹配',
   contained: '包含匹配（候选，待确认）',
   ambiguous: '存在歧义',
+  stale_mapping: '原绑定节点已失效',
   unmatched: '未匹配',
 };
 

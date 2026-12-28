@@ -59,7 +59,12 @@ class PaperExportRequest(PaperRequest):
 
 
 def _quiz_error(e: QuizServiceError):
-    status = {"not_found": 404, "forbidden": 403, "invalid_request": 400}.get(e.error_type, 500)
+    status = {
+        "not_found": 404,
+        "forbidden": 403,
+        "invalid_request": 400,
+        "database_error": 500,
+    }.get(e.error_type, 500)
     return JSONResponse(
         status_code=status,
         content={"success": False, "data": None,
@@ -167,21 +172,26 @@ async def preview_paper(request: PaperRequest,
     data = await run_in_threadpool(
         paper_builder.build_preview,
         request.subject_id, request.knowledge_points, request.count,
-        request.types, request.duration_min)
+        request.types, request.duration_min, viewer_user_id=user_id)
     return SuccessResponse(data=data, message="组卷预览成功")
 
 
 @router.post("/quiz/paper/export")
 async def export_paper(request: PaperExportRequest,
                        user_id: str = Depends(require_current_user)):
-    """导出 Word 试卷 + 参考答案（仅教师可见答案；预览接口仍然不下发答案）。"""
+    """导出 Word 试卷 + 参考答案（仅教师/管理员/个人学科创建者可见答案；预览接口不下发答案）。"""
     await require_subject_read(request.subject_id, user_id)
     from services import paper_builder
     try:
         data = await run_in_threadpool(
             paper_builder.export_docx,
             request.subject_id, request.knowledge_points, request.count,
-            request.types, request.duration_min, request.title)
+            request.types, request.duration_min, request.title,
+            viewer_user_id=user_id)
+    except PermissionError as e:
+        return JSONResponse(status_code=403, content={
+            "success": False, "data": None, "message": str(e),
+            "error_type": "forbidden"})
     except ValueError as e:
         return JSONResponse(status_code=400, content={
             "success": False, "data": None, "message": str(e),

@@ -271,6 +271,19 @@ def build_document_page_index(
     # 否则 fitz 会先把 .pptx 当 PDF 打开而直接失败）
     converted_pdf: Optional[Path] = None
     if pdf_path.suffix.lower() in (".pptx", ".ppt"):
+        if pdf_path.suffix.lower() == ".pptx":
+            import zipfile
+            try:
+                with zipfile.ZipFile(pdf_path, "r") as zf:
+                    names = set(zf.namelist())
+                if "[Content_Types].xml" not in names or "ppt/presentation.xml" not in names:
+                    raise ValueError("不是有效的 PPTX 文件（缺少 OOXML 幻灯片结构）")
+            except (zipfile.BadZipFile, OSError, ValueError) as e:
+                logger.warning(f"页面索引：PPTX 文件校验失败 {file_name}: {e}")
+                _clear_progress(subject_id, doc_id)
+                return {"ok": False, "file_name": file_name, "doc_id": doc_id,
+                        "error": f"PPTX 文件无效或已损坏: {str(e)[:140]}",
+                        "total_pages": 0, "indexed": 0}
         try:
             from services.office_converter import convert
             converted = convert(str(pdf_path), ".pdf")
@@ -730,7 +743,7 @@ def list_document_pages(subject_id: str, doc_id: str) -> Dict[str, Any]:
     try:
         doc_id = resolve_doc_id(subject_id, doc_id)
         rows = conn.execute(
-            """SELECT page_no, file_name, width, height FROM pages
+            """SELECT page_no, file_name, width, height, image_path, text FROM pages
                WHERE subject_id=? AND doc_id=? ORDER BY page_no""",
             (subject_id, doc_id)).fetchall()
     finally:
@@ -745,6 +758,8 @@ def list_document_pages(subject_id: str, doc_id: str) -> Dict[str, Any]:
                 "width": row["width"],
                 "height": row["height"],
                 "page_image_url": page_image_url(subject_id, doc_id, row["page_no"]),
+                "snippet": str(row["text"] or "").strip()[:200],
+                "has_image": bool(row["image_path"]),
             }
             for row in rows
         ],
@@ -752,7 +767,7 @@ def list_document_pages(subject_id: str, doc_id: str) -> Dict[str, Any]:
 
 
 def list_page_texts(subject_id: str, doc_id: str) -> List[Dict[str, Any]]:
-    """按页取出已建好的页面文本（0 基页码），供章节大纲解析复用。
+    """按页取出已建好的页面文本（1 基页码），供章节大纲解析复用。
 
     2026-10-30：学习路线要"展示真实覆盖"，就得先知道这份资料到底有哪些章。
     页面索引里已经有逐页文本（含扫描件 OCR 结果），直接读它比重开一次

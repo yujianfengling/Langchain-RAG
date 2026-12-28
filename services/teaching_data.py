@@ -1131,22 +1131,28 @@ def update_lesson_plan_meta(plan_id: str, *, title: Optional[str] = None,
 
 # ==================== 作业 / 练习 ====================
 
-def _parse_target_student_ids(raw: Any) -> Optional[List[str]]:
-    vals = _json_load(raw, None) if isinstance(raw, str) else raw
-    if not isinstance(vals, list):
-        return None
-    cleaned = list(dict.fromkeys(str(x).strip() for x in vals if str(x or "").strip()))
-    return cleaned or None
+def _parse_target_student_ids(raw: Any, *, strict: bool = False) -> Optional[List[str]]:
+    """统一委派至 services.assignment_scope：
+    - strict=True（写入校验）：合法 None 返回 None；非法格式/空数组/非字符串或空白成员抛 TeachingError。
+    - strict=False（DB 读取）：仅 SQL None 返回 None（整班）；一切异常值 fail-closed 返回 []。
+    """
+    from services.assignment_scope import (
+        parse_target_scope_raw,
+        validate_target_student_ids_input,
+    )
+    if strict:
+        try:
+            return validate_target_student_ids_input(raw)
+        except ValueError as e:
+            raise TeachingError(str(e), "invalid_request")
+    targets, _is_targeted = parse_target_scope_raw(raw, has_raw=True)
+    return targets
 
 
 def assignment_targets_student(assignment: Optional[Dict[str, Any]], user_id: str) -> bool:
-    """判断作业是否面向该学生：target_student_ids 为空表示整班派发，非空表示分层定向派发。"""
-    if not assignment:
-        return False
-    targets = assignment.get("target_student_ids")
-    if targets is None and "target_student_ids_json" in assignment:
-        targets = _parse_target_student_ids(assignment.get("target_student_ids_json"))
-    return (not targets) or (str(user_id) in set(targets))
+    """判断作业是否面向该学生：统一委派至 services.assignment_scope（严格 fail-closed）。"""
+    from services.assignment_scope import assignment_targets_student as _targets
+    return _targets(assignment, user_id)
 
 
 def create_assignment(course_id: str, class_id: str, subject_id: str, created_by: str, *,
@@ -1166,7 +1172,7 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
         raise TeachingError("作业类型只能是 quiz / task", "invalid_request")
     if purpose not in ("regular", "remedial", "pretest"):
         purpose = "regular"
-    clean_targets = _parse_target_student_ids(target_student_ids)
+    clean_targets = _parse_target_student_ids(target_student_ids, strict=True)
     aid = new_id("asg")
     now = _now()
     conn = _get_db()
@@ -1181,7 +1187,7 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
             (aid, course_id, class_id, subject_id, title, description, assign_type,
              _dumps(knowledge_points or []), due_date, int(estimated_minutes or 30),
              source_review_plan_id, purpose,
-             _dumps(clean_targets) if clean_targets else None,
+             _dumps(clean_targets) if clean_targets is not None else None,
              created_by, now, now))
         for seq, qid in enumerate(question_ids or []):
             conn.execute(
@@ -1192,6 +1198,116 @@ def create_assignment(course_id: str, class_id: str, subject_id: str, created_by
     finally:
         conn.close()
     return get_assignment(aid) or {}
+
+
+_ALLOWED_ASSIGNMENT_UPDATE_FIELDS = {
+    "title",
+    "description",
+    "due_date",
+    "knowledge_points_json",
+    "estimated_minutes",
+    "target_student_ids_json",
+}
+
+
+def update_assignment_atomic(assignment_id: str, *,
+                             fields: Optional[Dict[str, Any]] = None,
+                             question_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """单事务原子更新草稿作业字段与题目列表，任一步失败整体回滚。"""
+    update_fields = dict(fields or {})
+    unknown = set(update_fields.keys()) - _ALLOWED_ASSIGNMENT_UPDATE_FIELDS
+    if unknown:
+        raise TeachingError(f"不允许更新的作业字段：{sorted(unknown)}", "invalid_request")
+    conn = _get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT status FROM assignments WHERE id=?",
+                           (assignment_id,)).fetchone()
+        if not row:
+            raise TeachingError("作业不存在", "not_found")
+        if row["status"] != "draft":
+            raise TeachingError("已发布的作业不能修改（如需变更请新建一次作业，"
+                                "避免学生的截止时间被静默改动）", "invalid_request")
+        if question_ids is not None:
+            conn.execute("DELETE FROM assignment_questions WHERE assignment_id=?", (assignment_id,))
+            for seq, qid in enumerate(question_ids):
+                conn.execute(
+                    """INSERT OR IGNORE INTO assignment_questions (id, assignment_id, question_id, seq)
+                       VALUES (?,?,?,?)""",
+                    (new_id("asq"), assignment_id, qid, seq))
+        if update_fields or question_ids is not None:
+            sets = [f"{col}=?" for col in update_fields]
+            params: List[Any] = list(update_fields.values())
+            sets.append("updated_at=?")
+            params.append(_now())
+            params.append(assignment_id)
+            conn.execute(f"UPDATE assignments SET {', '.join(sets)} WHERE id=?", params)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return get_assignment(assignment_id) or {}
+
+
+def delete_assignment_draft(assignment_id: str) -> bool:
+    """仅删除草稿态作业（含题目关联），用于跨库发布失败时的补偿清理。"""
+    if not assignment_id:
+        return False
+    conn = _get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT status FROM assignments WHERE id=?",
+                           (assignment_id,)).fetchone()
+        if not row or row["status"] != "draft":
+            conn.rollback()
+            return False
+        conn.execute("DELETE FROM assignment_questions WHERE assignment_id=?", (assignment_id,))
+        conn.execute("DELETE FROM assignments WHERE id=? AND status='draft'", (assignment_id,))
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def find_assignment_by_review_plan(plan_id: str) -> Optional[Dict[str, Any]]:
+    """按 source_review_plan_id 查找关联作业（优先返回已发布/已关闭作业，供跨库恢复幂等复用）。"""
+    if not plan_id:
+        return None
+    conn = _get_db()
+    try:
+        row = conn.execute(
+            """SELECT id FROM assignments
+               WHERE source_review_plan_id=?
+               ORDER BY CASE status WHEN 'published' THEN 0 WHEN 'closed' THEN 1 ELSE 2 END,
+                        created_at DESC
+               LIMIT 1""",
+            (plan_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return get_assignment(row["id"]) if row else None
+
+
+def get_assignment_statuses(assignment_ids: List[str]) -> Dict[str, str]:
+    """批量查询作业状态（供学生任务视图过滤指向 draft/已删除作业的异常任务）。"""
+    clean = [str(a).strip() for a in (assignment_ids or []) if str(a or "").strip()]
+    if not clean:
+        return {}
+    conn = _get_db()
+    try:
+        marks = ",".join("?" for _ in clean)
+        rows = conn.execute(
+            f"SELECT id, status FROM assignments WHERE id IN ({marks})",
+            clean,
+        ).fetchall()
+        return {r["id"]: r["status"] for r in rows}
+    finally:
+        conn.close()
 
 
 def set_assignment_questions(assignment_id: str, question_ids: List[str]) -> Dict[str, Any]:

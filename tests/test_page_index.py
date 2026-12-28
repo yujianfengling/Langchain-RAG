@@ -84,10 +84,13 @@ def test_build_search_and_image():
 def test_pptx_is_converted_before_indexing(monkeypatch, tmp_path):
     import fitz
 
+    from tests.import_samples import make_pptx
+
     subject = "pg_" + uuid.uuid4().hex[:10]
     subject_dir = Path(get_subjects_dir()) / subject
     subject_dir.mkdir(parents=True, exist_ok=True)
-    (subject_dir / "slides.pptx").write_bytes(b"fake-pptx")
+    # 复用已有真实 PPTX 样本生成器，满足生产 OOXML 完整性校验
+    make_pptx(str(subject_dir / "slides.pptx"), with_image=False)
 
     pdf_path = tmp_path / "slides.pdf"
     doc = fitz.open()
@@ -103,6 +106,27 @@ def test_pptx_is_converted_before_indexing(monkeypatch, tmp_path):
     assert out["pages"] == 1
     hits = page_index.search_pages(subject, "binary tree")
     assert hits and hits[0]["file_name"] == "slides.pptx"
+
+
+def test_corrupt_or_fake_pptx_rejected_before_conversion(monkeypatch):
+    import zipfile
+
+    subject = "pg_" + uuid.uuid4().hex[:10]
+    subject_dir = Path(get_subjects_dir()) / subject
+    subject_dir.mkdir(parents=True, exist_ok=True)
+    (subject_dir / "fake.pptx").write_bytes(b"fake-pptx")
+    with zipfile.ZipFile(subject_dir / "incomplete.pptx", "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+
+    called = []
+    monkeypatch.setattr("services.office_converter.convert",
+                        lambda src, target: called.append(src))
+    for fname in ("fake.pptx", "incomplete.pptx"):
+        res = page_index.build_document_page_index(subject, fname)
+        assert res["ok"] is False
+        assert res["indexed"] == 0
+        assert "PPTX" in (res.get("error") or "")
+    assert called == [], "伪造或结构不完整的 PPTX 不应进入转换器"
 
 
 def test_search_empty_and_unknown_subject():

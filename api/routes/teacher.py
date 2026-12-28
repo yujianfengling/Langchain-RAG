@@ -848,13 +848,17 @@ async def list_assignments(course_id: str, class_id: Optional[str] = Query(defau
 @router.put("/teacher/assignments/{assignment_id}")
 async def update_assignment(assignment_id: str, request: AssignmentUpdateRequest,
                             user_id: str = Depends(require_current_user)):
+    """更新草稿作业。target_student_ids 省略保留原目标；显式 null 改回整班；显式 [] 或全空白返回 400。"""
     from services import assignment_service
     try:
+        target_kwargs = {}
+        if "target_student_ids" in request.model_fields_set:
+            target_kwargs["target_student_ids"] = request.target_student_ids
         data = assignment_service.update_assignment(
             user_id, assignment_id, title=request.title, description=request.description,
             due_date=request.due_date, knowledge_points=request.knowledge_points,
             estimated_minutes=request.estimated_minutes, question_ids=request.question_ids,
-            target_student_ids=request.target_student_ids)
+            **target_kwargs)
         return SuccessResponse(data=data, message="作业已更新")
     except TeachingError as e:
         return _err(e)
@@ -1069,17 +1073,20 @@ async def bind_course_kp_mapping(course_id: str, request: KpMappingBindRequest,
     from services import teaching_data as td
     try:
         course = await run_in_threadpool(access.require_course_teacher, user_id, course_id)
+        trimmed_node_id = (request.graph_node_id or "").strip() or None
         data = await run_in_threadpool(
-            graph_bridge.set_explicit_kp_graph_mapping,
-            course["subject_id"],
-            request.kp_id,
-            request.graph_node_id,
+            lambda: graph_bridge.set_explicit_kp_graph_mapping(
+                course["subject_id"],
+                request.kp_id,
+                trimmed_node_id,
+                updated_by=user_id,
+            )
         )
         await run_in_threadpool(
             td.audit, course_id, user_id, "kp_mapping.bind", "knowledge_point",
-            request.kp_id, {"graph_node_id": request.graph_node_id},
+            request.kp_id, {"graph_node_id": trimmed_node_id},
         )
-        msg = "知识点已绑定到图谱节点" if request.graph_node_id else "已解除显式绑定"
+        msg = "知识点已绑定到图谱节点" if trimmed_node_id else "已解除显式绑定"
         return SuccessResponse(data=data, message=msg)
     except TeachingError as e:
         return _err(e)
@@ -1137,7 +1144,19 @@ async def publish_review_plan(plan_id: str, request: ReviewPlanPublishRequest,
                 target_student_ids=request.target_student_ids,
             )
         )
-        return SuccessResponse(data=data, message="补弱任务已发布给本班学生")
+        if data.get("already_published"):
+            msg = "该讲评方案此前已发布"
+        else:
+            pub_res = data.get("publish_result") or {}
+            failed_cnt = len(pub_res.get("failed") or [])
+            if pub_res.get("targeted"):
+                cnt = int(pub_res.get("student_count") or len((data.get("assignment") or {}).get("target_student_ids") or []))
+                msg = f"补弱任务已发布给 {cnt} 名目标学生"
+            else:
+                msg = "补弱任务已发布给本班学生"
+            if failed_cnt:
+                msg += f"（其中 {failed_cnt} 名学生任务创建失败）"
+        return SuccessResponse(data=data, message=msg)
     except TeachingError as e:
         return _err(e)
 

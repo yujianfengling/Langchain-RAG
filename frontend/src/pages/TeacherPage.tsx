@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert, Badge, Button, Card, Col, Form, Input, Modal, Row, Segmented, Select, Space,
@@ -110,13 +110,41 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     };
   }, []);
 
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+
+  const prevCourseIdRef = useRef<string | undefined>(courseId);
   useEffect(() => {
-    setSection(SECTION_MAP[rawSection] || 'classes');
+    if (prevCourseIdRef.current !== courseId) {
+      prevCourseIdRef.current = courseId;
+      setReviewKps(undefined);
+      setAssignDraft(null);
+      setPlanDraft(null);
+    }
+  }, [courseId]);
+
+  useEffect(() => {
+    const nextSection = SECTION_MAP[rawSection] || 'classes';
+    setSection(nextSection);
     if (rawSection === 'plans' || rawPrep === 'plans') setPrepTab('plans');
     else if (rawSection === 'bank' || rawPrep === 'bank') setPrepTab('bank');
     else if (rawSection === 'materials' || rawPrep === 'materials') setPrepTab('materials');
+    else if (nextSection === 'prep') setPrepTab('materials');
+
     if (rawSection === 'students' || rawView === 'students') setAnalyticsTab('students');
+    else if (nextSection === 'analytics') setAnalyticsTab('class');
   }, [rawSection, rawView, rawPrep]);
+
+  useEffect(() => {
+    if (rawCourseId && (courses.length === 0 || courses.some((c) => c.id === rawCourseId))) {
+      setCourseId(rawCourseId);
+    }
+    setFocusClassId(rawClassId);
+    setFocusAssignmentId(rawAssignmentId);
+    setFocusDays([7, 30, 90].includes(rawDays) ? rawDays : 30);
+  }, [rawCourseId, rawClassId, rawAssignmentId, rawDays, courses]);
 
   const loadCourses = useCallback(async () => {
     if (!isLoggedIn()) {
@@ -130,7 +158,14 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
       const res = await listTeacherCourses();
       const list = res?.data?.courses || [];
       setCourses(list);
-      setCourseId((prev) => (prev && list.some((c) => c.id === prev) ? prev : list[0]?.id));
+      const urlCourseId = typeof window !== 'undefined'
+        ? (new URLSearchParams(window.location.search).get('courseId') || undefined)
+        : undefined;
+      setCourseId((prev) => {
+        if (urlCourseId && list.some((c) => c.id === urlCourseId)) return urlCourseId;
+        if (prev && list.some((c) => c.id === prev)) return prev;
+        return list[0]?.id;
+      });
     } catch (e) {
       const f = describeTeacherError(e, '加载课程失败');
       if (isForbiddenError(e)) setCoursesForbidden(f.message);
@@ -142,16 +177,23 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
 
   useEffect(() => { void loadCourses(); }, [loadCourses, loggedIn]);
 
-  const updateUrlParams = useCallback((patch: Record<string, string | undefined>) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      Object.entries(patch).forEach(([k, v]) => {
-        if (v) next.set(k, v);
-        else next.delete(k);
-      });
-      return next.toString() === prev.toString() ? prev : next;
-    }, { replace: true });
-  }, [setSearchParams]);
+  // 基于实时 window.location.search 原子更新查询参数，并保持引用稳定，避免并发/子组件回写覆盖 section 等已有参数
+  const updateUrlParams = useCallback((
+    patch: Record<string, string | undefined>,
+    options?: { replace?: boolean },
+  ) => {
+    const rawCurrent = typeof window !== 'undefined'
+      ? window.location.search
+      : searchParamsRef.current.toString();
+    const current = new URLSearchParams(rawCurrent);
+    const next = new URLSearchParams(rawCurrent);
+    Object.entries(patch).forEach(([k, v]) => {
+      if (v) next.set(k, v);
+      else next.delete(k);
+    });
+    if (next.toString() === current.toString()) return;
+    setSearchParamsRef.current(next, { replace: options?.replace ?? true });
+  }, []);
 
   const handleAnalyticsContext = useCallback((ctx: { classId?: string; assignmentId?: string; days?: number }) => {
     setFocusClassId(ctx.classId);
@@ -161,7 +203,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
       classId: ctx.classId,
       assignmentId: ctx.assignmentId,
       days: ctx.days ? String(ctx.days) : undefined,
-    });
+    }, { replace: true });
   }, [updateUrlParams]);
 
   const switchSection = useCallback((next: SectionKey, extra?: { prep?: PrepSubTab; analytics?: AnalyticsSubTab }) => {
@@ -179,7 +221,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
     } else {
       patch.view = undefined;
     }
-    updateUrlParams(patch);
+    updateUrlParams(patch, { replace: false });
   }, [analyticsTab, prepTab, updateUrlParams]);
 
   const handleBankFilterChange = useCallback((f: { qSearch?: string; qType?: string; qPage?: number }) => {
@@ -187,7 +229,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
       qSearch: f.qSearch,
       qType: f.qType,
       qPage: f.qPage && f.qPage > 1 ? String(f.qPage) : undefined,
-    });
+    }, { replace: true });
   }, [updateUrlParams]);
 
   const handleCreateCourse = async (values: {
@@ -297,7 +339,10 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 setCourseId(v);
                 setFocusClassId(undefined);
                 setFocusAssignmentId(undefined);
-                updateUrlParams({ courseId: v, classId: undefined, assignmentId: undefined });
+                setReviewKps(undefined);
+                setAssignDraft(null);
+                setPlanDraft(null);
+                updateUrlParams({ courseId: v, classId: undefined, assignmentId: undefined }, { replace: false });
               }}
               loading={coursesLoading}
               options={courses.map((c) => ({
@@ -545,7 +590,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           onChange={(v) => {
                             const next = v as PrepSubTab;
                             setPrepTab(next);
-                            updateUrlParams({ section: 'prep', prep: next });
+                            updateUrlParams({ section: 'prep', prep: next }, { replace: false });
                           }}
                           options={[
                             {
@@ -589,6 +634,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           key={'materials-' + currentCourse.id}
                           courseId={currentCourse.id}
                           courseTitle={currentCourse.title}
+                          subjectId={currentCourse.subject_id}
                           onChanged={loadCourses}
                         />
                       ) : prepTab === 'plans' ? (
@@ -647,10 +693,10 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           onChange={(v) => {
                             const next = v as AnalyticsSubTab;
                             setAnalyticsTab(next);
-                            setSearchParams(
-                              next === 'students' ? { section: 'analytics', view: 'students' } : { section: 'analytics' },
-                              { replace: true },
-                            );
+                            updateUrlParams({
+                              section: 'analytics',
+                              view: next === 'students' ? 'students' : undefined,
+                            }, { replace: false });
                           }}
                           options={[
                             {
@@ -706,7 +752,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           }}
                         />
                       ) : (
-                        <StudentsPanel />
+                        <StudentsPanel key={'students-' + currentCourse.id} />
                       )}
                     </div>
                   ),
@@ -748,6 +794,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                   ),
                   children: (
                     <TutorAssistantPanel
+                      key={'assistant-' + currentCourse.id}
                       subjectId={currentCourse.subject_id}
                       courseId={currentCourse.id}
                       courseTitle={currentCourse.title}

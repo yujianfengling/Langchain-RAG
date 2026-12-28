@@ -47,6 +47,10 @@ async def student_tasks(subject_id: Optional[str] = None,
     任务视图：bucket ∈ today | todo | completed | overdue（不传返回四类聚合）
     """
     if bucket:
+        if bucket in learning_service.TASK_BUCKETS:
+            buckets = await run_in_threadpool(
+                learning_service.get_task_buckets, user_id, subject_id, 300)
+            return SuccessResponse(data=buckets[bucket], message="获取任务成功")
         data = await run_in_threadpool(
             learning_service.list_tasks, user_id, subject_id, bucket)
         return SuccessResponse(data=data, message="获取任务成功")

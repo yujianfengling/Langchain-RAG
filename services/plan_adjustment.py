@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS plan_constraints (
     deadline TEXT,
     daily_minutes INTEGER,
     teacher_deadline TEXT,
+    manual_teacher_deadline TEXT,
+    teacher_deadline_origin TEXT,
     auto_adjust INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, subject_id)
@@ -100,11 +102,16 @@ def _get_db() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(_CONSTRAINTS_DDL)
     conn.execute(_ADJUSTMENTS_DDL)
-    # 迁移：为旧库补 constraints_json（记录方案基于哪一版约束，确认时用于防旧方案）
+    # 迁移：为旧库补 constraints_json / manual_teacher_deadline
     try:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_adjustments)").fetchall()}
         if "constraints_json" not in cols:
             conn.execute("ALTER TABLE plan_adjustments ADD COLUMN constraints_json TEXT")
+        c_cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_constraints)").fetchall()}
+        if "manual_teacher_deadline" not in c_cols:
+            conn.execute("ALTER TABLE plan_constraints ADD COLUMN manual_teacher_deadline TEXT")
+        if "teacher_deadline_origin" not in c_cols:
+            conn.execute("ALTER TABLE plan_constraints ADD COLUMN teacher_deadline_origin TEXT")
     except sqlite3.Error:
         pass
     conn.commit()
@@ -156,15 +163,27 @@ def set_constraints(user_id: str, subject_id: str,
         if current.get("teacher_deadline") and teacher_deadline:
             if teacher_deadline > current["teacher_deadline"]:
                 raise PlanAdjustmentError("教师固定截止时间不能被推后", "invalid_request")
+        prev_manual = current.get("manual_teacher_deadline")
+        prev_origin = current.get("teacher_deadline_origin")
+        if teacher_deadline:
+            manual_t_deadline = (
+                min(prev_manual, teacher_deadline) if prev_manual else teacher_deadline
+            )
+            t_origin = "manual"
+        else:
+            manual_t_deadline = prev_manual
+            t_origin = prev_origin
         conn.execute(
             """INSERT INTO plan_constraints
                (user_id, subject_id, deadline, daily_minutes, teacher_deadline,
-                auto_adjust, updated_at)
-               VALUES (?,?,?,?,?,?,?)
+                manual_teacher_deadline, teacher_deadline_origin, auto_adjust, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)
                ON CONFLICT(user_id, subject_id) DO UPDATE SET
                  deadline=excluded.deadline,
                  daily_minutes=excluded.daily_minutes,
                  teacher_deadline=excluded.teacher_deadline,
+                 manual_teacher_deadline=excluded.manual_teacher_deadline,
+                 teacher_deadline_origin=excluded.teacher_deadline_origin,
                  auto_adjust=excluded.auto_adjust,
                  updated_at=excluded.updated_at""",
             (user_id, subject_id,
@@ -172,6 +191,8 @@ def set_constraints(user_id: str, subject_id: str,
              int(daily_minutes) if daily_minutes is not None
              else current.get("daily_minutes") or DEFAULT_DAILY_MINUTES,
              t_deadline,
+             manual_t_deadline,
+             t_origin,
              1 if (auto_adjust if auto_adjust is not None
                    else current.get("auto_adjust", 0)) else 0,
              _now()))
@@ -179,6 +200,217 @@ def set_constraints(user_id: str, subject_id: str,
         return get_constraints(user_id, subject_id)
     finally:
         conn.close()
+
+
+def _assignment_due_dates_for_legacy_match(user_id: str, subject_id: str) -> tuple[set, bool]:
+    """收集历史上可能向 (user_id, subject_id) 写入过 teacher_deadline 的已发布/已关闭作业截止日。
+
+    返回 (due_dates, ok)：若 teaching.db 读取异常返回 (set(), False)，调用方须保守保留不清空。
+    """
+    try:
+        from services import teaching_data as td
+        from services.assignment_scope import is_student_in_scope, parse_target_scope_raw
+        if not os.path.exists(td.DB_PATH):
+            return set(), True
+        tconn = td._get_db()
+        try:
+            tables = {
+                r[0] for r in tconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "assignments" not in tables or "class_members" not in tables:
+                return set(), True
+            class_rows = tconn.execute(
+                "SELECT DISTINCT class_id FROM class_members WHERE user_id=?",
+                (user_id,),
+            ).fetchall()
+            class_ids = [r[0] for r in class_rows if r[0]]
+            if not class_ids:
+                return set(), True
+            marks = ",".join("?" for _ in class_ids)
+            rows = tconn.execute(
+                f"""SELECT due_date, target_student_ids_json
+                    FROM assignments
+                    WHERE subject_id=?
+                      AND class_id IN ({marks})
+                      AND status IN ('published', 'closed')
+                      AND due_date IS NOT NULL""",
+                [subject_id, *class_ids],
+            ).fetchall()
+            dues = set()
+            for r in rows:
+                targets, _ = parse_target_scope_raw(r["target_student_ids_json"], has_raw=True)
+                if not is_student_in_scope(targets, user_id):
+                    continue
+                d = str(r["due_date"] or "").strip()
+                if not d:
+                    continue
+                try:
+                    date.fromisoformat(d)
+                except ValueError:
+                    continue
+                dues.add(d)
+            return dues, True
+        finally:
+            tconn.close()
+    except Exception as e:
+        logger.warning(
+            f"核查历史作业截止日期来源失败（保守保留 teacher_deadline）: "
+            f"user={user_id} subject={subject_id} err={e}"
+        )
+        return set(), False
+
+
+def _classify_legacy_constraint_row(current: Dict[str, Any], user_id: str, subject_id: str) -> Dict[str, Any]:
+    """对旧库（含部分迁移后 manual_teacher_deadline 为 NULL 且 origin 为 NULL）的 teacher_deadline 分类：
+
+    - 若 teacher_deadline 精确匹配该生所在班级该学科某个已发布/已关闭作业的 due_date：
+      判定为 'assignment_sync'（不写入 manual_teacher_deadline，作业关闭/完成后正常释放）；
+    - 否则（无匹配作业 / teaching.db 不存在 / 无法区分来源）：
+      采用保守兼容方案，回填 manual_teacher_deadline=teacher_deadline 并标记 'legacy_manual'，
+      绝不静默清空或放宽历史教师约束；
+    - 若读取 teaching.db 发生瞬时异常，保持 origin=None 且临时按保守下界保护，不固化也不清空。
+    """
+    legacy_td = current.get("teacher_deadline")
+    if not legacy_td or current.get("manual_teacher_deadline") or current.get("teacher_deadline_origin"):
+        return {"manual": current.get("manual_teacher_deadline"), "origin": current.get("teacher_deadline_origin"), "defer": False}
+    due_dates, ok = _assignment_due_dates_for_legacy_match(user_id, subject_id)
+    if not ok:
+        return {"manual": None, "origin": None, "defer": True, "floor": legacy_td}
+    if legacy_td in due_dates:
+        return {"manual": None, "origin": "assignment_sync", "defer": False}
+    return {"manual": legacy_td, "origin": "legacy_manual", "defer": False}
+
+
+def migrate_legacy_teacher_deadlines() -> Dict[str, int]:
+    """幂等批量迁移旧库 plan_constraints 中的存量 teacher_deadline 来源（供启动/运维/测试显式调用）。"""
+    stats = {"scanned": 0, "assignment_sync": 0, "legacy_manual": 0, "deferred": 0}
+    conn = _get_db()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM plan_constraints
+               WHERE teacher_deadline IS NOT NULL
+                 AND manual_teacher_deadline IS NULL
+                 AND teacher_deadline_origin IS NULL"""
+        ).fetchall()
+        for r in rows:
+            stats["scanned"] += 1
+            cur = dict(r)
+            info = _classify_legacy_constraint_row(cur, cur["user_id"], cur["subject_id"])
+            if info["defer"]:
+                stats["deferred"] += 1
+                continue
+            conn.execute(
+                """UPDATE plan_constraints
+                   SET manual_teacher_deadline=?, teacher_deadline_origin=?
+                   WHERE user_id=? AND subject_id=?
+                     AND manual_teacher_deadline IS NULL
+                     AND teacher_deadline_origin IS NULL""",
+                (info["manual"], info["origin"], cur["user_id"], cur["subject_id"]),
+            )
+            stats[info["origin"]] += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return stats
+
+
+def sync_teacher_deadline_from_assignments(user_id: str, subject_id: str) -> Dict[str, Any]:
+    """按学生当前仍有效的已发布未完成教师作业重算 teacher_deadline（内部同步专用）。
+
+    规则：
+    - 仅统计当前学生在班、状态为 published、定向范围包含该生、且尚未全部完成的作业截止日期；
+    - 取有效作业截止日期与手工/旧库保守兼容写入的 manual_teacher_deadline 中的最早者；
+    - 旧库（或仅完成加列但尚未回填来源的库）先一次性按精确来源匹配分类：
+      * 精确匹配历史已发布/已关闭作业 due_date → 标记 'assignment_sync'（可正常释放）；
+      * 无法匹配 → 保守回填 manual_teacher_deadline 并标记 'legacy_manual'（不静默清空/放松）；
+    - 不改动学生个人的 deadline / daily_minutes / auto_adjust；
+    - 无既有约束行且有效截止为空时，不插入空行（保持 configured=False）；
+    - 与学生调用 set_constraints 严格分离：发布较晚新作业或关闭/完成旧作业均可安全同步。
+    """
+    from services import learning_service, teaching_data as td
+
+    active_class_ids = td.active_class_ids_for_user(user_id)
+    published_asgs = (
+        td.list_assignments_for_classes(active_class_ids, status="published")
+        if active_class_ids else []
+    )
+    relevant = [
+        a for a in published_asgs
+        if a.get("subject_id") == subject_id
+        and a.get("due_date")
+        and td.assignment_targets_student(a, user_id)
+    ]
+    tasks_map = (
+        learning_service.find_teacher_tasks_map(user_id, [a["id"] for a in relevant])
+        if relevant else {}
+    )
+    active_dues: List[str] = []
+    for a in relevant:
+        raw_due = str(a.get("due_date") or "").strip()
+        if not raw_due:
+            continue
+        try:
+            date.fromisoformat(raw_due)
+        except ValueError:
+            logger.warning(f"忽略非法作业截止日期: assignment={a.get('id')} due={raw_due!r}")
+            continue
+        tasks = tasks_map.get(a["id"], [])
+        if tasks and all(t.get("status") == "COMPLETED" for t in tasks):
+            continue
+        active_dues.append(raw_due)
+
+    conn = _get_db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM plan_constraints WHERE user_id=? AND subject_id=?",
+            (user_id, subject_id),
+        ).fetchone()
+        current = dict(row) if row else {}
+        manual_t_deadline = current.get("manual_teacher_deadline")
+        origin = current.get("teacher_deadline_origin")
+        temp_floor = None
+        if current and current.get("teacher_deadline") and not manual_t_deadline and not origin:
+            cls_info = _classify_legacy_constraint_row(current, user_id, subject_id)
+            if cls_info["defer"]:
+                temp_floor = cls_info.get("floor")
+            else:
+                manual_t_deadline = cls_info["manual"]
+                origin = cls_info["origin"]
+
+        candidates = list(active_dues)
+        if manual_t_deadline:
+            candidates.append(manual_t_deadline)
+        if temp_floor:
+            candidates.append(temp_floor)
+        new_teacher_deadline = min(candidates) if candidates else None
+
+        if not current and new_teacher_deadline is None:
+            return get_constraints(user_id, subject_id)
+        if not current:
+            new_origin = "assignment_sync" if new_teacher_deadline else None
+            conn.execute(
+                """INSERT INTO plan_constraints
+                   (user_id, subject_id, deadline, daily_minutes, teacher_deadline,
+                    manual_teacher_deadline, teacher_deadline_origin, auto_adjust, updated_at)
+                   VALUES (?,?,NULL,?,?,NULL,?,0,?)""",
+                (user_id, subject_id, DEFAULT_DAILY_MINUTES, new_teacher_deadline, new_origin, _now()),
+            )
+        else:
+            if not origin and new_teacher_deadline and not temp_floor:
+                origin = "assignment_sync"
+            conn.execute(
+                """UPDATE plan_constraints
+                   SET teacher_deadline=?, manual_teacher_deadline=?,
+                       teacher_deadline_origin=?, updated_at=?
+                   WHERE user_id=? AND subject_id=?""",
+                (new_teacher_deadline, manual_t_deadline, origin, _now(), user_id, subject_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_constraints(user_id, subject_id)
 
 
 def get_constraints(user_id: str, subject_id: str) -> Dict[str, Any]:
@@ -194,6 +426,8 @@ def get_constraints(user_id: str, subject_id: str) -> Dict[str, Any]:
                 "daily_minutes": DEFAULT_DAILY_MINUTES, "teacher_deadline": None,
                 "auto_adjust": 0, "configured": False}
     data = dict(row)
+    data.pop("manual_teacher_deadline", None)
+    data.pop("teacher_deadline_origin", None)
     data["auto_adjust"] = bool(data.get("auto_adjust"))
     data["configured"] = True
     # 生效截止：教师固定截止优先（更严格者生效）
@@ -879,6 +1113,7 @@ __all__ = [
     "ADJ_UNDONE",
     "ADJ_REJECTED",
     "set_constraints",
+    "sync_teacher_deadline_from_assignments",
     "get_constraints",
     "analyze_plan_budget",
     "propose_schedule",

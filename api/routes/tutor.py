@@ -489,13 +489,27 @@ async def practice_answer(request: PracticeAnswerRequest,
                           user_id: str = Depends(require_current_user)):
     await require_subject_read(request.subject_id, user_id)
     from services import quiz_service
+    _status_map = {
+        "not_found": 404,
+        "forbidden": 403,
+        "invalid_request": 400,
+        "database_error": 500,
+    }
     try:
+        await run_in_threadpool(
+            quiz_service.check_question_access,
+            user_id,
+            request.question_id,
+            subject_id=request.subject_id,
+            action="answer",
+            require_not_deleted=True,
+        )
         result = await run_in_threadpool(
             quiz_service.submit_attempt, user_id, request.question_id, request.answer,
             request.client_token, request.subject_id, None, request.conversation_id,
             request.duration_sec, request.used_hint, request.student_steps)
     except quiz_service.QuizServiceError as e:
-        raise HTTPException(status_code=400, detail=e.message)
+        raise HTTPException(status_code=_status_map.get(e.error_type, 500), detail=e.message)
     node_update = None
     if request.node_id:
         node_update = _sync_node_from_attempt(user_id, request.subject_id,
@@ -512,12 +526,12 @@ async def practice_answer(request: PracticeAnswerRequest,
                     pname = str(p.get("knowledge_point") or "").strip()
                     if not pname or pname == "待确认":
                         continue
-                    lv = (p.get("latest_view") or {}).get("latest_mastery_level")
-                    if lv is None:
-                        lv = p.get("mastery_level")
-                    ev = (p.get("latest_view") or {}).get("latest_evidence_count") or p.get("evidence_count") or 0
-                    wr = (p.get("latest_view") or {}).get("latest_independent_wrong") or p.get("independent_wrong_count") or 0
-                    metrics[pname] = {"mastery_level": lv, "evidence_count": int(ev), "wrong_count": int(wr)}
+                    eff = mastery_service.effective_learning_metrics(p)
+                    metrics[pname] = {
+                        "mastery_level": eff["mastery_level"],
+                        "evidence_count": int(eff["evidence_count"]),
+                        "wrong_count": int(eff["wrong_count"]),
+                    }
                 diag = await run_in_threadpool(
                     graph_bridge.diagnose_prerequisites,
                     kp_label, metrics, subject_id=request.subject_id, mode="student"
@@ -544,23 +558,26 @@ def _sync_node_from_attempt(user_id: str, subject_id: str, node_id: str,
         kp = node.get("label")
         from services import mastery_service
         mastery = mastery_service.get_mastery(user_id, subject_id, kp) if kp else {}
-        latest = (mastery or {}).get("latest_view") or {}
-        level = latest.get("latest_mastery_level")
-        if level is None:
-            level = (mastery or {}).get("mastery_level")
-        correct = bool(attempt.get("is_correct"))
-        independent = not attempt.get("after_reveal") and not attempt.get("used_hint")
+        eff = mastery_service.effective_learning_metrics(mastery)
+        level = eff["mastery_level"]
         prev_status = knowledge_map.list_progress(user_id, subject_id).get(node_id, {}).get(
             "status", knowledge_map.STATUS_NEW)
         status = prev_status
-        if correct and independent and level is not None and level >= 0.9:
-            status = knowledge_map.STATUS_PASSED
-        elif not correct:
-            status = (knowledge_map.STATUS_REVIEW
-                      if prev_status == knowledge_map.STATUS_PASSED
-                      else knowledge_map.STATUS_PRACTICING)
-        elif prev_status == knowledge_map.STATUS_NEW:
-            status = knowledge_map.STATUS_PRACTICING
+        raw_correct = attempt.get("is_correct")
+        if raw_correct is not None and raw_correct != "":
+            correct = mastery_service._truthy_correct(raw_correct)
+            independent = (
+                attempt.get("attempt_kind") != "after_reveal"
+                and not bool(attempt.get("used_hint"))
+            )
+            if correct and independent and level is not None and level >= 0.9:
+                status = knowledge_map.STATUS_PASSED
+            elif not correct:
+                status = (knowledge_map.STATUS_REVIEW
+                          if prev_status == knowledge_map.STATUS_PASSED
+                          else knowledge_map.STATUS_PRACTICING)
+            elif prev_status == knowledge_map.STATUS_NEW:
+                status = knowledge_map.STATUS_PRACTICING
         if status != prev_status:
             knowledge_map.set_node_status(user_id, subject_id, node_id, status)
         return {"node_id": node_id, "status": status,

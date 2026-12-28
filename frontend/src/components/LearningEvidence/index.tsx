@@ -236,7 +236,7 @@ function AttemptCard({
       {attempt.ai_feedback && (
         <div className="le-attempt-note">AI 判分说明：{attempt.ai_feedback}</div>
       )}
-      {(attempt.error_label || attempt.error_code || attempt.error_note) && (
+      {isCorrect !== true && (attempt.error_label || attempt.error_code || attempt.error_note) && (
         <div className="le-attempt-note" data-testid="evidence-attempt-error-cause">
           错因：{attempt.error_label || ERROR_CAUSE_LABELS[attempt.error_code || ''] || '已记录'}
           {attempt.error_note ? `（${attempt.error_note}）` : ''}
@@ -245,7 +245,7 @@ function AttemptCard({
           )}
         </div>
       )}
-      {!teacherMode && isCorrect === false && !attempt.error_code && onTagErrorCause && attempt.attempt_id && (
+      {!teacherMode && isCorrect === false && !attempt.error_label && onTagErrorCause && attempt.attempt_id && (
         <div className="le-attempt-note" data-testid="evidence-attempt-cause-picker">
           <span className="le-muted" style={{ marginRight: 6 }}>归档本次错因：</span>
           <Space size={4} wrap style={{ marginTop: 4 }}>
@@ -326,15 +326,26 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
   const activeKpId = innerKpId || links[0]?.knowledge_point_id || null;
   const activeLink = links.find((l) => l.knowledge_point_id === activeKpId) || null;
 
+  const contextKey = `${mode}|${subjectId}|${classId || ''}|${studentId || ''}|${nodeId}|${activeKpId || ''}`;
   const [evidence, setEvidence] = useState<TeacherEvidenceData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [limitState, setLimitState] = useState<{ contextKey: string; limit: number }>({ contextKey, limit: 10 });
+  const attemptLimit = limitState.contextKey === contextKey ? limitState.limit : 10;
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [wrongExpanded, setWrongExpanded] = useState(false);
   const [taggingAttemptId, setTaggingAttemptId] = useState<string | null>(null);
   const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
   const requestSeq = useRef(0);
+  const lastContextKeyRef = useRef<string | null>(null);
+  const evidenceRef = useRef<TeacherEvidenceData | null>(null);
+  evidenceRef.current = evidence;
+  const onLoadedRef = useRef(onLoaded);
+  useEffect(() => {
+    onLoadedRef.current = onLoaded;
+  }, [onLoaded]);
 
   const reload = useCallback(() => {
     setReloadNonce((n) => n + 1);
@@ -343,6 +354,14 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
     onRefresh?.();
     reload();
   }, [onRefresh, reload]);
+  const handleLoadMoreAttempts = useCallback(() => {
+    setHistoryExpanded(true);
+    setLimitState((prev) => {
+      const current = prev.contextKey === contextKey ? prev.limit : 10;
+      const next = current < 30 ? 30 : 100;
+      return { contextKey, limit: next };
+    });
+  }, [contextKey]);
 
   const handleTagAttemptCause = useCallback(async (attemptId: string, code: string) => {
     if (!attemptId || taggingAttemptId) return;
@@ -362,55 +381,84 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
   useEffect(() => {
     setHistoryExpanded(false);
     setWrongExpanded(false);
-  }, [activeKpId, nodeId, studentId, classId, subjectId]);
+  }, [contextKey]);
 
   useEffect(() => {
-    // 切换 KP / 节点 / 刷新：立刻清空旧证据并只接受最新序号响应，杜绝旧响应覆盖新选择。
     const seq = ++requestSeq.current;
+    const isContextSwitch = lastContextKeyRef.current !== contextKey;
+    lastContextKeyRef.current = contextKey;
+
     if (!activeKpId) {
       setEvidence(null);
       setError(null);
       setLoading(false);
+      setRefreshing(false);
       return;
     }
     if (teacherMode && (!classId || !studentId)) {
       setEvidence(null);
       setLoading(false);
+      setRefreshing(false);
       setError('缺少班级或学生信息，无法读取该知识点的证据。');
       return;
     }
-    setLoading(true);
-    setError(null);
-    setEvidence(null);
+
+    const keepExisting = !isContextSwitch && Boolean(evidenceRef.current);
+    if (keepExisting) {
+      // 同上下文刷新/加载更多/错因补标：保留现有证据 DOM、滚动位置与展开状态
+      setRefreshing(true);
+      setError(null);
+    } else {
+      // 切换 KP / 节点 / 学生：立刻清空旧证据，杜绝旧数据闪现
+      setLoading(true);
+      setRefreshing(false);
+      setError(null);
+      setEvidence(null);
+    }
+
     (async () => {
       try {
         let data: TeacherEvidenceData | null = null;
         if (teacherMode) {
-          const res = await getTeacherStudentKnowledgePointEvidence(classId as string, studentId as string, activeKpId);
+          const res = await getTeacherStudentKnowledgePointEvidence(
+            classId as string,
+            studentId as string,
+            activeKpId,
+            attemptLimit,
+          );
           data = (res?.data as TeacherEvidenceData) || null;
         } else {
-          const res = await getStudentKnowledgePointEvidence(activeKpId, subjectId);
+          const res = await getStudentKnowledgePointEvidence(activeKpId, subjectId, attemptLimit);
           data = (res?.data as TeacherEvidenceData) || null;
         }
         if (seq !== requestSeq.current) return;
         if (!data) {
-          setError('证据接口未返回数据，请稍后重试');
-          setEvidence(null);
+          if (keepExisting) {
+            message.error('证据接口未返回数据，请稍后重试');
+          } else {
+            setError('证据接口未返回数据，请稍后重试');
+            setEvidence(null);
+          }
           return;
         }
         setEvidence(data);
       } catch (e) {
         if (seq !== requestSeq.current) return;
-        setEvidence(null);
-        setError(errorMessage(e));
+        if (keepExisting) {
+          message.error(errorMessage(e));
+        } else {
+          setEvidence(null);
+          setError(errorMessage(e));
+        }
       } finally {
         if (seq === requestSeq.current) {
           setLoading(false);
-          onLoaded?.();
+          setRefreshing(false);
+          onLoadedRef.current?.();
         }
       }
     })();
-  }, [activeKpId, nodeId, teacherMode, classId, studentId, subjectId, refreshToken, reloadNonce, onLoaded]);
+  }, [contextKey, activeKpId, teacherMode, classId, studentId, subjectId, attemptLimit, refreshToken, reloadNonce]);
 
   // 组件卸载后禁止迟到响应写入状态
   useEffect(() => () => { requestSeq.current += 1; }, []);
@@ -652,9 +700,10 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
           <div className="le-title" data-testid="evidence-kp-name">{selectedName || '未选择知识点'}</div>
         </div>
         <div className="le-head-actions">
+          {refreshing && <Spin size="small" data-testid="evidence-refreshing" />}
           {onRefresh && (
             <Tooltip title="刷新证据">
-              <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={handleRefresh} data-testid="evidence-refresh">
+              <Button size="small" icon={<ReloadOutlined />} loading={loading || refreshing} onClick={handleRefresh} data-testid="evidence-refresh">
                 刷新
               </Button>
             </Tooltip>
@@ -888,6 +937,18 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
                   </strong>
                 </div>
               )}
+              <div className="le-metric">
+                <span>排除证据</span>
+                <strong data-testid="evidence-excluded-count">
+                  {evidence.attempt_breakdown?.excluded_count ?? state.excluded_count ?? 0} 次
+                </strong>
+              </div>
+              <div className="le-metric">
+                <span>待判分</span>
+                <strong data-testid="evidence-pending-count">
+                  {evidence.attempt_breakdown?.pending_count ?? 0} 次
+                </strong>
+              </div>
               <div className="le-metric"><span>错题本</span><strong>{state.mistake_count != null ? `${state.mistake_count} 题` : '—'}</strong></div>
               <div className="le-metric"><span>最近作答</span><strong>{state.last_evidence_at ? fmtTime(state.last_evidence_at) : '暂无'}</strong></div>
               <div className="le-metric"><span>间隔复测</span><strong>{state.spaced_review == null ? '—' : (state.spaced_review ? '已满足' : '未满足')}</strong></div>
@@ -959,8 +1020,22 @@ const LearningEvidence: React.FC<LearningEvidenceProps> = ({
                         {historyExpanded ? '收起历史作答' : `展开其余 ${attempts.length - 3} 条历史作答`}
                       </Button>
                     )}
-                    {(evidence.attempts_total || 0) > attempts.length && (
-                      <Text type="secondary" style={{ fontSize: 12 }}>共 {evidence.attempts_total} 条历史，本面板展示最近 {attempts.length} 条</Text>
+                    {(evidence.attempts_total || 0) > attempts.length && attemptLimit < 100 && (
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ paddingInline: 0 }}
+                        loading={refreshing}
+                        onClick={handleLoadMoreAttempts}
+                        data-testid="evidence-load-more"
+                      >
+                        加载更多历史作答（已展示 {attempts.length} / {evidence.attempts_total} 条）
+                      </Button>
+                    )}
+                    {(evidence.attempts_total || 0) > attempts.length && attemptLimit >= 100 && (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        已展示最近 {attempts.length} 条（共 {evidence.attempts_total} 条历史）
+                      </Text>
                     )}
                   </Space>
                 )}

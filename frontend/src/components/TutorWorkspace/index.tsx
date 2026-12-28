@@ -221,12 +221,22 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const tp = targetedPractice || null;
   const hasTargeted = Boolean(tp && tp.state !== 'idle');
   const [targetedAnswered, setTargetedAnswered] = useState(0);
+  const [practiceRetryNonce, setPracticeRetryNonce] = useState(0);
+  const [reviewConsolidateNotice, setReviewConsolidateNotice] = useState<string | null>(null);
   // 本轮作答回执：只有 answerPractice 成功返回才置位（区分 待判分 / 已判分）；未作答不得声称已记录。
   const [answerReceipt, setAnswerReceipt] = useState<{ pending: boolean; verdict: 'correct' | 'wrong' | 'pending' } | null>(null);
   // 新一轮练习（切到重练/返回可答题/重新查询）时，重置本页“已答计数”。
   useEffect(() => {
     setTargetedAnswered(0);
-  }, [tp?.state, tp?.mode, tp?.questions]);
+  }, [tp?.state, tp?.mode, tp?.questions, practiceRetryNonce]);
+  useEffect(() => {
+    setReviewConsolidateNotice(null);
+  }, [subjectId, tp?.kpId]);
+  useEffect(() => {
+    if (tp?.state && tp.state !== 'review' && tp.state !== 'loading') {
+      setReviewConsolidateNotice(null);
+    }
+  }, [tp?.state]);
   // 历史记录（2026-10-03）：后端一直有 /tutor/turns，但学生端此前没有任何入口，
   // 关掉页面就再也找不回之前的讲解。这里补上列表与回看。
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1680,6 +1690,7 @@ const includeNodeSources = useCallback(() => {
               {tp.state === 'ready' && (
                 <div data-testid="targeted-ready">
                   <PracticeCard
+                    key={`targeted-ready|${subjectId}|${tp.kpId || tp.kpName || ''}|${practiceRetryNonce}`}
                     questions={tp.questions}
                     subjectId={subjectId}
                     nodeId={currentNode || null}
@@ -1687,6 +1698,7 @@ const includeNodeSources = useCallback(() => {
                     onAskExplain={() => startNodeActivity('learn')}
                     onPracticeMore={() => startNodeActivity('practice')}
                     onConsolidateBank={() => {
+                      setPracticeRetryNonce((n) => n + 1);
                       if ((tp.counts?.answerable || 0) > (tp.questions?.length || 0)) tp.onRetry();
                       else tp.onStartReview();
                     }}
@@ -1716,23 +1728,68 @@ const includeNodeSources = useCallback(() => {
                   <div className="tutor-targeted-review-note" data-testid="targeted-review-note">
                     重练模式：本次提交由服务端标记为复测 / 查看答案后的重练，不计为独立首次证据；完成后返回档案可查看更新。
                   </div>
-                  <PracticeCard
-                    questions={tp.questions}
-                    subjectId={subjectId}
-                    nodeId={currentNode || null}
-                    reviewMode
-                    onAnswered={(data) => recordAnswerReceipt(data, false)}
-                    onAskExplain={() => startNodeActivity('learn')}
-                    onPracticeMore={() => startNodeActivity('practice')}
-                    onConsolidateBank={() => {
-                      if ((tp.counts?.answerable || 0) > 0) tp.onBackAnswerable();
-                      else tp.onRetry();
-                    }}
-                    onFixPrereq={(concept) => {
-                      setAbility('explain');
-                      void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
-                    }}
-                  />
+                  {reviewConsolidateNotice && (
+                    <Alert
+                      data-testid="targeted-review-bank-exhausted"
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 10 }}
+                      message={reviewConsolidateNotice}
+                      description="系统不会自动调用 AI；你可以继续重练下方原题，或点击按钮讲解 / 生成新变式。"
+                      action={(
+                        <Space size={6} wrap>
+                          <Button size="small" onClick={() => startNodeActivity('learn')}>换个例子讲解</Button>
+                          <Button size="small" type="primary" data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
+                            生成变式练习（AI）
+                          </Button>
+                        </Space>
+                      )}
+                    />
+                  )}
+                  {tp.questions.length === 0 ? (
+                    <div className="tutor-targeted-state-block" data-testid="targeted-review-empty">
+                      <div className="tutor-targeted-title">「{tp.kpName || '该知识点'}」题库暂无可巩固题目</div>
+                      <div className="tutor-targeted-desc">
+                        当前知识点题库没有更多未作答题或历史复测题；系统不会自动调用 AI。你可以显式生成变式练习，或重试刷新题库。
+                      </div>
+                      <Space size={8} wrap>
+                        <Button type="primary" data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
+                          生成变式练习（AI）
+                        </Button>
+                        <Button onClick={() => {
+                          setPracticeRetryNonce((n) => n + 1);
+                          tp.onRetry();
+                        }}>
+                          重新检查题库
+                        </Button>
+                      </Space>
+                    </div>
+                  ) : (
+                    <PracticeCard
+                      key={`targeted-review|${subjectId}|${tp.kpId || tp.kpName || ''}|${practiceRetryNonce}`}
+                      questions={tp.questions}
+                      subjectId={subjectId}
+                      nodeId={currentNode || null}
+                      reviewMode
+                      onAnswered={(data) => recordAnswerReceipt(data, false)}
+                      onAskExplain={() => startNodeActivity('learn')}
+                      onPracticeMore={() => startNodeActivity('practice')}
+                      onConsolidateBank={() => {
+                        setPracticeRetryNonce((n) => n + 1);
+                        if ((tp.counts?.answerable || 0) > 0) {
+                          setReviewConsolidateNotice(null);
+                          tp.onBackAnswerable();
+                        } else {
+                          setReviewConsolidateNotice(`「${tp.kpName || '该知识点'}」题库暂无未作答新题，已重置本页复测题供再次巩固。`);
+                          tp.onRetry();
+                        }
+                      }}
+                      onFixPrereq={(concept) => {
+                        setAbility('explain');
+                        void send(`知识图谱提示我的前置概念「${concept}」薄弱，请先用通俗例子帮我补齐「${concept}」，再回到当前题目。`, 'explain');
+                      }}
+                    />
+                  )}
                   <div className="tutor-targeted-review-actions">
                     <Button size="small" data-testid="targeted-back-answerable" onClick={tp.onBackAnswerable}>
                       查看可答题
@@ -1921,7 +1978,8 @@ const includeNodeSources = useCallback(() => {
                     </div>
                   )}
                   {msg.messageType === 'quiz' && msg.payload?.quiz?.length > 0 && (
-                    <PracticeCard questions={msg.payload.quiz as PracticeQuestion[]}
+                    <PracticeCard key={`msg-quiz|${msg.id}|${subjectId}|${currentNode || ''}`}
+                                  questions={msg.payload.quiz as PracticeQuestion[]}
                                   subjectId={subjectId} nodeId={currentNode || null}
                                   adaptation={msg.payload?.profile_adaptation || null}
                                   onAnswered={(data) => recordAnswerReceipt(data, false)}

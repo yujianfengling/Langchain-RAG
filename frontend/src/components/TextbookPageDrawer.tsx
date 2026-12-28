@@ -21,17 +21,37 @@ export interface TextbookSourceMeta {
   image_height?: number | null;
 }
 
+function parseFiniteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function resolveDisplayPage1(tb?: TextbookSourceMeta | null): number | null {
+  if (!tb) return null;
+  const disp = parseFiniteNumber(tb.display_page);
+  if (disp !== null && disp >= 1) return Math.trunc(disp);
+  const zeroBased = parseFiniteNumber(tb.page);
+  if (zeroBased !== null && zeroBased >= 0) return Math.trunc(zeroBased) + 1;
+  return null;
+}
+
 export function formatTextbookSourceLabel(tb?: TextbookSourceMeta | null): string {
   if (!tb) return '';
   const name = (tb.file_name || tb.doc_id || '课程课件').replace(/^f:/, '');
-  const disp = tb.display_page ?? (tb.page != null ? Number(tb.page) + 1 : null);
+  const disp = resolveDisplayPage1(tb);
   const printed = tb.printed_page ? `（印刷页 ${tb.printed_page}）` : '';
   return disp != null ? `${name} · 第 ${disp} 页${printed}` : `${name}${printed}`;
 }
 
 interface PageEntry {
-  page_no: number;
-  text?: string;
+  /** 1 基页码（与 GET /api/knowledge/{subjectId}/documents/{filename}/pages 一致） */
+  page: number;
+  width?: number | null;
+  height?: number | null;
+  page_image_url?: string;
   snippet?: string;
   has_image?: boolean;
 }
@@ -50,42 +70,59 @@ const TextbookPageDrawer: React.FC<{
   source: TextbookSourceMeta | null;
   onClose: () => void;
 }> = ({ open, subjectId, source, onClose }) => {
-  const rawName = (source?.file_name || source?.doc_id || '').replace(/^f:/, '').trim();
-  const anchorPage1 = source?.display_page != null
-    ? Math.max(1, Number(source.display_page))
-    : (source?.page != null ? Math.max(1, Number(source.page) + 1) : 1);
+  const rawDocId = (source?.doc_id || '').trim();
+  const rawFileName = (
+    source?.file_name
+    || (rawDocId.startsWith('f:') ? rawDocId.slice(2) : (!rawDocId.startsWith('m:') ? rawDocId : ''))
+  ).replace(/^f:/, '').trim();
+  const isMaterialOnly = !rawFileName && rawDocId.startsWith('m:');
+  const displayName = rawFileName || rawDocId;
+  const effectiveDocId = rawDocId || (rawFileName ? `f:${rawFileName}` : '');
+  const anchorPage1 = resolveDisplayPage1(source) ?? 1;
 
   const [curPage1, setCurPage1] = useState<number>(anchorPage1);
   const [loading, setLoading] = useState(false);
   const [pdfBuffer, setPdfBuffer] = useState<ArrayBuffer | null>(null);
+  const [pdfTotalPages, setPdfTotalPages] = useState<number | null>(null);
   const [pagesMeta, setPagesMeta] = useState<PageEntry[]>([]);
   const [pageImageUrl, setPageImageUrl] = useState<string | null>(null);
+  const [fileForbidden, setFileForbidden] = useState(false);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setCurPage1(anchorPage1);
-  }, [anchorPage1, rawName, open]);
+  }, [anchorPage1, displayName, effectiveDocId, open]);
 
-  // 1) 打开时加载 PDF 二进制或页面索引列表
+  // 1) 打开时加载 PDF 二进制或页面索引列表（仅 m:<material_id> 且无文件名时跳过 /documents/m:...）
   useEffect(() => {
-    if (!open || !subjectId || !rawName) {
+    if (!open || !subjectId || !effectiveDocId) {
       setPdfBuffer(null);
+      setPdfTotalPages(null);
       setPagesMeta([]);
+      setFileForbidden(false);
       setLoadNotice(null);
+      setLoading(false);
       return undefined;
     }
     let cancelled = false;
-    setLoading(true);
     setPdfBuffer(null);
+    setPdfTotalPages(null);
     setPagesMeta([]);
+    setFileForbidden(false);
     setLoadNotice(null);
 
+    if (isMaterialOnly) {
+      setLoading(false);
+      return undefined;
+    }
+
+    setLoading(true);
     (async () => {
-      const isPdf = rawName.toLowerCase().endsWith('.pdf');
+      const isPdf = rawFileName.toLowerCase().endsWith('.pdf');
       if (isPdf) {
         try {
           const resp = await fetch(
-            `/api/knowledge/${encodeURIComponent(subjectId)}/documents/${encodeURIComponent(rawName)}/file`,
+            `/api/knowledge/${encodeURIComponent(subjectId)}/documents/${encodeURIComponent(rawFileName)}/file`,
             { headers: authHeaders() },
           );
           if (resp.ok) {
@@ -97,6 +134,7 @@ const TextbookPageDrawer: React.FC<{
             }
           } else if (resp.status === 403) {
             if (!cancelled) {
+              setFileForbidden(true);
               setLoadNotice('当前课程未公开该课件原文件（或尚未上传至本班资料库），已展示题目关联的出处摘录。');
               setLoading(false);
             }
@@ -107,10 +145,10 @@ const TextbookPageDrawer: React.FC<{
         }
       }
 
-      // 回退：读取 page_index 文档页列表
+      // 回退：读取 page_index 文档页列表（后端返回 1 基 page）
       try {
         const res: any = await apiClient.get(
-          `/knowledge/${encodeURIComponent(subjectId)}/documents/${encodeURIComponent(rawName)}/pages`,
+          `/knowledge/${encodeURIComponent(subjectId)}/documents/${encodeURIComponent(rawFileName)}/pages`,
         );
         const list: PageEntry[] = res?.data?.pages || res?.pages || [];
         if (!cancelled) {
@@ -121,6 +159,9 @@ const TextbookPageDrawer: React.FC<{
         }
       } catch (e: any) {
         if (!cancelled) {
+          if (e?.response?.status === 403) {
+            setFileForbidden(true);
+          }
           const detail = e?.response?.data?.detail || e?.response?.data?.message;
           setLoadNotice(detail || '未找到对应课件原文件或逐页索引，以下展示题目关联的出处摘录。');
         }
@@ -130,72 +171,110 @@ const TextbookPageDrawer: React.FC<{
     })();
 
     return () => { cancelled = true; };
-  }, [open, subjectId, rawName]);
+  }, [open, subjectId, rawFileName, effectiveDocId, isMaterialOnly]);
 
-  // 2) 非 PDF 预览模式下，按当前页尝试读取渲染好的页面图 WebP
+  // 2) 非 PDF 预览模式下，按当前 1 基页码读取渲染好的页面图 WebP（/file 403 后绝不再请求）
   useEffect(() => {
-    if (!open || !subjectId || !rawName || pdfBuffer) {
+    if (!open || !subjectId || !effectiveDocId || loading || pdfBuffer || fileForbidden) {
       setPageImageUrl(null);
       return undefined;
     }
-    const page0 = Math.max(0, curPage1 - 1);
-    const hit = pagesMeta.find((p) => Number(p.page_no) === page0);
-    if (!hit?.has_image && !source?.doc_id) {
+    const hit = pagesMeta.find((p) => Number(p.page) === curPage1);
+    const isPdf = rawFileName.toLowerCase().endsWith('.pdf');
+    const canFetchImage = isMaterialOnly
+      || Boolean(hit && (hit.has_image === true || hit.has_image === undefined || isPdf));
+    if (!canFetchImage) {
       setPageImageUrl(null);
       return undefined;
     }
     let cancelled = false;
     let objectUrl: string | null = null;
-    const docId = source?.doc_id || `f:${rawName}`;
     (async () => {
       try {
         const resp = await fetch(
-          `/api/knowledge/${encodeURIComponent(subjectId)}/pages/image?doc_id=${encodeURIComponent(docId)}&page=${page0}`,
+          `/api/knowledge/${encodeURIComponent(subjectId)}/pages/image?doc_id=${encodeURIComponent(effectiveDocId)}&page=${curPage1}`,
           { headers: authHeaders() },
         );
         if (!resp.ok) {
-          if (!cancelled) setPageImageUrl(null);
+          if (!cancelled) {
+            setPageImageUrl(null);
+            if (isMaterialOnly) {
+              setLoadNotice(
+                resp.status === 403
+                  ? '当前课程未公开该课件原文件（或尚未上传至本班资料库），已展示题目关联的出处摘录。'
+                  : '未找到对应课件原页图像，以下展示题目关联的出处摘录。',
+              );
+            }
+          }
           return;
         }
         const blob = await resp.blob();
         if (cancelled) return;
         objectUrl = URL.createObjectURL(blob);
         setPageImageUrl(objectUrl);
+        if (isMaterialOnly) setLoadNotice(null);
       } catch {
-        if (!cancelled) setPageImageUrl(null);
+        if (!cancelled) {
+          setPageImageUrl(null);
+          if (isMaterialOnly) {
+            setLoadNotice('加载课件原页图像失败，以下展示题目关联的出处摘录。');
+          }
+        }
       }
     })();
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [open, subjectId, rawName, pdfBuffer, curPage1, pagesMeta, source?.doc_id]);
+  }, [open, subjectId, rawFileName, effectiveDocId, isMaterialOnly, loading, pdfBuffer, fileForbidden, curPage1, pagesMeta]);
 
-  const curPageEntry = pagesMeta.find((p) => Number(p.page_no) === curPage1 - 1);
-  const maxIndexedPage = pagesMeta.length > 0
-    ? Math.max(...pagesMeta.map((p) => Number(p.page_no) + 1))
+  const curPageEntry = pagesMeta.find((p) => Number(p.page) === curPage1);
+  const indexedPageNumbers = pagesMeta
+    .map((p) => parseFiniteNumber(p.page))
+    .filter((n): n is number => n !== null && n >= 1)
+    .map((n) => Math.trunc(n));
+  const maxIndexedPage = indexedPageNumbers.length > 0
+    ? Math.max(...indexedPageNumbers)
     : null;
+  const totalPages = pdfBuffer ? pdfTotalPages : maxIndexedPage;
   const isAnchorPage = curPage1 === anchorPage1;
+  const canGoNext = totalPages != null ? curPage1 < totalPages : (isMaterialOnly && Boolean(pageImageUrl));
 
   return (
     <Drawer
       open={open}
       onClose={onClose}
-      width={720}
+      width={760}
       zIndex={1150}
       destroyOnHidden
+      styles={{ header: { flexWrap: 'wrap', gap: 8 } }}
       title={
         <Space size={8} wrap>
           <BookOutlined style={{ color: '#4f46e5' }} />
           <span>课件原页对照</span>
-          {rawName && <Tag color="geekblue" style={{ margin: 0 }}>{rawName}</Tag>}
+          {displayName && (
+            <Tag
+              color="geekblue"
+              title={displayName}
+              style={{
+                margin: 0,
+                maxWidth: 260,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                verticalAlign: 'bottom',
+              }}
+            >
+              {displayName}
+            </Tag>
+          )}
           <Tag color={isAnchorPage ? 'purple' : 'default'} style={{ margin: 0 }}>
             第 {curPage1} 页{isAnchorPage ? '（出处定位页）' : ''}
+            {totalPages != null ? ` / 共 ${totalPages} 页` : ''}
           </Tag>
         </Space>
       }
       extra={
-        <Space size={6}>
+        <Space size={6} wrap style={{ flexShrink: 0, justifyContent: 'flex-end' }}>
           <Button
             size="small"
             icon={<LeftOutlined />}
@@ -218,16 +297,16 @@ const TextbookPageDrawer: React.FC<{
             size="small"
             icon={<RightOutlined />}
             data-testid="textbook-next-page"
-            disabled={maxIndexedPage != null && !pdfBuffer && curPage1 >= maxIndexedPage}
-            onClick={() => setCurPage1((p) => p + 1)}
+            disabled={!canGoNext}
+            onClick={() => setCurPage1((p) => (totalPages != null ? Math.min(totalPages, p + 1) : p + 1))}
           >
             下一页
           </Button>
         </Space>
       }
     >
-      <div data-testid="textbook-page-drawer" data-page={curPage1} data-file={rawName}>
-        {!source || !rawName ? (
+      <div data-testid="textbook-page-drawer" data-page={curPage1} data-file={displayName}>
+        {!source || !effectiveDocId ? (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该题未关联具体课件页码" />
         ) : loading ? (
           <div style={{ padding: 40, textAlign: 'center' }}>
@@ -238,6 +317,7 @@ const TextbookPageDrawer: React.FC<{
             <PdfCanvasViewer
               data={pdfBuffer}
               pages={[curPage1]}
+              onLoadSuccess={setPdfTotalPages}
               highlightPage={isAnchorPage ? anchorPage1 : undefined}
               highlight={
                 isAnchorPage && Array.isArray(source.bbox) && source.bbox.length === 4
@@ -264,13 +344,13 @@ const TextbookPageDrawer: React.FC<{
               >
                 <img
                   src={pageImageUrl}
-                  alt={`${rawName} 第 ${curPage1} 页`}
+                  alt={`${displayName} 第 ${curPage1} 页`}
                   data-testid="textbook-page-image"
                   style={{ width: '100%', display: 'block' }}
                 />
               </div>
             )}
-            {(curPageEntry?.text || curPageEntry?.snippet || (isAnchorPage && source.snippet)) ? (
+            {(curPageEntry?.snippet || (isAnchorPage && source.snippet)) ? (
               <div
                 data-testid="textbook-page-excerpt"
                 style={{
@@ -284,7 +364,7 @@ const TextbookPageDrawer: React.FC<{
                   第 {curPage1} 页原文内容摘录
                 </Text>
                 <Paragraph style={{ marginBottom: 0, whiteSpace: 'pre-wrap', fontSize: 13.5, lineHeight: 1.7 }}>
-                  {curPageEntry?.text || curPageEntry?.snippet || source.snippet}
+                  {curPageEntry?.snippet || source.snippet}
                 </Paragraph>
               </div>
             ) : !pageImageUrl ? (

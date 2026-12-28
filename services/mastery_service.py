@@ -604,13 +604,7 @@ def rebuild_point_from_attempts(
             level = view["latest_mastery_level"]
             # 仅「已判分但不可计入」的 after_reveal / 自评答对计入 excluded；
             # 待评分/未作答不是"被排除的证据"，只在 source_attempt_count 中披露。
-            excluded = sum(
-                1 for a in attempts
-                if _attempt_field(a, "is_correct") not in (None, "")
-                and not is_countable_mastery_attempt(
-                    _attempt_field(a, "attempt_kind"), _attempt_field(a, "is_correct"),
-                    _attempt_field(a, "grade_status"))
-            )
+            excluded = view["latest_excluded_count"]
         else:
             # 早期调用允许只写 knowledge_mastery 而没有 quiz_attempts。
             # 没有可重放记录时保留这份旧汇总；新行本身即为 pending，不伪造分数。
@@ -708,6 +702,7 @@ def build_latest_view_from_rows(rows: Any) -> Dict[str, Any]:
     """
     rows = list(rows or [])
     history_attempt = history_wrong = history_correct = 0
+    latest_excluded_count = 0
     judged = []
     for r in rows:
         is_correct = _attempt_field(r, "is_correct")
@@ -719,6 +714,12 @@ def build_latest_view_from_rows(rows: Any) -> Dict[str, Any]:
             history_correct += 1
         else:
             history_wrong += 1
+        if not is_countable_mastery_attempt(
+            _attempt_field(r, "attempt_kind"),
+            is_correct,
+            _attempt_field(r, "grade_status"),
+        ):
+            latest_excluded_count += 1
 
     # 先过滤可计入资格，再每题最新（与 learning_evidence.latest_effective 同一选择函数）
     latest = latest_countable_attempts(judged)
@@ -763,6 +764,7 @@ def build_latest_view_from_rows(rows: Any) -> Dict[str, Any]:
         "latest_independent_wrong": ind_wrong,
         "latest_review_correct": rev_correct,
         "latest_review_wrong": rev_wrong,
+        "latest_excluded_count": latest_excluded_count,
         "latest_first_correct_at": latest_first_correct_at,
         "latest_last_correct_at": latest_last_correct_at,
         "latest_last_evidence_at": latest_last_evidence_at,
@@ -1003,6 +1005,7 @@ def effective_learning_metrics(point: Optional[Dict[str, Any]]) -> Dict[str, Any
         wrong = int(latest.get("latest_independent_wrong") or 0)
         review_correct = int(latest.get("latest_review_correct") or 0)
         review_wrong = int(latest.get("latest_review_wrong") or 0)
+        excluded_count = int(latest.get("latest_excluded_count") or 0)
         has_times = ("latest_first_correct_at" in latest
                      or "latest_last_correct_at" in latest)
         if has_times:
@@ -1035,6 +1038,7 @@ def effective_learning_metrics(point: Optional[Dict[str, Any]]) -> Dict[str, Any
             "wrong_count": wrong,
             "review_correct_count": review_correct,
             "review_wrong_count": review_wrong,
+            "excluded_count": excluded_count,
             "consolidated": consolidated,
             "spaced_review": spaced,
             "first_correct_at": first,
@@ -1050,6 +1054,7 @@ def effective_learning_metrics(point: Optional[Dict[str, Any]]) -> Dict[str, Any
     wrong = int(point.get("independent_wrong_count") or 0)
     review_correct = int(point.get("review_correct_count") or 0)
     review_wrong = int(point.get("review_wrong_count") or 0)
+    excluded_count = int(point.get("excluded_count") or 0)
     first = point.get("first_correct_at")
     last = point.get("last_correct_at")
     if "consolidated" in point:
@@ -1068,6 +1073,7 @@ def effective_learning_metrics(point: Optional[Dict[str, Any]]) -> Dict[str, Any
         "wrong_count": wrong,
         "review_correct_count": review_correct,
         "review_wrong_count": review_wrong,
+        "excluded_count": excluded_count,
         "consolidated": consolidated,
         "spaced_review": bool(spaced),
         "first_correct_at": first,

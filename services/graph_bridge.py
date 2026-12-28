@@ -84,6 +84,97 @@ def invalidate_graph_cache(subject_id: Optional[str] = None) -> None:
         _GRAPH_MEM_CACHE.pop(k, None)
 
 
+def _ensure_kp_graph_mappings_table(conn: Any) -> None:
+    """确保课程显式知识点→图谱节点映射表存在（不污染公共图谱 JSON）。"""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS kp_graph_mappings (
+             subject_id TEXT NOT NULL,
+             knowledge_point_id TEXT NOT NULL,
+             graph_node_id TEXT NOT NULL,
+             graph_node_label TEXT,
+             updated_by TEXT,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (subject_id, knowledge_point_id)
+           )"""
+    )
+
+
+def _load_explicit_kp_mappings(subject_id: str, conn: Any = None) -> Dict[str, Dict[str, Any]]:
+    """批量读取某学科的教师显式知识点映射（只读；表尚未创建时返回空字典）。"""
+    sid = str(subject_id or "").strip()
+    if not sid:
+        return {}
+    from services import learning_data
+    own_conn = conn is None
+    if own_conn:
+        conn = learning_data._get_db()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kp_graph_mappings'"
+        ).fetchone()
+        if not exists:
+            return {}
+        rows = conn.execute(
+            """SELECT subject_id, knowledge_point_id, graph_node_id, graph_node_label, updated_by, updated_at
+               FROM kp_graph_mappings WHERE subject_id=?""",
+            (sid,),
+        ).fetchall()
+        return {
+            str(r["knowledge_point_id"]): {
+                "subject_id": str(r["subject_id"]),
+                "knowledge_point_id": str(r["knowledge_point_id"]),
+                "graph_node_id": str(r["graph_node_id"]),
+                "graph_node_label": r["graph_node_label"],
+                "updated_by": r["updated_by"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+            if r["knowledge_point_id"] and r["graph_node_id"]
+        }
+    except Exception as e:
+        logger.debug(f"读取显式知识点映射失败 subject={sid}: {e}")
+        return {}
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def _get_explicit_kp_mapping(subject_id: str, kp_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """读取单个知识点在指定学科下的教师显式映射（严格按 subject_id 隔离，只读）。"""
+    sid = str(subject_id or "").strip()
+    kid = str(kp_id or "").strip()
+    if not sid or not kid:
+        return None
+    from services import learning_data
+    conn = learning_data._get_db()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kp_graph_mappings'"
+        ).fetchone()
+        if not exists:
+            return None
+        row = conn.execute(
+            """SELECT subject_id, knowledge_point_id, graph_node_id, graph_node_label, updated_by, updated_at
+               FROM kp_graph_mappings WHERE subject_id=? AND knowledge_point_id=?""",
+            (sid, kid),
+        ).fetchone()
+        if not row or not row["graph_node_id"]:
+            return None
+        return {
+            "subject_id": str(row["subject_id"]),
+            "knowledge_point_id": str(row["knowledge_point_id"]),
+            "graph_node_id": str(row["graph_node_id"]),
+            "graph_node_label": row["graph_node_label"],
+            "updated_by": row["updated_by"],
+            "updated_at": row["updated_at"],
+        }
+    except Exception as e:
+        logger.debug(f"读取单个显式知识点映射失败 subject={sid} kp={kid}: {e}")
+        return None
+    finally:
+        conn.close()
+
+
 def list_course_kp_mappings(subject_id: str) -> Dict[str, Any]:
     """列出学科全部知识点的图谱映射状态与候选节点（供教师端映射治理工作台使用）。"""
     from services import learning_data
@@ -114,7 +205,8 @@ def list_course_kp_mappings(subject_id: str) -> Dict[str, Any]:
             subject_id, kid, label=kname, graph=graph, context=ctx)
         ms = m.get("match_status") or "unmatched"
         is_bound = is_auto_bound_match(ms) and bool(m.get("graph_node_id"))
-        needs_conf = bool(m.get("needs_confirmation")) or ms in ("ambiguous", "contained")
+        needs_conf = bool(m.get("needs_confirmation")) or ms in ("ambiguous", "contained", "stale_mapping")
+        is_explicit = bool(m.get("is_explicit")) or ms == "explicit"
         if is_bound:
             bound_n += 1
         elif needs_conf:
@@ -129,10 +221,22 @@ def list_course_kp_mappings(subject_id: str) -> Dict[str, Any]:
             "graph_node_label": m.get("graph_node_label"),
             "needs_confirmation": needs_conf,
             "is_bound": is_bound,
-            "is_explicit": ms == "explicit",
+            "is_explicit": is_explicit,
+            "stale_mapping": bool(m.get("stale_mapping")),
+            "stale_graph_node_id": m.get("stale_graph_node_id"),
+            "stale_graph_node_label": m.get("stale_graph_node_label"),
             "candidates": m.get("graph_match_candidates") or [],
         })
-    order_rank = {"ambiguous": 0, "contained": 1, "unmatched": 2, "explicit": 3, "alias": 4, "normalized": 5, "exact": 6}
+    order_rank = {
+        "stale_mapping": 0,
+        "ambiguous": 1,
+        "contained": 2,
+        "unmatched": 3,
+        "explicit": 4,
+        "alias": 5,
+        "normalized": 6,
+        "exact": 7,
+    }
     items.sort(key=lambda x: (order_rank.get(x["match_status"], 9), x["knowledge_point"]))
     return {
         "subject_id": subject_id,
@@ -153,79 +257,87 @@ def set_explicit_kp_graph_mapping(
     subject_id: str,
     kp_id: str,
     graph_node_id: Optional[str] = None,
+    *,
+    updated_by: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """将知识点显式绑定到指定图谱节点（或传空解除显式绑定），原子落盘并立即清理缓存。"""
-    import json
-    import os
-    from config.path_config import get_data_dir
-    from rag.vector_store import _safe_dir_name
+    """将知识点显式绑定到指定图谱节点（或传空解除显式绑定）。
+
+    仅持久化至 learning_loop.db 的 kp_graph_mappings 专用表（BEGIN IMMEDIATE 原子写入），
+    绝不修改公共知识图谱 JSON 文件。
+    """
     from services import learning_data
     from services.teaching_data import TeachingError
 
+    subject_id = str(subject_id or "").strip()
     kp_id = str(kp_id or "").strip()
     target_nid = str(graph_node_id or "").strip() or None
+    clean_updated_by = str(updated_by or "").strip() or None
     if not subject_id or not kp_id:
         raise TeachingError("缺少知识点参数", "invalid_request")
     kp = learning_data.get_knowledge_point(kp_id)
     if not kp or kp.get("subject_id") != subject_id:
         raise TeachingError("知识点不存在或不属于当前课程", "not_found")
+    kp_name = str(kp.get("name") or "").strip()
+    if not kp_name or kp_name == "待确认":
+        raise TeachingError("待确认知识点不可绑定图谱节点", "invalid_request")
 
-    graph = load_subject_graph(subject_id)
-    if not graph or not isinstance(graph.get("nodes"), list) or not graph.get("nodes"):
-        raise TeachingError("当前课程尚未生成知识图谱，请先生成图谱后再绑定", "invalid_request")
-
-    doc = json.loads(json.dumps(graph))
-    nodes = doc.get("nodes") or []
-    target_node = None
+    target_label: Optional[str] = None
     if target_nid:
+        graph = load_subject_graph(subject_id)
+        nodes = (graph or {}).get("nodes") if isinstance((graph or {}).get("nodes"), list) else []
+        if not nodes:
+            raise TeachingError("当前课程尚未生成知识图谱，请先生成图谱后再绑定", "invalid_request")
+        target_node = None
         for n in nodes:
             if isinstance(n, dict) and str(n.get("id") or n.get("label") or "") == target_nid:
                 target_node = n
                 break
         if target_node is None:
             raise TeachingError("目标图谱节点不存在", "not_found")
+        target_label = str(target_node.get("label") or target_node.get("id") or target_nid)
 
-    # 先从所有节点移除该 kp_id 的旧显式绑定，确保唯一归属不产生二次歧义
-    for n in nodes:
-        if not isinstance(n, dict):
-            continue
-        if str(n.get("knowledge_point_id") or "").strip() == kp_id:
-            n.pop("knowledge_point_id", None)
-        many = n.get("knowledge_point_ids")
-        if isinstance(many, list):
-            cleaned = [str(x).strip() for x in many if str(x or "").strip() and str(x).strip() != kp_id]
-            if cleaned:
-                n["knowledge_point_ids"] = cleaned
-            else:
-                n.pop("knowledge_point_ids", None)
+    conn = learning_data._get_db()
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        _ensure_kp_graph_mappings_table(conn)
+        if target_nid:
+            conn.execute(
+                """INSERT INTO kp_graph_mappings
+                   (subject_id, knowledge_point_id, graph_node_id, graph_node_label, updated_by, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(subject_id, knowledge_point_id) DO UPDATE SET
+                       graph_node_id=excluded.graph_node_id,
+                       graph_node_label=excluded.graph_node_label,
+                       updated_by=excluded.updated_by,
+                       updated_at=excluded.updated_at""",
+                (subject_id, kp_id, target_nid, target_label, clean_updated_by, learning_data._now()),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM kp_graph_mappings WHERE subject_id=? AND knowledge_point_id=?",
+                (subject_id, kp_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-    if target_node is not None:
-        cur_ids = [
-            str(x).strip()
-            for x in (target_node.get("knowledge_point_ids") or [])
-            if str(x or "").strip()
-        ]
-        if kp_id not in cur_ids:
-            cur_ids.append(kp_id)
-        target_node["knowledge_point_ids"] = cur_ids
-
-    gdir = os.path.join(str(get_data_dir()), "knowledge_graph")
-    os.makedirs(gdir, exist_ok=True)
-    gpath = os.path.join(gdir, f"{_safe_dir_name(subject_id)}.json")
-    tmp_path = gpath + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, gpath)
     invalidate_graph_cache(subject_id)
-
-    resolved = resolve_knowledge_point_mapping(subject_id, kp_id, label=kp.get("name") or "")
+    resolved = resolve_knowledge_point_mapping(subject_id, kp_id, label=kp_name)
     return {
         "knowledge_point_id": kp_id,
-        "knowledge_point": kp.get("name") or "",
+        "knowledge_point": kp_name,
         "match_status": resolved.get("match_status"),
         "graph_node_id": resolved.get("graph_node_id"),
         "graph_node_label": resolved.get("graph_node_label"),
         "needs_confirmation": bool(resolved.get("needs_confirmation")),
+        "is_explicit": bool(resolved.get("is_explicit")),
+        "stale_mapping": bool(resolved.get("stale_mapping")),
+        "stale_graph_node_id": resolved.get("stale_graph_node_id"),
+        "stale_graph_node_label": resolved.get("stale_graph_node_label"),
         "candidates": resolved.get("graph_match_candidates") or [],
     }
 
@@ -458,6 +570,7 @@ def match_knowledge_point_to_graph(
     *,
     kp_id: Optional[str] = None,
     aliases: Optional[List[str]] = None,
+    allow_explicit: bool = True,
 ) -> Dict[str, Any]:
     """把知识点严格映射到图谱节点（阶段一契约 §2）。
 
@@ -469,13 +582,13 @@ def match_knowledge_point_to_graph(
       match_status 保留 contained、候选全部保留且 needs_confirmation=True，
       但 graph_node_id / graph_node_label 必须为 None，绝不自动绑定；
     - explicit / exact / normalized / alias 仍自动采用（explicit 来自节点
-      knowledge_point_id / knowledge_point_ids，稳定 ID 优先）。
+      knowledge_point_id / knowledge_point_ids 只读兼容字段，稳定 ID 优先）。
     """
     layer, hits, scores = _strict_match_entities(
         label, nodes or [], kp_id=kp_id, aliases=aliases,
         id_getter=lambda n: str(n.get("id") or n.get("label") or ""),
         label_getter=lambda n: str(n.get("label") or n.get("id") or ""),
-        allow_explicit=True,
+        allow_explicit=allow_explicit,
     )
     if not isinstance(label, str):
         label = str(label or "")
@@ -576,6 +689,68 @@ def _match_knowledge_point_to_map(
     }
 
 
+def _resolve_graph_match(
+    label: str,
+    nodes: List[Dict[str, Any]],
+    *,
+    kp_id: Optional[str],
+    aliases: Optional[List[str]],
+    explicit_mapping: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """按优先级解析知识点→图谱节点：专用表显式映射 > 旧 JSON 只读字段 > 自动严格匹配。"""
+    if explicit_mapping and explicit_mapping.get("graph_node_id"):
+        target_nid = str(explicit_mapping["graph_node_id"]).strip()
+        target_node = None
+        for n in (nodes or []):
+            if not isinstance(n, dict):
+                continue
+            if str(n.get("id") or n.get("label") or "") == target_nid:
+                target_node = n
+                break
+        if target_node is not None:
+            nid = str(target_node.get("id") or target_node.get("label") or "")
+            nlabel = str(target_node.get("label") or nid)
+            return {
+                "label": str(label or "").strip(),
+                "graph_node_id": nid,
+                "graph_node_label": nlabel,
+                "match_status": "explicit",
+                "graph_match_candidates": [_graph_candidate(target_node, "explicit")],
+                "candidate_count": 1,
+                "needs_confirmation": False,
+                "is_explicit": True,
+                "stale_mapping": False,
+                "stale_graph_node_id": None,
+                "stale_graph_node_label": None,
+            }
+        # 显式目标节点已不在当前图谱（图谱重建/删除节点）→ 绝不绑定幽灵节点，给出 stale_mapping 告警与自动候选
+        auto = match_knowledge_point_to_graph(
+            label, nodes or [], kp_id=kp_id, aliases=aliases, allow_explicit=False,
+        )
+        return {
+            "label": str(label or "").strip(),
+            "graph_node_id": None,
+            "graph_node_label": None,
+            "match_status": "stale_mapping",
+            "graph_match_candidates": auto.get("graph_match_candidates") or [],
+            "candidate_count": auto.get("candidate_count") or 0,
+            "needs_confirmation": True,
+            "is_explicit": True,
+            "stale_mapping": True,
+            "stale_graph_node_id": target_nid,
+            "stale_graph_node_label": explicit_mapping.get("graph_node_label") or target_nid,
+        }
+
+    g = match_knowledge_point_to_graph(
+        label, nodes or [], kp_id=kp_id, aliases=aliases,
+    )
+    g["is_explicit"] = g.get("match_status") == "explicit"
+    g["stale_mapping"] = False
+    g["stale_graph_node_id"] = None
+    g["stale_graph_node_label"] = None
+    return g
+
+
 def build_mapping_context(
     subject_id: str,
     *,
@@ -583,9 +758,9 @@ def build_mapping_context(
     learning_map: Optional[Dict[str, Any]] = None,
     kp_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """P1-5：按请求一次预取映射所需数据（KP 行 + 别名 + 图 + 学习路线）。
+    """P1-5：按请求一次预取映射所需数据（KP 行 + 别名 + 显式映射表 + 图 + 学习路线）。
 
-    只读：一次列表查询 + 一次别名查询，不逐点 get_knowledge_point。
+    只读：一次列表查询 + 一次别名查询 + 一次显式映射查询，不逐点 get_knowledge_point。
     将返回值作为 `context=` 传给 resolve_knowledge_point_mapping 即可保持返回键完全一致。
     """
     from services import learning_data
@@ -604,6 +779,7 @@ def build_mapping_context(
     kp_by_id: Dict[str, Dict[str, Any]] = {}
     kp_by_norm: Dict[str, Dict[str, Any]] = {}
     aliases_by_id: Dict[str, List[str]] = {}
+    explicit_mappings: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -627,8 +803,9 @@ def build_mapping_context(
                 a = arow["alias"]
                 if kid and a and a not in aliases_by_id.setdefault(kid, []):
                     aliases_by_id[kid].append(a)
+            explicit_mappings = _load_explicit_kp_mappings(subject_id, conn=conn)
         except Exception as e:
-            logger.debug(f"预取知识点别名失败 subject={subject_id}: {e}")
+            logger.debug(f"预取知识点别名/显式映射失败 subject={subject_id}: {e}")
         finally:
             conn.close()
     return {
@@ -639,6 +816,7 @@ def build_mapping_context(
         "kp_by_id": kp_by_id,
         "kp_by_norm": kp_by_norm,
         "aliases_by_id": aliases_by_id,
+        "explicit_mappings": explicit_mappings,
     }
 
 
@@ -673,12 +851,17 @@ def _resolve_mapping_using_context(
         if row:
             kp_row = row
             kp_id = kp_id or row.get("id")
-            if aliases is None:
+            if not aliases:
                 aliases = list((context.get("aliases_by_id") or {}).get(kp_id or "") or [])
     if aliases is None:
         aliases = []
-    g = match_knowledge_point_to_graph(
-        label, (graph or {}).get("nodes") or [], kp_id=kp_id, aliases=aliases,
+    explicit_mapping = (
+        (context.get("explicit_mappings") or {}).get(kp_id)
+        if kp_id else None
+    )
+    g = _resolve_graph_match(
+        label, (graph or {}).get("nodes") or [],
+        kp_id=kp_id, aliases=aliases, explicit_mapping=explicit_mapping,
     )
     m = _match_knowledge_point_to_map(
         label, (learning_map or {}).get("nodes") or [], aliases=aliases,
@@ -696,6 +879,10 @@ def _resolve_mapping_using_context(
         "map_match_candidates": m["map_match_candidates"],
         "needs_confirmation": bool(g.get("needs_confirmation", False)),
         "map_needs_confirmation": bool(m.get("map_needs_confirmation", False)),
+        "is_explicit": bool(g.get("is_explicit", False)),
+        "stale_mapping": bool(g.get("stale_mapping", False)),
+        "stale_graph_node_id": g.get("stale_graph_node_id"),
+        "stale_graph_node_label": g.get("stale_graph_node_label"),
     }
 
 
@@ -713,12 +900,13 @@ def resolve_knowledge_point_mapping(
 
     返回档案点可直接展开的字段：graph_node_id, graph_node_label, match_status,
     graph_match_candidates, map_node_id, map_node_label, map_match_status,
-    map_match_candidates, needs_confirmation / map_needs_confirmation，
+    map_match_candidates, needs_confirmation / map_needs_confirmation,
+    is_explicit / stale_mapping / stale_graph_node_id / stale_graph_node_label，
     另附 knowledge_point_id / knowledge_point 便于下游使用。
     P1-2a：contained 仅弱候选——match_status 仍可为 contained，但两类 ID 均为 None，
     候选保留在 *_match_candidates 中，needs_confirmation=True。
-    P1-5：批量调用可传 context=build_mapping_context(...)，复用已预取的 KP/别名/图数据；
-    逐点调用（context=None）的返回结构、键与值完全不变。
+    P1-5：批量调用可传 context=build_mapping_context(...)，复用已预取的 KP/别名/显式映射/图数据；
+    逐点调用（context=None）的返回结构、键与值完全一致。
     """
     if context is not None:
         return _resolve_mapping_using_context(
@@ -760,8 +948,13 @@ def resolve_knowledge_point_mapping(
         except Exception as e:
             logger.debug(f"读取学习路线失败 subject={subject_id}: {e}")
             learning_map = None
-    g = match_knowledge_point_to_graph(
-        label, (graph or {}).get("nodes") or [], kp_id=kp_id, aliases=aliases,
+    explicit_mapping = (
+        _get_explicit_kp_mapping(subject_id, kp_id)
+        if subject_id and kp_id else None
+    )
+    g = _resolve_graph_match(
+        label, (graph or {}).get("nodes") or [],
+        kp_id=kp_id, aliases=aliases, explicit_mapping=explicit_mapping,
     )
     m = _match_knowledge_point_to_map(
         label, (learning_map or {}).get("nodes") or [], aliases=aliases,
@@ -779,6 +972,10 @@ def resolve_knowledge_point_mapping(
         "map_match_candidates": m["map_match_candidates"],
         "needs_confirmation": bool(g.get("needs_confirmation", False)),
         "map_needs_confirmation": bool(m.get("map_needs_confirmation", False)),
+        "is_explicit": bool(g.get("is_explicit", False)),
+        "stale_mapping": bool(g.get("stale_mapping", False)),
+        "stale_graph_node_id": g.get("stale_graph_node_id"),
+        "stale_graph_node_label": g.get("stale_graph_node_label"),
     }
 
 
@@ -1250,7 +1447,11 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
                 [{"kp_id": s["kp_id"], "kp_name": s["kp_name"]} for s in missing_specs],
             )
             for s, lv in zip(missing_specs, views):
-                if lv.get("latest_mastery_level") is not None:
+                if (
+                    lv.get("latest_mastery_level") is not None
+                    or int(lv.get("latest_excluded_count") or 0) > 0
+                    or int(lv.get("source_attempt_count") or 0) > 0
+                ):
                     s["point"] = {"knowledge_point": s["kp_name"],
                                   "knowledge_point_id": s["kp_id"], "latest_view": lv}
         except Exception as e:
@@ -1393,7 +1594,7 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
                 "review_count": 0,
                 "review_correct_count": 0,
                 "review_wrong_count": 0,
-                "excluded_count": 0,
+                "excluded_count": sum(int(r.get("excluded_count") or 0) for r in node_recs),
                 "mistake_count": sum(r["mistake_count"] for r in node_recs),
                 "retrievability": None,
                 "due_date": None,
@@ -1422,7 +1623,7 @@ def build_student_graph_overlay(user_id: str, subject_id: str) -> Dict[str, Any]
         total_wrong = sum(r["wrong_count"] for r in assessed)
         total_review_correct = sum(r["review_correct_count"] for r in assessed)
         total_review_wrong = sum(r["review_wrong_count"] for r in assessed)
-        total_excluded = sum(int(r.get("excluded_count") or 0) for r in assessed)
+        total_excluded = sum(int(r.get("excluded_count") or 0) for r in node_recs)
         total_mistake = sum(r["mistake_count"] for r in node_recs)
         consolidated = all(r["consolidated"] for r in assessed)
         spaced_review = all(r.get("spaced_review") for r in assessed)
@@ -2043,7 +2244,8 @@ def build_personalized_learning_chain(
             learning_data.ensure_columns(conn, "quiz_attempts")
             c_rows = conn.execute(
                 """SELECT error_code, COUNT(*) AS cnt FROM quiz_attempts
-                   WHERE user_id=? AND subject_id=? AND error_code IS NOT NULL AND error_code != ''
+                   WHERE user_id=? AND subject_id=? AND is_correct = 0
+                     AND error_code IS NOT NULL AND error_code != ''
                    GROUP BY error_code ORDER BY cnt DESC LIMIT 1""",
                 (user_id, subject_id),
             ).fetchall()

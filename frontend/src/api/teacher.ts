@@ -321,6 +321,55 @@ export const rebuildCourseKnowledge = async (
 ): Promise<ApiResponse<RebuildKnowledgeResult>> =>
   apiClient.post(`/teacher/courses/${courseId}/knowledge/rebuild`);
 
+export interface PageIndexDocState {
+  doc_id: string;
+  file_name: string;
+  total_pages: number;
+  indexed_pages: number;
+  covered_to: number;
+  truncated: boolean;
+  uncovered_from?: number | null;
+  uncovered_pages: number;
+  updated_at?: string | null;
+}
+
+export interface PageIndexActiveTask {
+  file_name: string;
+  doc_id: string;
+  done: number;
+  total: number;
+  page: number;
+  stage?: string;
+  updated_at?: string;
+}
+
+export interface PageIndexStatus {
+  subject_id: string;
+  pages: number;
+  documents: number;
+  updated_at?: string | null;
+  document_details: PageIndexDocState[];
+  active: PageIndexActiveTask[];
+}
+
+export const getSubjectPageIndexStatus = async (
+  subjectId: string,
+): Promise<ApiResponse<PageIndexStatus>> =>
+  apiClient.get(`/knowledge/${encodeURIComponent(subjectId)}/pages/status`);
+
+export const buildSubjectPageIndex = async (
+  subjectId: string,
+  opts: { force?: boolean; docId?: string; pageFrom?: number; background?: boolean } = {},
+): Promise<ApiResponse<Record<string, unknown>>> =>
+  apiClient.post(`/knowledge/${encodeURIComponent(subjectId)}/pages/build`, null, {
+    params: {
+      force: opts.force ?? false,
+      doc_id: opts.docId || undefined,
+      page_from: opts.pageFrom ?? 1,
+      background: opts.background ?? true,
+    },
+  });
+
 /** ==================== 教案 ==================== */
 
 export interface PlanStep {
@@ -1096,6 +1145,9 @@ export interface CourseKpMappingItem {
   needs_confirmation: boolean;
   is_bound: boolean;
   is_explicit: boolean;
+  stale_mapping?: boolean;
+  stale_graph_node_id?: string | null;
+  stale_graph_node_label?: string | null;
   candidates: { graph_node_id?: string | null; graph_node_label?: string; label?: string; match_status?: string; score?: number }[];
 }
 

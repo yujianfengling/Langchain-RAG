@@ -70,13 +70,18 @@ def _parse_questions(raw: str) -> List[Dict[str, Any]]:
 
 # ==================== 教师侧 ====================
 
+_UNSET = object()
+
+
 def validate_target_students(class_id: str,
                              target_student_ids: Optional[List[str]]) -> Optional[List[str]]:
-    """校验分层指派目标学生：为空表示整班；非空时必须全部是当前班级在读学生。"""
-    if target_student_ids is None:
-        return None
-    cleaned = list(dict.fromkeys(str(x).strip() for x in target_student_ids if str(x or "").strip()))
-    if not cleaned:
+    """校验分层指派目标学生：None 表示整班；显式空列表/空白项/非字符串直接 400；非空须全部为在读本班学生。"""
+    from services.assignment_scope import validate_target_student_ids_input
+    try:
+        cleaned = validate_target_student_ids_input(target_student_ids)
+    except ValueError as e:
+        raise TeachingError(str(e), "invalid_request")
+    if cleaned is None:
         return None
     active_ids = {m["user_id"] for m in td.list_members(class_id, status="active")}
     invalid = [sid for sid in cleaned if sid not in active_ids]
@@ -280,14 +285,18 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
 
     all_members = td.list_members(assignment["class_id"], status="active")
     target_ids = assignment.get("target_student_ids")
-    target_set = set(target_ids) if target_ids else None
+    target_set = set(target_ids) if target_ids is not None else None
     scoped_members = [m for m in all_members if target_set is None or m["user_id"] in target_set]
+    if target_set is not None and len(scoped_members) == 0:
+        raise TeachingError("定向目标学生均已不在当前班级，无法发布", "invalid_request")
 
     created, skipped, failed = [], [], []
     for member in scoped_members:
         student_id = member["user_id"]
         try:
-            r = _ensure_student_task(student_id, course, assignment)
+            # 发布尚未落库 marked published，不提前写入 teacher_deadline，
+            # 防止部分失败或发布标记失败污染学生截止日期约束。
+            r = _ensure_student_task(student_id, course, assignment, sync_deadline=False)
             if not r["task_id"]:
                 failed.append({"user_id": student_id,
                                "reason": r.get("error") or "任务创建失败"})
@@ -299,20 +308,73 @@ def publish(user_id: str, assignment_id: str) -> Dict[str, Any]:
         except Exception as e:
             failed.append({"user_id": student_id, "reason": str(e)})
 
-    published = td.mark_assignment_published(assignment_id, due_date=due)
+    newly_created_task_ids = [e["task_id"] for e in created if e.get("task_id")]
+
+    def _cleanup_new_tasks(reason: str) -> str:
+        if not newly_created_task_ids:
+            return ""
+        try:
+            from services import learning_service
+            cleanup = learning_service.delete_orphan_teacher_tasks(
+                assignment_id, task_ids=newly_created_task_ids
+            )
+            cleaned_n = int(cleanup.get("archived") if cleanup.get("archived") is not None else (cleanup.get("deleted") or 0))
+            skipped_n = len(cleanup.get("skipped_referenced") or [])
+            if skipped_n:
+                return f"（已归档清理 {cleaned_n} 个临时任务，跳过 {skipped_n} 个已有引用任务）"
+            return f"（已归档清理 {cleaned_n} 个临时任务）"
+        except Exception as cleanup_err:
+            logger.warning(
+                f"发布作业失败后补偿清理任务失败[{reason}]: "
+                f"assignment={assignment_id} task_ids={newly_created_task_ids} err={cleanup_err}"
+            )
+            return f"（临时任务清理失败，待重试或人工核对：{cleanup_err}）"
+
+    if len(failed) > 0:
+        cleanup_note = _cleanup_new_tasks("partial_or_total_task_failure")
+        failed_ids = "、".join(f["user_id"] for f in failed[:5])
+        raise TeachingError(
+            f"作业发布未完成：{len(failed)}/{len(scoped_members)} 名目标学生任务创建或约束写入失败"
+            f"（失败：{failed_ids}），作业保持草稿状态{cleanup_note}",
+            "database_error",
+        )
+
+    try:
+        published = td.mark_assignment_published(assignment_id, due_date=due)
+    except Exception:
+        _cleanup_new_tasks("mark_assignment_published_failed")
+        raise
+
+    # 作业已正式发布且任务均已落库后，按有效未完成作业集合同步每位学生的 teacher_deadline
+    deadline_sync_failed: List[Dict[str, Any]] = []
+    from services import plan_adjustment
+    for member in scoped_members:
+        student_id = member["user_id"]
+        try:
+            plan_adjustment.sync_teacher_deadline_from_assignments(student_id, course["subject_id"])
+        except Exception as sync_err:
+            logger.warning(
+                f"作业发布后同步教师截止时间失败: assignment={assignment_id} "
+                f"user={student_id} err={sync_err}"
+            )
+            deadline_sync_failed.append({"user_id": student_id, "reason": str(sync_err)})
+
     td.audit(course["id"], user_id, "assignment.publish", "assignment", assignment_id,
              {"created": len(created), "failed": len(failed), "due_date": due,
               "targeted_count": len(scoped_members) if target_set is not None else None})
     logger.info(f"发布作业: id={assignment_id} 学生任务 {len(created)} 个, 失败 {len(failed)}")
     return {"assignment": published, "already_published": False,
             "created": created, "skipped": skipped, "failed": failed,
+            "deadline_sync_failed": deadline_sync_failed,
             "student_count": len(scoped_members),
             "targeted": target_set is not None}
 
 
 def _ensure_student_task(student_id: str, course: Dict[str, Any],
-                         assignment: Dict[str, Any]) -> Dict[str, Any]:
-    """为单个学生幂等物化作业任务，并写入教师截止约束。
+                         assignment: Dict[str, Any],
+                         *,
+                         sync_deadline: bool = True) -> Dict[str, Any]:
+    """为单个学生幂等物化作业任务，并按需同步有效教师截止约束。
 
     发布与迟入班补建共用，保证任务口径一致。
     返回 {"task_id", "existed", "error"?}；任务创建失败时 task_id=None。
@@ -331,13 +393,13 @@ def _ensure_student_task(student_id: str, course: Dict[str, Any],
     if not task_id:
         return {"task_id": None, "existed": existed, "error": "任务创建失败"}
     result: Dict[str, Any] = {"task_id": task_id, "existed": existed}
-    if assignment.get("due_date"):
-        # 教师固定截止：写入约束（学生侧只能更早，不能推后）
+    if sync_deadline:
         try:
-            plan_adjustment.set_constraints(
-                student_id, course["subject_id"], teacher_deadline=assignment["due_date"])
+            plan_adjustment.sync_teacher_deadline_from_assignments(
+                student_id, course["subject_id"]
+            )
         except Exception as e:
-            result["error"] = f"截止时间写入失败：{e}"
+            result["error"] = f"截止时间同步失败：{e}"
     return result
 
 
@@ -368,7 +430,12 @@ def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] 
                       knowledge_points: Optional[List[str]] = None,
                       estimated_minutes: Optional[int] = None,
                       question_ids: Optional[List[str]] = None,
-                      target_student_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                      target_student_ids: Any = _UNSET) -> Dict[str, Any]:
+    """原子更新草稿作业：先全量校验所有参数，再通过单事务同时更新作业字段与题目列表。
+
+    `target_student_ids` 使用 `_UNSET` 哨兵区分“未传（保留原目标）”与“显式传 None（切回整班）”；
+    显式传空列表 `[]` 或仅空白项会被 `validate_target_students` 以 400 拒绝。
+    """
     assignment = td.get_assignment(assignment_id)
     if not assignment:
         raise TeachingError("作业不存在", "not_found")
@@ -379,35 +446,37 @@ def update_assignment(user_id: str, assignment_id: str, *, title: Optional[str] 
     _validate_due(due_date)
     if question_ids is not None:
         _assert_questions_belong(course["subject_id"], question_ids)
-        td.set_assignment_questions(assignment_id, question_ids)
 
-    sets, params = [], []
+    fields: Dict[str, Any] = {}
     if title is not None:
         if not title.strip():
             raise TeachingError("作业标题不能为空", "invalid_request")
-        sets.append("title=?"); params.append(title.strip())
+        fields["title"] = title.strip()
     if description is not None:
-        sets.append("description=?"); params.append(description)
+        fields["description"] = description
     if due_date is not None:
-        sets.append("due_date=?"); params.append(due_date)
+        fields["due_date"] = due_date
     if knowledge_points is not None:
-        sets.append("knowledge_points_json=?"); params.append(json.dumps(knowledge_points, ensure_ascii=False))
+        fields["knowledge_points_json"] = json.dumps(knowledge_points, ensure_ascii=False)
     if estimated_minutes is not None:
-        sets.append("estimated_minutes=?"); params.append(int(estimated_minutes))
-    if target_student_ids is not None:
-        valid_targets = validate_target_students(assignment["class_id"], target_student_ids)
-        sets.append("target_student_ids_json=?")
-        params.append(json.dumps(valid_targets, ensure_ascii=False) if valid_targets else None)
-    if sets:
-        conn = td._get_db()
         try:
-            sets.append("updated_at=?"); params.append(td._now()); params.append(assignment_id)
-            conn.execute(f"UPDATE assignments SET {', '.join(sets)} WHERE id=?", params)
-            conn.commit()
-        finally:
-            conn.close()
+            est_val = int(estimated_minutes)
+        except (TypeError, ValueError):
+            raise TeachingError("预计时长必须是正整数分钟数", "invalid_request")
+        if est_val <= 0 or est_val > 600:
+            raise TeachingError("预计时长应在 1-600 分钟之间", "invalid_request")
+        fields["estimated_minutes"] = est_val
+    if target_student_ids is not _UNSET:
+        if target_student_ids is None:
+            fields["target_student_ids_json"] = None
+        else:
+            valid_targets = validate_target_students(assignment["class_id"], target_student_ids)
+            fields["target_student_ids_json"] = json.dumps(valid_targets, ensure_ascii=False)
+
+    updated = td.update_assignment_atomic(
+        assignment_id, fields=fields, question_ids=question_ids)
     td.audit(course["id"], user_id, "assignment.update", "assignment", assignment_id, {})
-    return td.get_assignment(assignment_id) or {}
+    return updated
 
 
 def list_teacher_assignments(user_id: str, course_id: str,
@@ -420,7 +489,9 @@ def list_teacher_assignments(user_id: str, course_id: str,
     # 批量取题目与统计：此前逐作业回查题目、逐题查公开视图、逐学生查任务/作答（N+1）
     qmap = td.assignment_questions_map([a["id"] for a in rows])
     all_qids = list(dict.fromkeys(q for qs in qmap.values() for q in qs))
-    qpub = quiz_service.get_questions_public_map(all_qids)
+    qpub = quiz_service.get_questions_public_map(
+        all_qids, viewer_user_id=user_id, check_visibility=False
+    )
     stats = _publish_stats_batch(rows)
     out = []
     for a in rows:
@@ -436,6 +507,23 @@ def close_assignment(user_id: str, assignment_id: str) -> Dict[str, Any]:
         raise TeachingError("作业不存在", "not_found")
     access.require_course_teacher(user_id, assignment["course_id"])
     closed = td.close_assignment(assignment_id)
+    try:
+        from services import plan_adjustment
+        members = td.list_members(closed["class_id"], status="active")
+        for m in members:
+            if not td.assignment_targets_student(closed, m["user_id"]):
+                continue
+            try:
+                plan_adjustment.sync_teacher_deadline_from_assignments(
+                    m["user_id"], closed["subject_id"]
+                )
+            except Exception as sync_err:
+                logger.warning(
+                    f"关闭作业后同步教师截止时间失败: assignment={assignment_id} "
+                    f"user={m['user_id']} err={sync_err}"
+                )
+    except Exception as e:
+        logger.warning(f"关闭作业后批量同步教师截止时间失败: assignment={assignment_id} err={e}")
     td.audit(assignment["course_id"], user_id, "assignment.close", "assignment",
              assignment_id, {})
     return closed
@@ -443,7 +531,12 @@ def close_assignment(user_id: str, assignment_id: str) -> Dict[str, Any]:
 
 # ==================== 题目与作答 ====================
 
-def _assignment_questions_public(assignment_id: str) -> List[Dict[str, Any]]:
+def _assignment_questions_public(
+    assignment_id: str,
+    *,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = True,
+) -> List[Dict[str, Any]]:
     """题目（不含标准答案；教师端也不需要下发答案，避免误泄露）
 
     修复（2026-10-04）：这里补上 **渠道** 字段，与 **依据来源** 分开表达：
@@ -456,7 +549,9 @@ def _assignment_questions_public(assignment_id: str) -> List[Dict[str, Any]]:
     out = []
     assignment = td.get_assignment(assignment_id) or {}
     for qid in assignment.get("question_ids") or []:
-        q = quiz_service.get_question_public(qid)
+        q = quiz_service.get_question_public(
+            qid, viewer_user_id=viewer_user_id, check_visibility=check_visibility
+        )
         if q:
             out.append({**q, "channel": "teacher_assignment", "channel_label": "教师作业"})
     return out
@@ -497,7 +592,7 @@ def _publish_stats_batch(assignments: List[Dict[str, Any]]) -> Dict[str, Dict[st
     for a in published:
         qids = qmap.get(a["id"], [])
         target_ids = a.get("target_student_ids")
-        target_set = set(target_ids) if target_ids else None
+        target_set = set(target_ids) if target_ids is not None else None
         members = [
             m for m in members_by_class[a["class_id"]]
             if target_set is None or m["user_id"] in target_set
@@ -565,7 +660,9 @@ def list_student_assignments(user_id: str, course_id: Optional[str] = None,
     aids = [a["id"] for a in rows]
     qmap = td.assignment_questions_map(aids)
     all_qids = list(dict.fromkeys(q for qs in qmap.values() for q in qs))
-    qpub = quiz_service.get_questions_public_map(all_qids)
+    qpub = quiz_service.get_questions_public_map(
+        all_qids, viewer_user_id=user_id, check_visibility=True
+    )
     tasks_map = learning_service.find_teacher_tasks_map(user_id, aids)
     all_tids = [t["id"] for ts in tasks_map.values() for t in ts]
     grouped = _student_attempts_grouped(user_id, all_qids, all_tids)
@@ -681,13 +778,35 @@ def assignment_for_student(user_id: str, assignment_id: str) -> Dict[str, Any]:
         # 否则其作答永远无法归属到本作业。
         _ensure_student_task(user_id, course, assignment)
         tasks = _student_tasks(user_id, assignment_id)
+    klass = td.get_class(assignment["class_id"]) or {}
+    qids = assignment.get("question_ids") or []
+    results = _student_attempt_map(user_id, qids, [t["id"] for t in tasks])
+    # 显式学生安全白名单：严禁回传 target_student_ids / source_review_plan_id / created_by
     return {
-        **assignment,
+        "id": assignment["id"],
+        "title": assignment["title"],
+        "description": assignment["description"],
+        "assign_type": assignment.get("assign_type"),
+        "due_date": assignment["due_date"],
+        "status": assignment["status"],
+        "estimated_minutes": assignment.get("estimated_minutes"),
+        "course_id": assignment["course_id"],
         "course_title": course.get("title"),
-        "questions": _assignment_questions_public(assignment_id),
+        "class_id": assignment["class_id"],
+        "class_name": klass.get("name"),
+        "subject_id": assignment.get("subject_id"),
+        "knowledge_points": assignment.get("knowledge_points") or [],
+        "purpose": assignment.get("purpose"),
+        "targeted": assignment.get("target_student_ids") is not None,
+        "questions": _assignment_questions_public(
+            assignment_id, viewer_user_id=user_id, check_visibility=True
+        ),
+        "question_count": len(qids),
+        "submitted": len(results),
         "my_tasks": tasks,
-        "results": _student_attempt_map(user_id, assignment.get("question_ids") or [],
-                                       [t["id"] for t in tasks]),
+        "results": results,
+        "published_at": assignment.get("published_at"),
+        "closed_at": assignment.get("closed_at"),
     }
 
 
@@ -722,6 +841,14 @@ def complete_assignment_task(user_id: str, assignment_id: str) -> Dict[str, Any]
             continue
         result = learning_service.complete_task(user_id, task["id"])
         updated.append(result)
+    try:
+        from services import plan_adjustment
+        plan_adjustment.sync_teacher_deadline_from_assignments(user_id, assignment["subject_id"])
+    except Exception as sync_err:
+        logger.warning(
+            f"完成作业后同步教师截止时间失败: assignment={assignment_id} "
+            f"user={user_id} err={sync_err}"
+        )
     return {"assignment_id": assignment_id, "completed_tasks": len(updated)}
 
 

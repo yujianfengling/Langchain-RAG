@@ -17,7 +17,12 @@ from io import BytesIO
 from typing import Any, Dict, List, Optional
 
 from services.learning_data import _get_db
-from services.quiz_service import QUESTION_TYPES, get_question_admin, to_public
+from services.quiz_service import (
+    QUESTION_TYPES,
+    _filter_accessible_question_ids,
+    get_question_admin,
+    to_public,
+)
 
 # 每种题型的预估作答分钟数（用于组卷时长预算）
 TYPE_MINUTES = {"single_choice": 2, "judgement": 1, "short_answer": 6}
@@ -35,7 +40,8 @@ def build_preview(subject_id: str,
                   knowledge_points: Optional[List[str]] = None,
                   count: int = DEFAULT_COUNT,
                   types: Optional[List[str]] = None,
-                  duration_min: Optional[int] = None) -> Dict[str, Any]:
+                  duration_min: Optional[int] = None,
+                  viewer_user_id: Optional[str] = None) -> Dict[str, Any]:
     """按知识点轮转选一套题，返回预览（不含答案）。"""
     if not subject_id:
         return {"items": [], "coverage": [], "gaps": [], "selected_count": 0,
@@ -62,6 +68,13 @@ def build_preview(subject_id: str,
         rows = conn.execute(sql, args).fetchall()
     finally:
         conn.close()
+
+    # 传入查看者时严格遵循服务端题目可见性（排除草稿题、未指派定向题）
+    if viewer_user_id is not None and rows:
+        allowed_ids = _filter_accessible_question_ids(
+            viewer_user_id, subject_id, [r["id"] for r in rows]
+        )
+        rows = [r for r in rows if r["id"] in allowed_ids]
 
     groups: Dict[str, List[Any]] = {}
     for row in rows:
@@ -99,7 +112,12 @@ def build_preview(subject_id: str,
 
     items = []
     for row in selected_rows:
-        public = to_public(row)
+        public = to_public(
+            row,
+            subject_id=subject_id,
+            viewer_user_id=viewer_user_id,
+            check_visibility=True,
+        )
         public["estimated_minutes"] = TYPE_MINUTES.get(row["question_type"], 2)
         items.append(public)
 
@@ -133,14 +151,41 @@ def build_preview(subject_id: str,
 TYPE_LABELS = {"single_choice": "单选题", "judgement": "判断题", "short_answer": "简答题"}
 
 
+def _assert_can_export_answer_key(subject_id: str, viewer_user_id: Optional[str]) -> None:
+    """校验导出含参考答案 Word 试卷的服务端授权（仅课程教师/管理员/个人学科创建者）。"""
+    if viewer_user_id is None:
+        return
+    from services import auth_service, teaching_access as access
+
+    bound = access.subject_scope(subject_id)
+    if bound["scope"] == "owned":
+        if access.is_admin(viewer_user_id) or (
+            bound.get("course_id") and access.is_course_teacher(viewer_user_id, bound["course_id"])
+        ):
+            return
+        raise PermissionError("只有本课程的授课教师或管理员可以导出含参考答案的试卷")
+    if bound["scope"] == "personal":
+        if access.is_admin(viewer_user_id) or viewer_user_id == bound.get("owner_user_id"):
+            return
+        raise PermissionError("只有个人学科创建者或管理员可以导出含参考答案的试卷")
+    role = auth_service.get_role(viewer_user_id)
+    if role not in (auth_service.ROLE_TEACHER, auth_service.ROLE_ADMIN):
+        raise PermissionError("只有教师或管理员可以导出含参考答案的试卷")
+
+
 def export_docx(subject_id: str,
                 knowledge_points: Optional[List[str]] = None,
                 count: int = DEFAULT_COUNT,
                 types: Optional[List[str]] = None,
                 duration_min: Optional[int] = None,
-                title: str = "智能组卷") -> Dict[str, Any]:
+                title: str = "智能组卷",
+                viewer_user_id: Optional[str] = None) -> Dict[str, Any]:
     """生成可下载的 Word 试卷 + 参考答案（答案只给老师）。"""
-    preview = build_preview(subject_id, knowledge_points, count, types, duration_min)
+    _assert_can_export_answer_key(subject_id, viewer_user_id)
+    preview = build_preview(
+        subject_id, knowledge_points, count, types, duration_min,
+        viewer_user_id=viewer_user_id,
+    )
     if not preview["items"]:
         raise ValueError("没有可导出的题目（题库为空或筛选条件过窄）")
 

@@ -28,6 +28,7 @@ from services.learning_data import (
     ensure_knowledge_point,
     normalize_kp_name,
     derive_attempt_score_and_status,
+    sanitize_textbook_source,
     QUESTION_TYPES,
     ATTEMPT_KINDS,
     GRADE_GRADED,
@@ -156,7 +157,13 @@ def grade_short_answer_with_ai(
     }
 
 
-def to_public(row: Any) -> Dict[str, Any]:
+def to_public(
+    row: Any,
+    *,
+    subject_id: Optional[str] = None,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = False,
+) -> Dict[str, Any]:
     """
     把题库记录转换为"可下发给前端"的题目结构（**不含标准答案与解析**）。
 
@@ -174,7 +181,8 @@ def to_public(row: Any) -> Dict[str, Any]:
         raw_sp = row.get("scoring_points")
         raw_hints = row.get("hints")
         raw_ref_steps = row.get("reference_steps")
-        raw_tb = row.get("textbook_source")
+        raw_tb = row.get("textbook_source") if "textbook_source" in row else row.get("textbook_source_json")
+        row_subject_id = subject_id or row.get("subject_id")
     else:
         keys = set(row.keys())
         options = json.loads(row["options_json"] or "[]")
@@ -184,7 +192,8 @@ def to_public(row: Any) -> Dict[str, Any]:
         raw_sp = json.loads(row["scoring_points_json"] or "null") if "scoring_points_json" in keys else None
         raw_hints = json.loads(row["hints_json"] or "null") if "hints_json" in keys else None
         raw_ref_steps = json.loads(row["reference_steps_json"] or "null") if "reference_steps_json" in keys else None
-        raw_tb = json.loads(row["textbook_source_json"] or "null") if "textbook_source_json" in keys else None
+        raw_tb = row["textbook_source_json"] if "textbook_source_json" in keys else None
+        row_subject_id = subject_id or (row["subject_id"] if "subject_id" in keys else None)
     try:
         full_score = float(raw_full) if raw_full is not None and float(raw_full) > 0 else 1.0
     except (TypeError, ValueError):
@@ -219,8 +228,14 @@ def to_public(row: Any) -> Dict[str, Any]:
         item["scaffold_hints"] = build_scaffold_hints(item)
     if isinstance(raw_ref_steps, list) and raw_ref_steps:
         item["has_reference_steps"] = True
-    if isinstance(raw_tb, dict) and raw_tb:
-        item["textbook_source"] = raw_tb
+    clean_tb = sanitize_textbook_source(
+        raw_tb,
+        subject_id=row_subject_id,
+        viewer_user_id=viewer_user_id,
+        check_visibility=check_visibility,
+    )
+    if clean_tb:
+        item["textbook_source"] = clean_tb
     return item
 
 
@@ -399,7 +414,7 @@ def persist_questions(
                 if isinstance(q.get("reference_steps"), list) else None
             hints = [str(h).strip() for h in (q.get("hints") or []) if str(h).strip()] \
                 if isinstance(q.get("hints"), list) else None
-            tb_src = q.get("textbook_source") if isinstance(q.get("textbook_source"), dict) else None
+            tb_src = sanitize_textbook_source(q.get("textbook_source"))
             chash = _content_hash(subject_id, qtype, stem)
             now = _now()
             row = conn.execute(
@@ -457,22 +472,37 @@ def persist_questions(
         conn.close()
 
 
-def get_question_public(question_id: str) -> Optional[Dict[str, Any]]:
-    """获取题目（不含标准答案），供测验作答使用"""
+def get_question_public(
+    question_id: str,
+    *,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """获取题目（不含标准答案），供测验作答使用（默认按可见性 fail-closed 过滤教材出处）。"""
     conn = _get_db()
     try:
         row = conn.execute("SELECT * FROM quiz_questions WHERE id=?", (question_id,)).fetchone()
         if not row:
             return None
-        item = to_public(row)
+        item = to_public(
+            row,
+            subject_id=row["subject_id"],
+            viewer_user_id=viewer_user_id,
+            check_visibility=check_visibility,
+        )
         item["subject_id"] = row["subject_id"]
         return item
     finally:
         conn.close()
 
 
-def get_questions_public_map(question_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    """批量取题目公开视图（单查询；与逐个 get_question_public 完全等价，供列表接口用）。"""
+def get_questions_public_map(
+    question_ids: List[str],
+    *,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """批量取题目公开视图（单查询；与逐个 get_question_public 完全等价，默认按可见性 fail-closed）。"""
     if not question_ids:
         return {}
     conn = _get_db()
@@ -483,7 +513,12 @@ def get_questions_public_map(question_ids: List[str]) -> Dict[str, Dict[str, Any
             list(question_ids)).fetchall()
         out: Dict[str, Dict[str, Any]] = {}
         for row in rows:
-            item = to_public(row)
+            item = to_public(
+                row,
+                subject_id=row["subject_id"],
+                viewer_user_id=viewer_user_id,
+                check_visibility=check_visibility,
+            )
             item["subject_id"] = row["subject_id"]
             out[row["id"]] = item
         return out
@@ -501,21 +536,197 @@ def get_question_admin(question_id: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-# ==================== 查看答案（会标记为非独立作答） ====================
+# ==================== 题目权限校验（P1-03 / P1-04） ====================
 
-def reveal_answer(question_id: str, user_id: str) -> Dict[str, Any]:
-    """
-    主动查看答案：返回标准答案与解析，并在事件流中记录"已看答案"。
+def _assignment_bindings_map(question_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """批量查询题目绑定的作业记录（来自 teaching.db；失败抛 database_error，严禁 fail-open）。"""
+    ids = list(dict.fromkeys(str(q).strip() for q in (question_ids or []) if str(q or "").strip()))
+    if not ids:
+        return {}
+    conn = None
+    try:
+        from services import teaching_data as td
 
-    注意：查看答案后再次提交的作答会被标记为 after_reveal，
-    不作为独立掌握证据（避免"看过答案再答对"被算作真实掌握）。
+        conn = td._get_db()
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        # 分批查询，避免超长 IN 参数列表
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT aq.question_id, a.id, a.class_id, a.course_id, a.subject_id,
+                           a.status, a.target_student_ids_json
+                    FROM assignments a
+                    JOIN assignment_questions aq ON aq.assignment_id = a.id
+                    WHERE aq.question_id IN ({marks})""",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out.setdefault(r["question_id"], []).append(dict(r))
+        return out
+    except sqlite3.Error as e:
+        logger.error(f"题目作业绑定校验查询失败: {e}", exc_info=True)
+        raise QuizServiceError("题目权限校验失败", "database_error")
+    except QuizServiceError:
+        raise
+    except Exception as e:
+        logger.error(f"题目作业绑定校验异常: {e}", exc_info=True)
+        raise QuizServiceError("题目权限校验失败", "database_error")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _is_privileged_subject_viewer(user_id: Optional[str], subject_id: str) -> bool:
+    """判断是否为该学科的授课教师或管理员。"""
+    if not user_id:
+        return False
+    from services import teaching_access as access
+
+    if access.is_admin(user_id):
+        return True
+    bound = access.subject_scope(subject_id)
+    if bound["scope"] == "owned" and bound.get("course_id"):
+        return access.is_course_teacher(user_id, bound["course_id"])
+    return False
+
+
+def _can_access_bindings(
+    user_id: Optional[str],
+    subject_id: str,
+    bindings: List[Dict[str, Any]],
+    active_class_ids: Optional[set] = None,
+) -> bool:
+    """判断非教师/非管理员用户是否满足作业绑定访问规则。"""
+    if not bindings:
+        return True
+    if not user_id:
+        return False
+    from services import teaching_data as td
+
+    class_ids = active_class_ids
+    if class_ids is None:
+        class_ids = set(td.active_class_ids_for_user(user_id))
+    for b in bindings:
+        if (
+            b.get("status") in ("published", "closed")
+            and b.get("subject_id") == subject_id
+            and b.get("class_id") in class_ids
+            and td.assignment_targets_student(b, user_id)
+        ):
+            return True
+    return False
+
+
+def _filter_accessible_question_ids(
+    user_id: Optional[str],
+    subject_id: str,
+    question_ids: List[str],
+) -> set:
+    """批量过滤当前用户在指定学科下可见/可访问的题目 ID（复用 check_question_access 同一规则）。"""
+    ids = list(dict.fromkeys(str(q).strip() for q in (question_ids or []) if str(q or "").strip()))
+    if not ids:
+        return set()
+    try:
+        from services import teaching_access as access, teaching_data as td
+
+        if not access.can_read_subject(user_id, subject_id):
+            return set()
+        if _is_privileged_subject_viewer(user_id, subject_id):
+            return set(ids)
+        bindings_map = _assignment_bindings_map(ids)
+        active_class_ids = set(td.active_class_ids_for_user(user_id)) if user_id else set()
+        return {
+            qid for qid in ids
+            if _can_access_bindings(user_id, subject_id, bindings_map.get(qid) or [], active_class_ids)
+        }
+    except QuizServiceError:
+        raise
+    except sqlite3.Error as e:
+        logger.error(f"题目列表权限校验失败: {e}", exc_info=True)
+        raise QuizServiceError("题目权限校验失败", "database_error")
+
+
+def check_question_access(
+    user_id: Optional[str],
+    question_id: str,
+    *,
+    subject_id: Optional[str] = None,
+    action: str = "read",
+    require_not_deleted: bool = True,
+) -> Dict[str, Any]:
+    """统一服务端题目权限守卫（供 reveal / answer / variant / list 复用）。
+
+    规则：
+    - 题目不存在 → not_found；
+    - 显式传入 subject_id 且与题目所属学科不一致 → forbidden；
+    - 学科读权限与 api/deps.py:require_subject_read 对齐；
+    - require_not_deleted=True 且题目已软删除 → not_found；
+    - 授课教师 / 管理员对本学科题目放行；
+    - 非教师用户：未绑定任何作业的题目放行；若绑定 1+ 作业，则须至少存在一条
+      status IN ('published','closed') 且本人在该班 active 且在目标名单内的作业。
     """
+    _ = action
+    if not question_id:
+        raise QuizServiceError("题目不存在", "not_found")
     q = get_question_admin(question_id)
     if not q:
         raise QuizServiceError("题目不存在", "not_found")
+
+    q_subject_id = q["subject_id"]
+    if subject_id is not None and str(subject_id).strip() != "" and str(subject_id).strip() != q_subject_id:
+        raise QuizServiceError("题目不属于当前学科", "forbidden")
+
     try:
-        from services.learning_events import emit_event
-        emit_event(
+        from services import teaching_access as access
+        from services.teaching_data import TeachingError
+
+        try:
+            access.require_subject_read(user_id, q_subject_id)
+        except TeachingError as e:
+            raise QuizServiceError(e.message, "forbidden")
+
+        if require_not_deleted and (q.get("deleted_at") or "").strip():
+            raise QuizServiceError("题目已删除", "not_found")
+
+        if _is_privileged_subject_viewer(user_id, q_subject_id):
+            return q
+
+        bindings = _assignment_bindings_map([question_id]).get(question_id) or []
+        if not _can_access_bindings(user_id, q_subject_id, bindings):
+            raise QuizServiceError("你无权访问该题目（作业未发布或不在指派范围内）", "forbidden")
+        return q
+    except QuizServiceError:
+        raise
+    except sqlite3.Error as e:
+        logger.error(f"题目权限校验失败: {e}", exc_info=True)
+        raise QuizServiceError("题目权限校验失败", "database_error")
+
+
+# ==================== 查看答案（会标记为非独立作答） ====================
+
+def reveal_answer(
+    question_id: str,
+    user_id: str,
+    *,
+    require_not_deleted: bool = True,
+) -> Dict[str, Any]:
+    """
+    主动查看答案：返回标准答案与解析，并在事件流中原子记录"已看答案"。
+
+    注意：查看答案后再次提交的作答会被标记为 after_reveal，
+    不作为独立掌握证据（避免"看过答案再答对"被算作真实掌握）。
+    失败闭环（P1-05）：揭晓留痕写入失败时严禁返回答案或解析。
+    """
+    q = check_question_access(
+        user_id, question_id, action="reveal", require_not_deleted=require_not_deleted
+    )
+    try:
+        from services.learning_events import record_event_sync_done
+        record_event_sync_done(
             event_type="quiz_answer_revealed",
             idempotency_key=f"reveal:{user_id}:{question_id}",
             user_id=user_id,
@@ -523,7 +734,8 @@ def reveal_answer(question_id: str, user_id: str) -> Dict[str, Any]:
             payload={"question_id": question_id},
         )
     except Exception as e:
-        logger.warning(f"记录查看答案事件失败（不影响返回）: {e}")
+        logger.error(f"记录查看答案事件失败（拒绝返回答案）: {e}", exc_info=True)
+        raise QuizServiceError("查看答案记录失败，暂不显示答案", "database_error")
 
     options = json.loads(q["options_json"] or "[]")
     return {
@@ -536,18 +748,28 @@ def reveal_answer(question_id: str, user_id: str) -> Dict[str, Any]:
 
 
 def has_revealed(user_id: str, question_id: str) -> bool:
-    """判断该用户是否已查看过该题答案"""
+    """判断该用户是否已查看过该题答案（DB 读取失败时抛 database_error，严禁返回 False）。"""
+    conn = None
     try:
         conn = _get_db()
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM learning_events WHERE idempotency_key=? AND status='DONE'",
-                (f"reveal:{user_id}:{question_id}",)).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-    except Exception:
-        return False
+        row = conn.execute(
+            "SELECT 1 FROM learning_events WHERE idempotency_key=? AND status IN ('DONE', 'PENDING')",
+            (f"reveal:{user_id}:{question_id}",)).fetchone()
+        return row is not None
+    except QuizServiceError:
+        raise
+    except sqlite3.Error as e:
+        logger.error(f"读取查看答案记录失败: {e}", exc_info=True)
+        raise QuizServiceError("查看答案状态读取失败", "database_error")
+    except Exception as e:
+        logger.error(f"读取查看答案记录异常: {e}", exc_info=True)
+        raise QuizServiceError("查看答案状态读取失败", "database_error")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ==================== 作答提交（后端权威判分） ====================
@@ -605,11 +827,10 @@ def submit_attempt(
     Returns:
         判分结果（含正确答案与解析，仅在提交后返回）
     """
-    q = get_question_admin(question_id)
-    if not q:
-        raise QuizServiceError("题目不存在", "not_found")
-
-    subject_id = subject_id or q["subject_id"]
+    q = check_question_access(
+        user_id, question_id, subject_id=subject_id, action="answer", require_not_deleted=True
+    )
+    subject_id = q["subject_id"]
     qtype = q["question_type"]
     options = json.loads(q["options_json"] or "[]")
 
@@ -628,16 +849,77 @@ def submit_attempt(
         if owner and owner != user_id:
             raise QuizServiceError("来源会话不属于当前用户", "forbidden")
 
+    # ---- 参数校验（程序执行，不依赖前端） ----
+    # 客观题的作答必须是本题选项 ID 之一；否则属于无效请求，
+    # 不能悄悄记成"答错"（那会污染错题本与掌握度）
+    if qtype in ("single_choice", "judgement") and options:
+        valid_ids = {(o.get("id") or "").upper() for o in options}
+        submitted = (user_answer or "").strip().upper()
+        if submitted and submitted not in valid_ids:
+            raise QuizServiceError(
+                f"无效选项：{user_answer}（本题可选：{'/'.join(sorted(valid_ids))}）",
+                "invalid_request")
+
+    # 幂等预检（在调用简答题 AI 判分前先查重，避免重复调用模型）
+    if client_token:
+        pre_conn = _get_db()
+        try:
+            ensure_columns(pre_conn, "quiz_attempts")
+            ensure_columns(pre_conn, "quiz_questions")
+            dup = pre_conn.execute(
+                "SELECT * FROM quiz_attempts WHERE user_id=? AND client_token=?",
+                (user_id, client_token)).fetchone()
+            if dup:
+                return _attempt_result(dup, q)
+        except sqlite3.Error as e:
+            logger.error(f"作答查重失败: {e}", exc_info=True)
+            raise QuizServiceError("作答保存失败", "database_error")
+        finally:
+            pre_conn.close()
+
+    # ---- 服务端判分（简答题 AI 判分在写锁外执行，避免长耗时锁库） ----
+    correct_option_id = q["correct_option_id"]
+    grade_status = GRADE_GRADED
+    is_correct: Optional[int] = None
+    user_answer_text = None
+    ai_feedback: Optional[str] = None
+
+    if qtype == "short_answer":
+        # 简答题：有参考答案/解析时交给 AI 判分（记为 ai_graded，不冒充客观判分）；
+        # 没有判分依据或模型不可用时降级为待自评。
+        # 用户之后仍可用"我答对了 / 我答错了"覆盖 AI 判定（见 self_evaluate）。
+        user_answer_text = (user_answer or "").strip()
+        judged = grade_short_answer_with_ai(
+            q["stem"], q["reference_answer"], q["explanation"], user_answer_text or "")
+        if judged is None:
+            grade_status = GRADE_PENDING_SELF
+        else:
+            grade_status = GRADE_AI_GRADED
+            is_correct = 1 if judged["is_correct"] else 0
+            ai_feedback = judged.get("reason") or None
+    elif correct_option_id is None:
+        # 模型答案无法可靠映射为选项 → 不伪造客观判分
+        grade_status = GRADE_PENDING_SELF
+        user_answer_text = _option_text(options, user_answer)
+    else:
+        is_correct = 1 if (user_answer or "").strip().upper() == correct_option_id else 0
+        user_answer_text = _option_text(options, user_answer)
+
     conn = _get_db()
     try:
         ensure_columns(conn, "quiz_attempts")
         ensure_columns(conn, "quiz_questions")
-        # 幂等：同一 client_token 直接返回既有结果（不重复计分/不重复建复习任务）
+        # 用 BEGIN IMMEDIATE 串行化并发 reveal_answer 与 submit_attempt：
+        # 避免 reveal 提交 DONE 并返回答案后，并发的 submit_attempt 仍落为 independent。
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        # 幂等复查（写锁内防止并发同 token 重复插入）
         if client_token:
             dup = conn.execute(
                 "SELECT * FROM quiz_attempts WHERE user_id=? AND client_token=?",
                 (user_id, client_token)).fetchone()
             if dup:
+                conn.rollback()
                 return _attempt_result(dup, q)
 
         # 第几次作答
@@ -647,6 +929,7 @@ def submit_attempt(
         attempt_no = prior + 1
 
         # 作答性质：首次且未看答案 → 独立作答；看过答案 → after_reveal；否则复习重做
+        # has_revealed 在 DB 读失败时抛 database_error（fail-closed，绝不降级成 independent）
         revealed = has_revealed(user_id, question_id)
         if revealed:
             attempt_kind = "after_reveal"
@@ -656,45 +939,6 @@ def submit_attempt(
             attempt_kind = "review"
         if attempt_kind not in ATTEMPT_KINDS:
             attempt_kind = "independent"
-
-        # ---- 参数校验（程序执行，不依赖前端） ----
-        # 客观题的作答必须是本题选项 ID 之一；否则属于无效请求，
-        # 不能悄悄记成"答错"（那会污染错题本与掌握度）
-        if qtype in ("single_choice", "judgement") and options:
-            valid_ids = {(o.get("id") or "").upper() for o in options}
-            submitted = (user_answer or "").strip().upper()
-            if submitted and submitted not in valid_ids:
-                raise QuizServiceError(
-                    f"无效选项：{user_answer}（本题可选：{'/'.join(sorted(valid_ids))}）",
-                    "invalid_request")
-
-        # ---- 服务端判分 ----
-        correct_option_id = q["correct_option_id"]
-        grade_status = GRADE_GRADED
-        is_correct: Optional[int] = None
-        user_answer_text = None
-        ai_feedback: Optional[str] = None
-
-        if qtype == "short_answer":
-            # 简答题：有参考答案/解析时交给 AI 判分（记为 ai_graded，不冒充客观判分）；
-            # 没有判分依据或模型不可用时降级为待自评。
-            # 用户之后仍可用"我答对了 / 我答错了"覆盖 AI 判定（见 self_evaluate）。
-            user_answer_text = (user_answer or "").strip()
-            judged = grade_short_answer_with_ai(
-                q["stem"], q["reference_answer"], q["explanation"], user_answer_text or "")
-            if judged is None:
-                grade_status = GRADE_PENDING_SELF
-            else:
-                grade_status = GRADE_AI_GRADED
-                is_correct = 1 if judged["is_correct"] else 0
-                ai_feedback = judged.get("reason") or None
-        elif correct_option_id is None:
-            # 模型答案无法可靠映射为选项 → 不伪造客观判分
-            grade_status = GRADE_PENDING_SELF
-            user_answer_text = _option_text(options, user_answer)
-        else:
-            is_correct = 1 if (user_answer or "").strip().upper() == correct_option_id else 0
-            user_answer_text = _option_text(options, user_answer)
 
         attempt_id = _new_id("att")
         now = _now()
@@ -741,7 +985,13 @@ def submit_attempt(
         result["attempt_kind"] = attempt_kind
         result["attempt_no"] = attempt_no
         result["grade_status"] = grade_status
+    except QuizServiceError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     except sqlite3.Error as e:
+        if conn.in_transaction:
+            conn.rollback()
         logger.error(f"作答保存失败: {e}", exc_info=True)
         raise QuizServiceError("作答保存失败", "database_error")
     finally:
@@ -824,11 +1074,9 @@ def generate_variant(user_id: str, question_id: str,
     复用 note_service.generate_quiz 的检索与入库链路；只多传一个 variant_of，
     让模型换情境/数字/问法，而不是把原题抄一遍。
     """
-    q = get_question_admin(question_id)
-    if not q:
-        raise QuizServiceError("题目不存在", "not_found")
-    if subject_id and q["subject_id"] != subject_id:
-        raise QuizServiceError("题目不属于该学科", "invalid_request")
+    q = check_question_access(
+        user_id, question_id, subject_id=subject_id, action="variant", require_not_deleted=True
+    )
     if not q["knowledge_point_name"]:
         raise QuizServiceError("该题没有知识点，无法生成变式", "invalid_request")
 
@@ -896,6 +1144,7 @@ def _attempt_result(row, q) -> Dict[str, Any]:
         "explanation": q["explanation"] if q else None,
         "attempt_no": row["attempt_no"],
         "attempt_kind": row["attempt_kind"],
+        "used_hint": bool(row["used_hint"]) if "used_hint" in keys else False,
         "error_code": row["error_code"] if "error_code" in keys else None,
         "error_label": (ERROR_CAUSES.get(row["error_code"])
                         if "error_code" in keys else None),
@@ -1057,7 +1306,12 @@ def questions_by_turns(turn_ids: List[str],
             " ORDER BY created_at ASC, rowid ASC", tuple(ids)).fetchall()
         out: Dict[str, List[Dict[str, Any]]] = {}
         for r in rows:
-            item = to_public(r)
+            item = to_public(
+                r,
+                subject_id=r["subject_id"],
+                viewer_user_id=user_id,
+                check_visibility=True,
+            )
             if user_id:
                 att = conn.execute(
                     """SELECT id, is_correct, grade_status, user_answer, user_answer_text,
@@ -1081,8 +1335,15 @@ def list_questions_for_point(subject_id: str, knowledge_point_name: str,
     用途：学生点知识地图里的知识点时，把"以前出过的题"重新摆出来——
     否则历史对话里明明写着"已出 3 道题"，却再也找不到那些题、无法作答。
     只下发公开字段（**不含标准答案**）；答案仍只在提交作答或显式查看时给出。
+    权限规则与 check_question_access 一致。
     """
     if not subject_id or not knowledge_point_name:
+        return []
+    try:
+        effective_limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        effective_limit = 20
+    if effective_limit == 0:
         return []
     conn = _get_db()
     try:
@@ -1090,11 +1351,21 @@ def list_questions_for_point(subject_id: str, knowledge_point_name: str,
             """SELECT * FROM quiz_questions
                WHERE subject_id=? AND knowledge_point_name=?
                  AND (deleted_at IS NULL OR deleted_at = '')
-               ORDER BY created_at DESC, rowid DESC LIMIT ?""",
-            (subject_id, knowledge_point_name, int(limit))).fetchall()
+               ORDER BY created_at DESC, rowid DESC""",
+            (subject_id, knowledge_point_name)).fetchall()
+        allowed_ids = _filter_accessible_question_ids(
+            user_id, subject_id, [r["id"] for r in rows]
+        )
         items: List[Dict[str, Any]] = []
         for r in rows:
-            item = to_public(r)
+            if r["id"] not in allowed_ids:
+                continue
+            item = to_public(
+                r,
+                subject_id=subject_id,
+                viewer_user_id=user_id,
+                check_visibility=True,
+            )
             if user_id:
                 att = conn.execute(
                     """SELECT id, is_correct, grade_status, user_answer, user_answer_text,
@@ -1105,6 +1376,8 @@ def list_questions_for_point(subject_id: str, knowledge_point_name: str,
                     (user_id, r["id"])).fetchone()
                 item["attempt"] = dict(att) if att else None
             items.append(item)
+            if len(items) >= effective_limit:
+                break
         return items
     finally:
         conn.close()
@@ -1328,9 +1601,14 @@ def list_practice_questions(subject_id: str, user_id: str,
                ORDER BY q.created_at DESC, q.rowid DESC""",
             (user_id, subject_id, kp_id_value)).fetchall()
 
+        allowed_ids = _filter_accessible_question_ids(
+            user_id, subject_id, [r["id"] for r in rows]
+        )
         candidates = []
         legacy_ambiguous_skipped = 0
         for row in rows:
+            if row["id"] not in allowed_ids:
+                continue
             if (row["knowledge_point_id"] or "") == kp_id_value:
                 candidates.append(row)
                 continue
@@ -1381,7 +1659,12 @@ def list_practice_questions(subject_id: str, user_id: str,
         summaries = _latest_practice_attempts(conn, user_id, summary_ids)
 
         def _build_item(row, history_item: bool) -> Dict[str, Any]:
-            item = to_public(row)
+            item = to_public(
+                row,
+                subject_id=subject_id,
+                viewer_user_id=user_id,
+                check_visibility=True,
+            )
             summary = summaries.get(row["id"])
             item["attempt_count"] = int(row["_practice_attempt_count"] or 0)
             item["latest_attempt"] = summary
@@ -1435,11 +1718,19 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
                qs.textbook_source_json AS question_textbook_source_json
         FROM quiz_attempts a
         JOIN (
-            SELECT question_id, MAX(created_at || '|' || rowid) AS latest
+            SELECT question_id, MAX(created_at || '|' || printf('%012d', rowid)) AS latest
             FROM quiz_attempts
             WHERE user_id = ?
+              AND is_correct IS NOT NULL
+              AND is_correct != ''
+              AND COALESCE(NULLIF(attempt_kind, ''), 'independent') IN ('independent', 'review')
+              AND NOT (
+                  COALESCE(grade_status, '') = 'self_evaluated'
+                  AND LOWER(TRIM(CAST(is_correct AS TEXT))) NOT IN ('0', 'false', 'no')
+              )
             GROUP BY question_id
-        ) l ON l.latest = (a.created_at || '|' || a.rowid)
+        ) l ON l.question_id = a.question_id
+           AND l.latest = (a.created_at || '|' || printf('%012d', a.rowid))
         JOIN quiz_questions qs ON qs.id = a.question_id
         WHERE a.user_id = ?
         """
@@ -1447,15 +1738,25 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
         if subject_id:
             q += " AND a.subject_id = ?"
             p.append(subject_id)
-        q += " ORDER BY a.created_at DESC"
+        q += " ORDER BY a.created_at DESC, a.rowid DESC"
         rows = conn.execute(q, p).fetchall()
+        from services import mastery_service
         wrong: List[Dict[str, Any]] = []
         for r in rows:
-            if r["is_correct"] != 0:
+            if (r["is_correct"] is None or r["is_correct"] == ""
+                    or mastery_service._truthy_correct(r["is_correct"])):
                 continue
             options = json.loads(r["options_json"] or "[]")
-            revealed = has_revealed(user_id, r["question_id"])
-            expose = include_answers or revealed
+            reveal_check_failed = False
+            try:
+                revealed = has_revealed(user_id, r["question_id"])
+            except Exception as e:
+                logger.warning(
+                    f"读取错题揭晓状态失败（按未揭晓 fail-closed 处理）: question={r['question_id']}, err={e}"
+                )
+                revealed = False
+                reveal_check_failed = True
+            expose = False if reveal_check_failed else (include_answers or revealed)
             correct_id = r["question_correct_option_id"]
             item: Dict[str, Any] = {
                 "question_id": r["question_id"],
@@ -1486,10 +1787,11 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
                 "teacher_graded_at": (
                     r["teacher_graded_at"] if "teacher_graded_at" in r.keys() else None
                 ),
-                "textbook_source": (
-                    json.loads(r["question_textbook_source_json"])
-                    if ("question_textbook_source_json" in r.keys() and r["question_textbook_source_json"])
-                    else None
+                "textbook_source": sanitize_textbook_source(
+                    r["question_textbook_source_json"] if "question_textbook_source_json" in r.keys() else None,
+                    subject_id=r["subject_id"],
+                    viewer_user_id=user_id,
+                    check_visibility=not include_answers,
                 ),
             }
             if expose:
@@ -1528,7 +1830,8 @@ def get_wrong_question_detail(user_id: str, question_id: str) -> Dict[str, Any]:
         raise QuizServiceError("题目不存在", "not_found")
 
     # 2) 登记"已查看答案"（幂等；后端持久化，换客户端 / 重开页面同样生效）
-    exposed = reveal_answer(question_id, user_id)
+    # 错题本已确认该生作答过此题，允许查看软删除题的历史解析，仍执行学科/作业绑定权限校验。
+    exposed = reveal_answer(question_id, user_id, require_not_deleted=False)
 
     options = json.loads(q["options_json"] or "[]")
     return {
@@ -1597,6 +1900,7 @@ __all__ = [
     "persist_questions",
     "get_question_public",
     "get_question_admin",
+    "check_question_access",
     "reveal_answer",
     "has_revealed",
     "submit_attempt",

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Col, Collapse, Descriptions, Divider, Empty, List, Modal, Progress,
   Radio, Row, Segmented, Select, Space, Table, Tabs, Tag, Tooltip, Typography, message,
@@ -177,6 +177,45 @@ const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   useEffect(() => {
     setAttemptsFor(null);
   }, [profileFor?.id, classId, days, assignmentId]);
+
+  const prevClassIdRef = useRef<string | undefined>(classId);
+  // 切换班级时主动重置上一个班级的敏感数据、抽屉、弹窗、AI 解读与错误状态，避免残留脏状态
+  useEffect(() => {
+    const prev = prevClassIdRef.current;
+    prevClassIdRef.current = classId;
+    if (prev !== classId) {
+      setProfileFor(null);
+      setAttemptsFor(null);
+      setDetailOpen(false);
+      setDetail(null);
+      setDetailError(null);
+      setDetailKpId(null);
+      setQStudentsOpen(false);
+      setQStudents(null);
+      setKpMappingOpen(false);
+      setExplain(null);
+      setError(null);
+      setForbidden(null);
+      setShowAllWrongs(false);
+      setTierFilter('all');
+      if (prev !== undefined) {
+        setData(null);
+        setCompareData(null);
+      }
+    }
+  }, [classId]);
+
+  useEffect(() => {
+    if (focusClassId !== undefined) setClassId(focusClassId);
+  }, [focusClassId]);
+
+  useEffect(() => {
+    setAssignmentId(focusAssignmentId);
+  }, [focusAssignmentId]);
+
+  useEffect(() => {
+    if (focusDays && [7, 30, 90].includes(focusDays)) setDays(focusDays);
+  }, [focusDays]);
 
   // 两班对比（全部有效 vs 仅共同题）
   const [compareClassBId, setCompareClassBId] = useState<string | undefined>();

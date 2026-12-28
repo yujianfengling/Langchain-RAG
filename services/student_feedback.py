@@ -113,17 +113,21 @@ def get_student_feedback_summary(
     in_range = [a for a in attempts if str(a.get("created_at") or "")[:10] >= start_str]
     graded_in_range = [a for a in in_range if a.get("is_correct") is not None]
 
-    # 2) 错因聚合（来自学生自报的 ERROR_CAUSES）
+    # 2) 错因聚合（来自学生自报的 ERROR_CAUSES；仅统计当前仍判错的作答）
     cause_counts: Dict[str, int] = {}
     for a in in_range:
-        code = (a.get("error_code") or "").strip()
-        if code and code in quiz_service.ERROR_CAUSES:
+        raw_correct = a.get("is_correct")
+        if raw_correct is None or raw_correct == "" or mastery_service._truthy_correct(raw_correct):
+            continue
+        code = str(a.get("error_code") or "").strip()
+        label = learning_evidence.master_error_label(code)
+        if code and label:
             cause_counts[code] = cause_counts.get(code, 0) + 1
     total_tagged = sum(cause_counts.values())
     error_causes = [
         {
             "code": code,
-            "label": quiz_service.ERROR_CAUSES[code],
+            "label": learning_evidence.master_error_label(code) or code,
             "count": count,
             "ratio": round(count / total_tagged, 3) if total_tagged else 0.0,
             "advice": ERROR_CAUSE_ADVICE.get(code, ""),
@@ -177,16 +181,17 @@ def get_student_feedback_summary(
     )
 
     # 统计"曾经答错、最新一次已答对"的题目数与知识点（形成性正反馈）
+    # 口径与掌握度/错题本一致：排除 after_reveal、未采信自评答对与待判分作答。
     by_q: Dict[str, List[Dict[str, Any]]] = {}
     for a in attempts:
-        if a.get("is_correct") is None:
+        if not learning_evidence.attempt_counts_in_mastery(a):
             continue
         by_q.setdefault(a["question_id"], []).append(a)
     recovered_questions = 0
     recovered_kps_set = set()
     for hist in by_q.values():
-        had_wrong = any(not bool(x["is_correct"]) for x in hist[:-1])
-        latest_ok = bool(hist[-1]["is_correct"])
+        had_wrong = any(not mastery_service._truthy_correct(x["is_correct"]) for x in hist[:-1])
+        latest_ok = mastery_service._truthy_correct(hist[-1]["is_correct"])
         if had_wrong and latest_ok:
             recovered_questions += 1
             kp_n = (hist[-1].get("knowledge_point_name") or "").strip()
@@ -304,7 +309,9 @@ def get_student_feedback_summary(
                 [{"kp_id": s["kp_id"], "kp_name": s["kp_name"]} for s in missing_specs],
             )
             for s, lv in zip(missing_specs, views):
-                if lv.get("latest_mastery_level") is not None:
+                if (lv.get("latest_mastery_level") is not None
+                        or int(lv.get("latest_excluded_count") or 0) > 0
+                        or int(lv.get("source_attempt_count") or 0) > 0):
                     s["point"] = {"knowledge_point": s["kp_name"],
                                   "knowledge_point_id": s["kp_id"], "latest_view": lv}
         except Exception as e:
@@ -813,12 +820,16 @@ def build_profile_generation_directive(
         try:
             learning_data.ensure_columns(conn, "quiz_attempts")
             rows = conn.execute(
-                """SELECT knowledge_point_name, error_code FROM quiz_attempts
-                   WHERE user_id=? AND subject_id=? AND error_code IS NOT NULL AND error_code != ''
+                """SELECT knowledge_point_name, error_code, is_correct FROM quiz_attempts
+                   WHERE user_id=? AND subject_id=?
+                     AND is_correct IS NOT NULL AND is_correct != ''
+                     AND error_code IS NOT NULL AND error_code != ''
                    ORDER BY rowid DESC LIMIT 80""",
                 (user_id, subject_id),
             ).fetchall()
             for r in rows:
+                if mastery_service._truthy_correct(r["is_correct"]):
+                    continue
                 code = str(r["error_code"] or "").strip()
                 if code not in quiz_service.ERROR_CAUSES:
                     continue

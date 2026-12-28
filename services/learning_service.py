@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS learning_tasks (
     status TEXT NOT NULL DEFAULT 'TODO',
     completed_at TEXT,
     actual_minutes INTEGER,
+    archived_at TEXT,
+    archive_reason TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (plan_id) REFERENCES learning_plans(id) ON DELETE CASCADE
 );
@@ -125,6 +127,321 @@ CREATE TABLE IF NOT EXISTS task_adjustments (
 );
 CREATE INDEX IF NOT EXISTS idx_adjust_task ON task_adjustments(task_id, created_at);
 """
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _ensure_archive_columns(conn: sqlite3.Connection, *, commit: bool = True) -> List[str]:
+    """为 learning_tasks 幂等补齐逻辑归档列（archived_at / archive_reason）。"""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_tasks'"
+    ).fetchone()
+    if not row:
+        return []
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(learning_tasks)").fetchall()}
+    added: List[str] = []
+    for col, ddl in (("archived_at", "TEXT"), ("archive_reason", "TEXT")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE learning_tasks ADD COLUMN {col} {ddl}")
+            added.append(col)
+    if added and commit:
+        conn.commit()
+    return added
+
+
+def resolve_assignment_target_scope(
+    raw_json: Any,
+    *,
+    has_raw: bool = True,
+    parsed_fallback: Any = None,
+) -> tuple[Optional[List[str]], bool]:
+    """严格解析作业定向范围（统一委派至 services.assignment_scope）。"""
+    from services.assignment_scope import parse_target_scope_raw
+    return parse_target_scope_raw(raw_json, has_raw=has_raw, parsed_fallback=parsed_fallback)
+
+
+def _collect_referenced_task_ids(
+    conn: sqlite3.Connection,
+    candidate_ids: List[str],
+) -> Dict[str, List[str]]:
+    """收集候选 learning_tasks.id 在所有已知关联表中的引用来源（同库 + learning_loop.db）。
+
+    只要存在任何引用（quiz_attempts / review_tasks / task_adjustments /
+    plan_adjustments / learning_events），对应任务一律禁止删除。
+    """
+    ids = [str(x) for x in (candidate_ids or []) if x]
+    refs: Dict[str, List[str]] = {}
+    if not ids:
+        return refs
+
+    def _mark(tid: str, src: str) -> None:
+        if tid in id_set:
+            bucket = refs.setdefault(tid, [])
+            if src not in bucket:
+                bucket.append(src)
+
+    id_set = set(ids)
+    marks = ",".join("?" for _ in ids)
+
+    # 1) 同库 learning.db: task_adjustments.task_id
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_adjustments'"
+    ).fetchone():
+        for r in conn.execute(
+            f"SELECT DISTINCT task_id FROM task_adjustments WHERE task_id IN ({marks})",
+            ids,
+        ).fetchall():
+            _mark(str(r[0]), "task_adjustments")
+
+    # 2) 同库 learning.db: plan_adjustments.changes_json
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plan_adjustments'"
+    ).fetchone():
+        for r in conn.execute("SELECT changes_json FROM plan_adjustments").fetchall():
+            raw = r[0]
+            if not raw:
+                continue
+            try:
+                changes = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(changes, list):
+                continue
+            for item in changes:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("task_id"):
+                    _mark(str(item["task_id"]), "plan_adjustments")
+                tids = item.get("task_ids")
+                if isinstance(tids, list):
+                    for tid in tids:
+                        _mark(str(tid), "plan_adjustments")
+
+    # 3) 跨库 learning_loop.db: quiz_attempts.source_task_id / review_tasks.source_task_id / learning_events
+    from services import learning_data
+    loop_conn = None
+    try:
+        if os.path.exists(learning_data.DB_PATH):
+            loop_conn = learning_data._get_db()
+            if loop_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiz_attempts'"
+            ).fetchone():
+                for r in loop_conn.execute(
+                    f"SELECT DISTINCT source_task_id FROM quiz_attempts WHERE source_task_id IN ({marks})",
+                    ids,
+                ).fetchall():
+                    _mark(str(r[0]), "quiz_attempts")
+            if loop_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_tasks'"
+            ).fetchone():
+                for r in loop_conn.execute(
+                    f"SELECT DISTINCT source_task_id FROM review_tasks WHERE source_task_id IN ({marks})",
+                    ids,
+                ).fetchall():
+                    _mark(str(r[0]), "review_tasks")
+            if loop_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_events'"
+            ).fetchone():
+                evt_keys = [f"task_completed:{tid}" for tid in ids]
+                emarks = ",".join("?" for _ in evt_keys)
+                for r in loop_conn.execute(
+                    f"SELECT idempotency_key FROM learning_events WHERE idempotency_key IN ({emarks})",
+                    evt_keys,
+                ).fetchall():
+                    key = str(r[0] or "")
+                    if key.startswith("task_completed:"):
+                        _mark(key[len("task_completed:"):], "learning_events")
+    finally:
+        if loop_conn is not None:
+            loop_conn.close()
+    return refs
+
+
+def _ensure_teacher_task_unique_index(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """为活跃教师作业物化任务创建部分唯一索引；重复历史任务改为逻辑归档（严禁物理 DELETE）。
+
+    规则：
+    - 先获取 BEGIN IMMEDIATE 写锁并确保 archived_at / archive_reason 列存在（同一事务可回滚）；
+    - 若旧库已存在不含 `archived_at IS NULL` 条件的同名唯一索引，则安全重建为仅约束活跃任务；
+    - 绝不对教师任务执行物理 DELETE，仅对无引用的冗余活跃任务执行逻辑归档
+      (`SET archived_at=?, archive_reason='dedupe_duplicate_teacher_task' ... AND archived_at IS NULL`)，
+      彻底消除跨库并发写 `learning_loop.db` 时产生悬空 `source_task_id` 的可能；
+    - 每组重复活跃任务优先保留「已有引用」的任务，其次 COMPLETED、最早 completed_at/created_at、id；
+    - 若某组存在 ≥2 条已被引用的活跃冲突任务，全部保留为活跃并记录结构化冲突报告（跳过索引创建）；
+    - 复跑时如发现已归档任务实际存在引用（如极罕见跨库并发），保留行数据并记录告警与报告。
+    """
+    report: Dict[str, Any] = {
+        "removed": 0,
+        "archived": 0,
+        "conflicts": [],
+        "archived_referenced": [],
+        "index_created": False,
+        "index_migrated": False,
+        "rows_preserved": True,
+    }
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        _ensure_archive_columns(conn, commit=False)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(learning_tasks)").fetchall()}
+        required = {"user_id", "subject_id", "source", "assignment_id", "archived_at", "archive_reason"}
+        if not required.issubset(cols):
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            return report
+
+        def _scan_archived_refs() -> List[Dict[str, Any]]:
+            arch_rows = conn.execute(
+                """SELECT id, user_id, subject_id, assignment_id, archived_at, archive_reason
+                   FROM learning_tasks
+                   WHERE source='teacher_assignment' AND assignment_id IS NOT NULL
+                     AND archived_at IS NOT NULL"""
+            ).fetchall()
+            if not arch_rows:
+                return []
+            arch_refs = _collect_referenced_task_ids(conn, [r["id"] for r in arch_rows])
+            found: List[Dict[str, Any]] = []
+            for r in arch_rows:
+                if r["id"] in arch_refs:
+                    item = {
+                        "task_id": r["id"],
+                        "user_id": r["user_id"],
+                        "subject_id": r["subject_id"],
+                        "assignment_id": r["assignment_id"],
+                        "archived_at": r["archived_at"],
+                        "archive_reason": r["archive_reason"],
+                        "references": arch_refs[r["id"]],
+                    }
+                    found.append(item)
+                    logger.warning(
+                        f"检测到已归档教师任务存在关联引用（已保留行数据，不删除）: "
+                        f"task={r['id']} assignment={r['assignment_id']} refs={arch_refs[r['id']]}"
+                    )
+            return found
+
+        idx_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_unique_teacher_assignment_task'"
+        ).fetchone()
+        has_index = idx_row is not None
+        idx_sql_norm = " ".join(str(idx_row[0] or "").split()).lower() if has_index else ""
+        if has_index and "archived_at is null" in idx_sql_norm:
+            report["archived_referenced"] = _scan_archived_refs()
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            return report
+
+        index_migrated = False
+        if has_index:
+            conn.execute("DROP INDEX idx_unique_teacher_assignment_task")
+            index_migrated = True
+
+        dup_groups = conn.execute(
+            """SELECT user_id, subject_id, source, assignment_id, COUNT(*) AS cnt
+               FROM learning_tasks
+               WHERE source='teacher_assignment' AND assignment_id IS NOT NULL
+                 AND archived_at IS NULL
+               GROUP BY user_id, subject_id, source, assignment_id
+               HAVING cnt > 1"""
+        ).fetchall()
+
+        all_candidate_ids: List[str] = []
+        grouped_rows: List[tuple] = []
+        for grp in dup_groups:
+            rows = conn.execute(
+                """SELECT id, status, completed_at, created_at
+                   FROM learning_tasks
+                   WHERE user_id=? AND subject_id=? AND source=? AND assignment_id=?
+                     AND archived_at IS NULL
+                   ORDER BY CASE WHEN status='COMPLETED' THEN 0 ELSE 1 END,
+                            COALESCE(completed_at, '9999-12-31') ASC,
+                            COALESCE(created_at, '9999-12-31') ASC,
+                            id ASC""",
+                (grp["user_id"], grp["subject_id"], grp["source"], grp["assignment_id"]),
+            ).fetchall()
+            grouped_rows.append((grp, rows))
+            all_candidate_ids.extend(r["id"] for r in rows)
+
+        # 锁内紧邻归档前收集/复核引用；若 learning_loop.db 查询抛错，外层 except 回滚并中止
+        refs = _collect_referenced_task_ids(conn, all_candidate_ids) if all_candidate_ids else {}
+
+        safe_archive_plan: List[tuple] = []
+        conflicts: List[Dict[str, Any]] = []
+        for grp, rows in grouped_rows:
+            # 优先保留已有引用的记录，避免把唯一有真实作答/关联的任务归档
+            ranked = sorted(
+                rows,
+                key=lambda r: (
+                    0 if r["id"] in refs else 1,
+                    0 if r["status"] == "COMPLETED" else 1,
+                    r["completed_at"] or "9999-12-31",
+                    r["created_at"] or "9999-12-31",
+                    r["id"],
+                ),
+            )
+            keep_id = ranked[0]["id"]
+            safe_archives = [r["id"] for r in ranked[1:] if r["id"] not in refs]
+            protected_drops = [r["id"] for r in ranked[1:] if r["id"] in refs]
+            if safe_archives:
+                safe_archive_plan.append((grp, keep_id, safe_archives))
+            if protected_drops:
+                conflict = {
+                    "user_id": grp["user_id"],
+                    "subject_id": grp["subject_id"],
+                    "assignment_id": grp["assignment_id"],
+                    "kept_task_id": keep_id,
+                    "preserved_task_ids": [keep_id] + protected_drops,
+                    "references": {tid: refs[tid] for tid in [keep_id] + protected_drops if tid in refs},
+                }
+                conflicts.append(conflict)
+                logger.warning(
+                    f"历史教师任务存在多条被引用记录，已全部保留（未归档，跳过唯一索引）: "
+                    f"user={grp['user_id']} assignment={grp['assignment_id']} "
+                    f"preserved={conflict['preserved_task_ids']} refs={conflict['references']}"
+                )
+
+        archived = 0
+        now_ts = _now()
+        for grp, keep_id, safe_archives in safe_archive_plan:
+            marks = ",".join("?" for _ in safe_archives)
+            cur = conn.execute(
+                f"""UPDATE learning_tasks
+                    SET archived_at=?, archive_reason=?
+                    WHERE id IN ({marks}) AND archived_at IS NULL""",
+                [now_ts, "dedupe_duplicate_teacher_task", *safe_archives],
+            )
+            archived += int(cur.rowcount or 0)
+            logger.warning(
+                f"逻辑归档无引用重复历史教师任务: keep={keep_id} archived={safe_archives} "
+                f"user={grp['user_id']} assignment={grp['assignment_id']}"
+            )
+        index_created = False
+        if not conflicts:
+            conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_teacher_assignment_task
+                   ON learning_tasks(user_id, subject_id, source, assignment_id)
+                   WHERE source='teacher_assignment' AND assignment_id IS NOT NULL
+                     AND archived_at IS NULL"""
+            )
+            index_created = True
+        archived_referenced = _scan_archived_refs()
+        conn.commit()
+        if archived:
+            logger.warning(f"共安全逻辑归档无引用历史重复教师任务 {archived} 条，conflicts={len(conflicts)}")
+        report["archived"] = archived
+        report["conflicts"] = conflicts
+        report["archived_referenced"] = archived_referenced
+        report["index_created"] = index_created
+        report["index_migrated"] = index_migrated
+        return report
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 def _ensure_base_schema(conn: sqlite3.Connection) -> bool:
@@ -147,6 +464,8 @@ def _ensure_base_schema(conn: sqlite3.Connection) -> bool:
         from services.learning_data import ensure_columns
         ensure_columns(conn, "learning_tasks")
         ensure_columns(conn, "learning_plans")
+        _ensure_archive_columns(conn)
+        _ensure_teacher_task_unique_index(conn)
     except Exception as e:      # 列补齐失败不阻断查询，但必须留痕
         logger.warning(f"补建学习计划表结构后补齐列失败: {e}")
     return True
@@ -182,6 +501,7 @@ def _init_db() -> None:
             from services.learning_data import ensure_columns
             ensure_columns(conn, "learning_tasks")
             ensure_columns(conn, "learning_plans")
+            _ensure_teacher_task_unique_index(conn)
         except Exception as e:
             logger.warning(f"学习计划表结构补齐失败: {e}")
     finally:
@@ -189,10 +509,6 @@ def _init_db() -> None:
 
 
 _init_db()
-
-
-def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
 
 
 def _row_to_plan(row) -> Dict[str, Any]:
@@ -234,6 +550,8 @@ def _row_to_task(row) -> Dict[str, Any]:
                                   if "original_planned_date" in keys else None),
         "completed_at": row["completed_at"],
         "actual_minutes": row["actual_minutes"],
+        "archived_at": row["archived_at"] if "archived_at" in keys else None,
+        "archive_reason": row["archive_reason"] if "archive_reason" in keys else None,
         "created_at": row["created_at"],
     }
 
@@ -267,7 +585,7 @@ def list_plans(subject_id: Optional[str] = None,
         for r in rows:
             plan = _row_to_plan(r)
             tasks = conn.execute(
-                "SELECT * FROM learning_tasks WHERE plan_id=? ORDER BY priority, created_at",
+                "SELECT * FROM learning_tasks WHERE plan_id=? AND archived_at IS NULL ORDER BY priority, created_at",
                 (r["id"],)).fetchall()
             plan["tasks"] = [_row_to_task(t) for t in tasks]
             plans.append(plan)
@@ -292,7 +610,7 @@ def get_plan(plan_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, 
             return None
         plan = _row_to_plan(row)
         tasks = conn.execute(
-            "SELECT * FROM learning_tasks WHERE plan_id=? ORDER BY priority, created_at",
+            "SELECT * FROM learning_tasks WHERE plan_id=? AND archived_at IS NULL ORDER BY priority, created_at",
             (plan_id,)).fetchall()
         plan["tasks"] = [_row_to_task(t) for t in tasks]
         return plan
@@ -625,22 +943,87 @@ def get_task(task_id: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def _filter_visible_student_tasks(
+    tasks: List[Dict[str, Any]],
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """统一学生任务可见性过滤（列表与聚合桶共用）。
+
+    过滤：
+    - archived_at IS NOT NULL 的已归档任务；
+    - source='teacher_assignment' 且带 assignment_id，但所属作业为 draft / 缺失 /
+      定向范围异常（[]、损坏 JSON、非法成员）或不包含当前学生的任务。
+    不影响个人学习任务（manual）、自动复习任务（auto_review）与合法历史作业任务。
+    """
+    active_tasks = [t for t in tasks if not t.get("archived_at")]
+    asg_ids = list({
+        str(t.get("assignment_id"))
+        for t in active_tasks
+        if t.get("source") == "teacher_assignment" and t.get("assignment_id")
+    })
+    if not asg_ids:
+        return active_tasks
+
+    meta_map: Dict[str, tuple[str, Optional[List[str]]]] = {}
+    try:
+        from services import teaching_data as _td
+        tconn = _td._get_db()
+        try:
+            marks = ",".join("?" for _ in asg_ids)
+            rows = tconn.execute(
+                f"SELECT id, status, target_student_ids_json FROM assignments WHERE id IN ({marks})",
+                asg_ids,
+            ).fetchall()
+            for r in rows:
+                targets, _is_targeted = resolve_assignment_target_scope(
+                    r["target_student_ids_json"], has_raw=True,
+                )
+                meta_map[str(r["id"])] = (str(r["status"] or ""), targets)
+        finally:
+            tconn.close()
+    except Exception as e:
+        logger.warning(f"过滤未发布/缺失/非目标作业的教师任务失败（fail-closed 隐藏异常教师任务）: {e}")
+        return [
+            t for t in active_tasks
+            if not (t.get("source") == "teacher_assignment" and t.get("assignment_id"))
+        ]
+
+    visible: List[Dict[str, Any]] = []
+    for t in active_tasks:
+        if t.get("source") == "teacher_assignment" and t.get("assignment_id"):
+            aid = str(t.get("assignment_id"))
+            meta = meta_map.get(aid)
+            if not meta:
+                continue
+            status, targets = meta
+            if status not in ("published", "closed"):
+                continue
+            uid = str(user_id or t.get("user_id") or "")
+            if targets is not None and (not uid or uid not in set(targets)):
+                continue
+        visible.append(t)
+    return visible
+
+
 def list_tasks(
     user_id: Optional[str] = None,
     subject_id: Optional[str] = None,
     bucket: Optional[str] = None,
     plan_id: Optional[str] = None,
     limit: int = 300,
+    *,
+    filter_visible: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     按用户/学科/视图查询任务。
 
     bucket ∈ TASK_BUCKETS；不传则返回全部（按计划日期、优先级排序）。
+    默认经过统一学生可见性过滤（排除已归档任务、draft/缺失/非目标作业的教师任务）。
     """
     today = date.today().isoformat()
     conn = _get_db()
     try:
-        q = "SELECT * FROM learning_tasks WHERE 1=1"
+        q = "SELECT * FROM learning_tasks WHERE archived_at IS NULL"
         p: List[Any] = []
         if user_id:
             q += " AND user_id=?"
@@ -661,11 +1044,16 @@ def list_tasks(
             q += " AND status!='COMPLETED'"
         elif bucket == "completed":
             q += " AND status='COMPLETED'"
-        q += " ORDER BY planned_date IS NULL, planned_date, priority, created_at LIMIT ?"
-        p.append(limit)
-        return [_row_to_task(r) for r in conn.execute(q, p).fetchall()]
+        q += " ORDER BY planned_date IS NULL, planned_date, priority, created_at"
+        if not filter_visible:
+            q += " LIMIT ?"
+            p.append(limit)
+        items = [_row_to_task(r) for r in conn.execute(q, p).fetchall()]
     finally:
         conn.close()
+    if filter_visible:
+        items = _filter_visible_student_tasks(items, user_id=user_id)[:limit]
+    return items
 
 
 def _draft_plan_ids(user_id: str, subject_id: Optional[str] = None) -> set:
@@ -690,7 +1078,7 @@ def get_task_buckets(user_id: str, subject_id: Optional[str] = None,
     一次返回 today / todo / completed / overdue 四个视图 + 计数。
 
     实现说明：单次查询后在内存分组（此前对每个视图各查一次库，
-    首页聚合会因此产生 7 次往返）。分组口径与 list_tasks 的 bucket 完全一致：
+    首页聚合会因此产生 7 次往返）。分组与可见性过滤口径与 list_tasks 完全一致：
     - today     计划日期=今天 且未完成
     - overdue   计划日期<今天 且未完成
     - todo      全部未完成（含 today 与 overdue）
@@ -698,7 +1086,8 @@ def get_task_buckets(user_id: str, subject_id: Optional[str] = None,
     """
     today = date.today().isoformat()
     draft_plans = _draft_plan_ids(user_id, subject_id)
-    # 草案（待确认）计划不作为生效任务进入首页；确认/应用后才出现
+    # 草案（待确认）计划不作为生效任务进入首页；确认/应用后才出现；
+    # list_tasks 已统一执行 archived_at IS NULL 与教师作业 draft/缺失/非目标过滤
     all_tasks = [t for t in list_tasks(user_id, subject_id, bucket=None, limit=1000)
                  if t.get("plan_id") not in draft_plans]
 
@@ -845,62 +1234,200 @@ def create_teacher_task(
         return None
     conn = _get_db()
     try:
+        # 先确保存在活跃计划（避免在 BEGIN IMMEDIATE 内再提交干扰事务）
+        plan_id = _ensure_active_plan(conn, user_id, subject_id)
+        if not getattr(conn, "in_transaction", False):
+            conn.execute("BEGIN IMMEDIATE")
         if source_id:
             row = conn.execute(
                 """SELECT id FROM learning_tasks
                    WHERE user_id=? AND subject_id=? AND source='teacher_assignment'
-                     AND assignment_id=?""",
+                     AND assignment_id=? AND archived_at IS NULL
+                   ORDER BY CASE WHEN status='COMPLETED' THEN 0 ELSE 1 END,
+                            COALESCE(completed_at, '9999-12-31') ASC,
+                            COALESCE(created_at, '9999-12-31') ASC,
+                            id ASC
+                   LIMIT 1""",
                 (user_id, subject_id, source_id)).fetchone()
             if row:
+                conn.rollback()
                 logger.info(f"教师任务已存在，跳过: task={row['id']} assignment={source_id}")
                 return row["id"]
-        plan_id = _ensure_active_plan(conn, user_id, subject_id)
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         now = _now()
         due = planned_date or date.today().isoformat()
-        conn.execute(
-            """INSERT INTO learning_tasks
-               (id, plan_id, subject_id, user_id, knowledge_point, knowledge_point_id,
-                task_type, title, description, priority, estimated_minutes, status,
-                planned_date, original_planned_date, source, assignment_id, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (task_id, plan_id, subject_id, user_id, knowledge_point, knowledge_point_id,
-             task_type, title, description, 1, int(estimated_minutes or 30), "TODO",
-             due, due, "teacher_assignment", source_id, now))
-        conn.commit()
+        try:
+            conn.execute(
+                """INSERT INTO learning_tasks
+                   (id, plan_id, subject_id, user_id, knowledge_point, knowledge_point_id,
+                    task_type, title, description, priority, estimated_minutes, status,
+                    planned_date, original_planned_date, source, assignment_id, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (task_id, plan_id, subject_id, user_id, knowledge_point, knowledge_point_id,
+                 task_type, title, description, 1, int(estimated_minutes or 30), "TODO",
+                 due, due, "teacher_assignment", source_id, now))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            if source_id:
+                row = conn.execute(
+                    """SELECT id FROM learning_tasks
+                       WHERE user_id=? AND subject_id=? AND source='teacher_assignment'
+                         AND assignment_id=? AND archived_at IS NULL
+                       ORDER BY CASE WHEN status='COMPLETED' THEN 0 ELSE 1 END,
+                                COALESCE(completed_at, '9999-12-31') ASC,
+                                COALESCE(created_at, '9999-12-31') ASC,
+                                id ASC
+                       LIMIT 1""",
+                    (user_id, subject_id, source_id)).fetchone()
+                if row:
+                    logger.info(f"并发命中教师任务唯一约束，复用既有任务: task={row['id']} assignment={source_id}")
+                    return row["id"]
+            raise
         logger.info(f"创建教师任务: task={task_id} user={user_id} assignment={source_id}")
         return task_id
     except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         logger.warning(f"创建教师任务失败: {e}")
         return None
     finally:
         conn.close()
 
 
-def find_teacher_tasks(user_id: str, source_id: str) -> List[Dict[str, Any]]:
-    """查某次作业为该学生创建的任务（用于教师端查看完成情况）"""
+def count_teacher_tasks_for_assignment(assignment_id: str) -> int:
+    """统计 learning.db 中某次作业对应的活跃教师任务数（已归档任务不阻断重发）。"""
+    if not assignment_id:
+        return 0
     conn = _get_db()
     try:
-        rows = conn.execute(
-            """SELECT * FROM learning_tasks
-               WHERE user_id=? AND source='teacher_assignment' AND assignment_id=?""",
-            (user_id, source_id)).fetchall()
+        row = conn.execute(
+            """SELECT COUNT(*) AS c FROM learning_tasks
+               WHERE source='teacher_assignment' AND assignment_id=?
+                 AND archived_at IS NULL""",
+            (assignment_id,),
+        ).fetchone()
+        return int(row["c"] if row else 0)
+    finally:
+        conn.close()
+
+
+def delete_orphan_teacher_tasks(
+    assignment_id: str,
+    task_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """安全逻辑归档发布失败产生的临时教师任务（绝不物理 DELETE）。
+
+    硬约束：
+    - 仅归档 source='teacher_assignment' AND assignment_id=? AND status='TODO' AND archived_at IS NULL 的任务；
+    - 先获取 BEGIN IMMEDIATE 写锁，再于锁内检查引用并执行 UPDATE archived_at/archive_reason；
+    - 即使发生跨库并发（learning.db ↔ learning_loop.db），行记录仍保留在表中，彻底消除悬空 source_task_id；
+    - 若传入 task_ids，仅归档本次发布新建的那些任务，绝不触及历史任务；
+    - 返回兼容结构 {"deleted": 0, "archived": N, "skipped_referenced": [...], "rows_preserved": True}。
+    """
+    result: Dict[str, Any] = {
+        "deleted": 0,
+        "archived": 0,
+        "skipped_referenced": [],
+        "rows_preserved": True,
+    }
+    if not assignment_id:
+        return result
+    if task_ids is not None:
+        clean_ids = [str(x) for x in task_ids if x]
+        if not clean_ids:
+            return result
+    else:
+        clean_ids = None
+    conn = _get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_archive_columns(conn, commit=False)
+        q = """SELECT id FROM learning_tasks
+               WHERE source='teacher_assignment' AND assignment_id=? AND status='TODO'
+                 AND archived_at IS NULL"""
+        params: List[Any] = [assignment_id]
+        if clean_ids is not None:
+            marks = ",".join("?" for _ in clean_ids)
+            q += f" AND id IN ({marks})"
+            params.extend(clean_ids)
+        rows = conn.execute(q, params).fetchall()
+        cand_ids = [r["id"] for r in rows]
+        if not cand_ids:
+            if conn.in_transaction:
+                conn.rollback()
+            return result
+        # 锁内紧邻归档前复核引用；若 learning_loop.db 查询异常，回滚并中止归档
+        refs = _collect_referenced_task_ids(conn, cand_ids)
+        safe_ids = [tid for tid in cand_ids if tid not in refs]
+        skipped = [tid for tid in cand_ids if tid in refs]
+        if safe_ids:
+            marks = ",".join("?" for _ in safe_ids)
+            cur = conn.execute(
+                f"""UPDATE learning_tasks
+                    SET archived_at=?, archive_reason=?
+                    WHERE source='teacher_assignment' AND assignment_id=? AND status='TODO'
+                      AND archived_at IS NULL AND id IN ({marks})""",
+                [_now(), "publish_rollback_orphan", assignment_id, *safe_ids],
+            )
+            conn.commit()
+            result["archived"] = int(cur.rowcount or 0)
+        elif conn.in_transaction:
+            conn.rollback()
+        result["skipped_referenced"] = skipped
+        if skipped:
+            logger.warning(
+                f"补偿归档跳过已有引用教师任务: assignment={assignment_id} skipped={skipped}"
+            )
+        return result
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def find_teacher_tasks(
+    user_id: str,
+    source_id: str,
+    *,
+    include_archived: bool = False,
+) -> List[Dict[str, Any]]:
+    """查某次作业为该学生创建的任务（默认仅活跃任务；成绩归属查询传 include_archived=True）。"""
+    conn = _get_db()
+    try:
+        q = """SELECT * FROM learning_tasks
+               WHERE user_id=? AND source='teacher_assignment' AND assignment_id=?"""
+        if not include_archived:
+            q += " AND archived_at IS NULL"
+        rows = conn.execute(q, (user_id, source_id)).fetchall()
         return [_row_to_task(r) for r in rows]
     finally:
         conn.close()
 
 
-def find_teacher_tasks_map(user_id: str, assignment_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
-    """按作业批量取教师任务（单查询；与逐个 find_teacher_tasks 等价，供列表接口用）。"""
+def find_teacher_tasks_map(
+    user_id: str,
+    assignment_ids: List[str],
+    *,
+    include_archived: bool = False,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """按作业批量取教师任务（单查询；默认仅活跃任务，成绩归属查询传 include_archived=True）。"""
     if not assignment_ids:
         return {}
     conn = _get_db()
     try:
         marks = ",".join("?" for _ in assignment_ids)
-        rows = conn.execute(
-            f"""SELECT * FROM learning_tasks
-               WHERE user_id=? AND source='teacher_assignment' AND assignment_id IN ({marks})""",
-            [user_id, *assignment_ids]).fetchall()
+        q = f"""SELECT * FROM learning_tasks
+                WHERE user_id=? AND source='teacher_assignment' AND assignment_id IN ({marks})"""
+        if not include_archived:
+            q += " AND archived_at IS NULL"
+        rows = conn.execute(q, [user_id, *assignment_ids]).fetchall()
         out: Dict[str, List[Dict[str, Any]]] = {}
         for r in rows:
             out.setdefault(r["assignment_id"], []).append(_row_to_task(r))
@@ -909,19 +1436,25 @@ def find_teacher_tasks_map(user_id: str, assignment_ids: List[str]) -> Dict[str,
         conn.close()
 
 
-def find_teacher_tasks_multi(user_ids: List[str], assignment_ids: List[str]) -> Dict[tuple, List[Dict[str, Any]]]:
-    """(user_id, assignment_id) → 任务列表（单查询，供教师端发布统计批量计算）。"""
+def find_teacher_tasks_multi(
+    user_ids: List[str],
+    assignment_ids: List[str],
+    *,
+    include_archived: bool = False,
+) -> Dict[tuple, List[Dict[str, Any]]]:
+    """(user_id, assignment_id) → 任务列表（默认仅活跃任务；成绩归属查询传 include_archived=True）。"""
     if not user_ids or not assignment_ids:
         return {}
     conn = _get_db()
     try:
         umarks = ",".join("?" for _ in user_ids)
         amarks = ",".join("?" for _ in assignment_ids)
-        rows = conn.execute(
-            f"""SELECT * FROM learning_tasks
-               WHERE source='teacher_assignment' AND user_id IN ({umarks})
-                 AND assignment_id IN ({amarks})""",
-            [*user_ids, *assignment_ids]).fetchall()
+        q = f"""SELECT * FROM learning_tasks
+                WHERE source='teacher_assignment' AND user_id IN ({umarks})
+                  AND assignment_id IN ({amarks})"""
+        if not include_archived:
+            q += " AND archived_at IS NULL"
+        rows = conn.execute(q, [*user_ids, *assignment_ids]).fetchall()
         out: Dict[tuple, List[Dict[str, Any]]] = {}
         for r in rows:
             out.setdefault((r["user_id"], r["assignment_id"]), []).append(_row_to_task(r))
@@ -1061,6 +1594,15 @@ def complete_task(
             complete_review_for_source_task(user_id, task_id)
         except Exception as e:
             logger.warning(f"同步关闭复习任务失败（任务状态已保存）: {e}")
+        # 002-C (N-05)：完成教师作业任务后重算有效 teacher_deadline
+        if task.get("source") == "teacher_assignment" and task.get("subject_id"):
+            try:
+                from services import plan_adjustment
+                plan_adjustment.sync_teacher_deadline_from_assignments(
+                    task.get("user_id") or user_id, task["subject_id"]
+                )
+            except Exception as e:
+                logger.warning(f"完成教师任务后同步截止日期失败（任务状态已保存）: {e}")
 
     # 记录学习行为（幂等：重复完成不重复计数；且不改变掌握度）
     behavior_recorded = False

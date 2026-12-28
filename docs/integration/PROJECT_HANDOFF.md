@@ -1,46 +1,29 @@
 # 知学 AI 教育平台｜当前项目交接
 
-> 更新日期：2026-12-26 · 阶段二与阶段三收官成果**已签收并提交至 `master`（`6bc504a`）**；第四阶段「全站最后一公里体验与稳定性打磨」4 项可执行待办已写入下方，下一会话直接按序执行。
+> 更新日期：2026-12-28 · 第一阶段已正式签收（`bb7797e` / `phase1-profile-graph-20261226`）；第二、三阶段（经 `003-F` 最终独立复核，[第 23 号报告](23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md)）当前状态：**「用户已正式签收」**（接受 B 级有条件通过及已披露的非阻断技术边界）。本轮归档标签：`phase23-acceptance-20261228`。
 
-## 版本与工作区现场
+## 版本与归档现场
 
-- 分支：`master`（跟踪 `origin/master`），阶段二+三已提交 HEAD：`6bc504a`（《完成阶段》，前序第一阶段基线为 `bb7797e` / [`phase1-profile-graph-20261226`](https://github.com/yujianfengling/Langchain-RAG/tree/phase1-profile-graph-20261226)，详见 [第一阶段签收记录](13_PHASE1_ACCEPTANCE.md)、[第二阶段报告](14_PHASE2_CLINIC_SCAFFOLD.md)、[第三阶段收官报告](15_PHASE3_FULL_CLOSURE.md)）。
-- 当前工作区：仅本交接文档 `docs/integration/PROJECT_HANDOFF.md` 更新待提交；`6bc504a` 已完整纳入以下阶段二+三成果：
-  - **图谱证据分列与错因诊所 / 阶梯引导**：`services/learning_evidence.py`、`services/graph_bridge.py`、`services/student_feedback.py`、`services/quiz_service.py`（`build_scaffold_hints` 零泄题脚手架）、`api/routes/quiz.py`（`reveal` 补齐 `require_subject_read`）、`api/routes/tutor.py`、`frontend/src/components/LearningEvidence/index.tsx`、`frontend/src/components/KnowledgeGraph/index.tsx`、`frontend/src/components/TutorWorkspace/PracticeCard.tsx` & `index.tsx`。
-  - **课件原页高亮对照**：新增 `frontend/src/components/TextbookPageDrawer.tsx`（PDF 画布高亮 → `page_index` 页面图 → 原文摘录三级平滑回退），证据面板作答卡、错题本与伴学练习卡均可一键直达原页。
-  - **分层补弱派发与完成率口径**：`services/teaching_data.py`（`assignments.target_student_ids_json` 幂等迁移）、`services/assignment_service.py`、`services/review_plan_service.py`、`services/class_analytics.py`（`_task_completion` 严格只计本班正式作业任务，分层作业按目标学生计分母且非目标生不可见/直连 `403`）、`frontend/src/components/Teacher/fusion/ReviewPlanPanel.tsx`。
-  - **待确认知识点映射认领 & 步骤全览**：`GET/POST /api/teacher/courses/{course_id}/kp-mappings` + 新增 `frontend/src/components/Teacher/fusion/KpMappingDrawer.tsx`（挂载于 `AnalyticsPanel.tsx` 知识点与图谱页）；`stepDiff.ts` & `StepDiffDrawer.tsx` 默认折叠、支持一键展开首分歧后的完整参考步骤。
-  - **工程清理**：物理删除 0 生产调用的 `rag/multimodal/pdf/processors/vision_processor.py` 并收敛 `test_processors.py` / `test_trial_permission_guards.py`；`api/app.py` 迁移至 FastAPI `lifespan`；`frontend/dist` 已同步重新构建。
-  - **新增测试与脚本**：`tests/test_phase2_error_clinic_and_scaffold.py`、`tests/test_phase3_textbook_subgroup_mapping.py`、`scripts/e2e/e2e-phase2-clinic-scaffold.cjs`。
-- 后台任务：**无运行中后台进程或服务**（所有隔离验收 `uvicorn` 均已退出并清理临时目录，正式 `data/` 零改动）。
+- 分支：`master`（跟踪 `origin/master`），本提交归档第二、三阶段全部成果（`002-A`、`002-A.1`、`002-B`、`002-C`、`002-D` 及收尾测试夹具修正）。
+- 关键新增与修复文件：含权威纯函数模块 `services/assignment_scope.py`、11 份 `tests/test_rework_002*.py`、3 份 E2E 脚本、第 16–23 号验收/返工报告，以及 `tests/test_page_index.py` 合法 PPTX 样本修正（保留生产 OOXML 校验，补伪造/不完整 PPTX 拒绝用例）。
+- 正式 `data/teaching.db` 与仓库外历史证据目录（`git_text_accept_003/`、`git_text_accept_003r/`、`git_text_accept_003f/`、`git_text_rework_002*/`）均未修改。
 
-## 必须保持的核心契约
+## 验证结果摘要
 
-- 掌握度与证据口径不变：独立证据权重 `1`（`evidence_count` 仍表示独立作答数）、每题最新有效复习权重 `0.5`（单列 `review_count`）、`after_reveal` 与不采信自评不计入掌握度、待判分不计零分、现场补测与正式成绩严格分离。
-- 权限与零自动外部调用不变：进入练习、展开提示、普通提交均不自动触发 `/api/quiz/reveal/*`、`/api/tutor/stream` 或 `/api/quiz/variant`；`teacher_only` 课件原件、标准答案及跨班/非定向作业均对无权学生严格隔离。
+- **`003-F` 基准全仓回归**（归档前 `pytest tests -n 4`）：`1434 passed, 1 failed, 7 skipped, 14 subtests passed`（`247.98s`）；Ruff 全仓 `All checks passed!`、`git diff --check` 退出码 `0`、前端 `eslint --max-warnings 0` 退出码 `0`、`tsc && vite build` 成功（`23.99s`）。
+- **收尾测试修正后定向复验**：`tests/test_page_index.py::test_pptx_is_converted_before_indexing` 已改用 `tests.import_samples.make_pptx` 合法样本并新增 `test_corrupt_or_fake_pptx_rejected_before_conversion`，Ruff 与关联回归通过（详见本轮归档验证记录）。
+- **历史证据复用**：掌握度六场景 `1186/1186`、教学融合 `40/40`、真实 PPTX 翻页 `24/24`、KP 映射跨重启/重建 `15/15`、`F-03` 失败重试 `9/9`、教师路由/搜索/抽屉 `S01–S10` 与端到端 `B.1`（`14/14`）。
 
-## 本轮实跑验证与环境边界
+## 已披露的非阻断风险（保留跟踪）
 
-- **本轮实跑通过**：
-  - 静态与构建：`ruff check .` 0 告警；`npm run lint`（`--max-warnings 0`）0 错 0 警；`npm run build` 通过；`git diff --check` 通过。
-  - 全量 Pytest（隔离目录 `git_text_test_data/`）：**全仓 1,370 项测试 1,364 passed / 6 skipped / 0 failed**（注：Windows PowerPoint 桌面单实例 COM 用例 `tests/test_office_converter.py` 在 `-n 4` 多进程并发抢占 COM 时偶发冲突，按 [AGENTS.md](../../AGENTS.md) §1 串行复跑 100% 通过）。
-  - 三套隔离真实浏览器 E2E（Playwright + Edge，禁用全部在线模型 Key）：`scripts/e2e/e2e-phase2-clinic-scaffold.cjs` **26 PASS / 0 FAIL**（含 4 张新增 UI 截图人工核验）；`scripts/e2e/run_profile_graph_e2e.ps1` **144 PASS / 0 FAIL**；`scripts/e2e/e2e-integration.cjs` **40 PASS / 0 FAIL**。
-- **未验证 / 环境边界**：本轮在无在线大模型 Key 下验证离线确定性链路，未实调在线 API 生成 AI 变式题；`scripts/e2e/e2e-mastery-review-consistency.cjs` 依赖 Node ≥ 22.16（`node:sqlite`），本机当前 Node 为 `v20.18.0`（对应后端一致性套件 `tests/test_mastery_review_consistency.py` 31 项已全过）。
+- **`N-05` 存量旧库同日碰撞边界**：若旧库无来源列的历史人工 `teacher_deadline` 恰好等于历史已关闭作业 `due_date`，迁移会判为 `assignment_sync` 并在关闭后释放为 `None`。存量库升级前必须先备份 `learning.db: plan_constraints`，对同日记录人工核查确认；新建库不受影响。
+- **`paper_builder.py` 默认兼容分支**：`viewer_user_id=None` 仅服务旧单测 `tests/test_paper_builder.py`，无生产 HTTP 入口，后续可收紧为默认 fail-closed。
+- **其余非阻断观察**：`corrupt_bad.pptx` 跳过时 `course_materials.status` 回填、`F-04`、`F-05`、`N-07`、`office_converter.py` 跨进程文件锁、旧 `.ppt` 头校验、`tests/conftest.py` 事件循环。
 
-## 下一步可执行动作与通过标准（第四阶段：最后一公里体验与稳定性打磨）
+## 后续路线
 
-> 说明：用户在提交阶段二+三成果后，新会话先 `git log -1` 核实最新 HEAD，再按序推进以下 4 项精修：
-
-1. **打通「任务与复习」与「待清错题 / 学习成果」跳转闭环**
-   - 入口：`frontend/src/pages/TasksPage.tsx`、`frontend/src/pages/StudentLearningPage.tsx`、`frontend/src/pages/ProfilePage.tsx`、`services/quiz_service.py`（核对 `list_wrong_questions` 返回 `knowledge_point_id`）。
-   - 目标：修复 `TasksPage` 点「开始复习 / 重做错题 / 再做一次」缺少 `action=review|practice` 与稳定 `kpId` 导致伴学页未自动拉起 `PracticeCard` 的断点；为 `TasksPage` 与 `ProfilePage`「错题与成果」中的待清错题接入 `TextbookPageDrawer`（一键看课件原页）与跳回图谱节点定位；让「最近学习成果」可点击跳回伴学打开对应笔记/学习路线。
-2. **教师课堂讲评与题库列表接入「课件原页同屏对照」**
-   - 入口：`frontend/src/components/Teacher/fusion/ReviewPlanPanel.tsx`、`frontend/src/components/Teacher/QuestionBankPanel.tsx`、复用 `frontend/src/components/TextbookPageDrawer.tsx`。
-   - 目标：将讲评方案优先讲评题与题库列表中的静态「教材第 X 页」标签升级为可点击原页预览按钮，支持课堂讲评与答辩演示同屏滑出 PDF 原页/摘录。
-3. **学生个人学情档案「一键导出学情与图谱诊断简报」**
-   - 入口：`frontend/src/pages/ProfilePage.tsx`（纯前端基于当前已加载的权威 `feedback` + `graphNodes` + `wrongs` 生成，零额外模型调用）。
-   - 目标：新增轻量「导出学情诊断简报（Markdown）」按钮，结构化汇总当前学科掌握分布、薄弱先修根因、高频错因诊所建议、待清错题出处与到期复习清单。
-4. **底层并发与测试环境两处小刺根治**
-   - 入口：`services/office_converter.py`、`tests/conftest.py`。
-   - 目标：为 Windows Office COM 转换在进程内 `_COM_LOCK` 之外增加跨进程文件锁，根治 `pytest -n 4` 多 worker 并发抢占 PowerPoint COM 偶发失败；将 `tests/conftest.py` 事件循环探活升级为 Python 3.12 无弃用告警写法。
-- **第四阶段通过标准**：`ruff check .`、`npm run lint --max-warnings 0`、`npm run build` 全零告警；新增第四阶段专项测试与隔离浏览器 E2E 覆盖上述 1～3 链路且全过；`pytest tests -n 4` 全量一次零失败（含 `test_office_converter.py` 并行无冲突）且无 `conftest.py` 事件循环 `DeprecationWarning`。
+1. **第 3.5 阶段（紧接执行）**：工程治理、多 AI 适配与团队协作体系建设（独立分支 `chore/phase35-engineering-governance`）。
+2. **第四阶段**：全站使用流程与稳定性打磨（待第 3.5 阶段复核签收后启动）。
+3. **第五阶段**：教学干预效果追踪体系。
+4. **第六阶段**：个性化 AI 学习教练。
+5. **第七阶段**：真实教学试点、效果评估与大学生创新项目成果准备。

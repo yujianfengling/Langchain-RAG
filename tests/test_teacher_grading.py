@@ -219,9 +219,26 @@ class TeacherGradingTests(TeacherBase):
             questions=[{"type": "single_choice", "question": "后序遍历的顺序是？",
                         "options": ["左右根", "根左右", "左根右", "根右左"],
                         "answer": "左右根", "explanation": "后序=左右根"}], source="test")
-        quiz_service.submit_attempt(self.student_b, public[0]["id"], "B",
-                                    client_token="tg-b1",
-                                    subject_id=self.course["subject_id"])
+        # 002-A（P1-03/P1-04）收紧 submit_attempt 跨课权限后，非本班学生不能再直接调用 submit_attempt
+        # 写入本课程作答；此处直接落库一条跨班历史作答记录，专门验证教师改判与明细查询的班级越界拦截。
+        from services import learning_data
+        import uuid as _uuid
+        conn = learning_data._get_db()
+        try:
+            learning_data.ensure_columns(conn, "quiz_attempts")
+            conn.execute(
+                """INSERT INTO quiz_attempts
+                   (id, user_id, question_id, subject_id, knowledge_point_id, knowledge_point_name,
+                    user_answer, is_correct, grade_status, attempt_no, attempt_kind, client_token,
+                    created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (f"att_{_uuid.uuid4().hex[:12]}", self.student_b, public[0]["id"],
+                 self.course["subject_id"], None, KP, "B", 0, "graded", 1,
+                 "independent", "tg-b1", learning_data._now()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         other_attempt = self._attempt_row(user_id=self.student_b)
         with self.assertRaises(TeachingError) as ctx:
             teacher_grading.regrade_attempt(self.teacher_a, self.klass["id"],

@@ -640,14 +640,22 @@ def list_course_page_index_pages(user_id: str, course_id: str, limit_per_doc: in
         for d in status.get("document_details") or []:
             doc_id = d["doc_id"]
             pages_raw = page_index.list_page_texts(subject_id, doc_id)
-            pages = [
-                {
-                    "page": int(p["page"]),
-                    "display_page": int(p["page"]) + 1,
+            pages = []
+            for p in pages_raw[:limit_per_doc]:
+                raw_page = p.get("page")
+                if raw_page is None or isinstance(raw_page, bool) or raw_page == "":
+                    continue
+                try:
+                    page_no = int(raw_page)
+                except (TypeError, ValueError):
+                    continue
+                if page_no < 1:
+                    continue
+                pages.append({
+                    "page": page_no - 1,  # 0 基（与 quiz_questions.textbook_source 及 AGENTS.md §12 约定一致）
+                    "display_page": page_no,  # 1 基展示页码
                     "snippet": str(p.get("text") or "").replace("\n", " ").strip()[:60],
-                }
-                for p in pages_raw[:limit_per_doc]
-            ]
+                })
             docs.append({
                 "doc_id": doc_id,
                 "file_name": d.get("file_name") or doc_id,

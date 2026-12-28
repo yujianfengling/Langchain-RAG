@@ -238,8 +238,14 @@ class TestTeacherStudentFusion(unittest.TestCase):
         self.assertEqual(ranks[self.s2], 1)  # 并列同名次
         self.assertIsNone(ranks[self.s3])    # 无记录不参与排名
 
-        # 二班学生 s4 只做共同题 q2（答错 0/2）
-        quiz_service.submit_attempt(self.s4, q2["id"], "B", client_token=f"b4-{self.suffix}")
+        # 二班学生 s4 只做共同题 q2（答错 0/2）：先为二班发布含 q2 的已发布作业以满足 P1-03 题目授权校验
+        asg_b = assignment_service.create_assignment(
+            self.teacher_a, self.course["id"], class_id=self.class_b["id"],
+            title="二班共同题测验", question_ids=[q2["id"]],
+        )
+        assignment_service.publish(self.teacher_a, asg_b["id"])
+        t4 = learning_service.find_teacher_tasks(self.s4, asg_b["id"])[0]["id"]
+        quiz_service.submit_attempt(self.s4, q2["id"], "B", client_token=f"b4-{self.suffix}", source_task_id=t4)
         cmp_all = class_analytics.compare_classes(
             self.teacher_a, self.course["id"], self.class_a["id"], self.class_b["id"], scope="common")
         self.assertEqual(cmp_all["common_question_count"], 1)

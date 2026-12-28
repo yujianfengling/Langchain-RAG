@@ -21,6 +21,7 @@
 from config.path_config import get_data_dir
 import json
 import os
+import re
 import shutil
 import sqlite3
 import uuid
@@ -79,6 +80,284 @@ RESULT_STATUS_LABELS = {
 
 # 计入有效统计的判分状态（与 class_analytics / mastery_service 对齐）
 COUNTED_GRADE_STATUSES = ("graded", "ai_graded", "self_evaluated", "teacher_regraded")
+
+
+_ALLOWED_TEXTBOOK_SOURCE_KEYS = (
+    "doc_id",
+    "file_name",
+    "page",
+    "display_page",
+    "printed_page",
+    "snippet",
+)
+
+
+def _tb_clean_text(val: Any, *, max_len: Optional[int] = None) -> Optional[str]:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    if max_len is not None:
+        text = text[:max_len]
+    return text or None
+
+
+def _tb_clean_int(val: Any) -> Optional[int]:
+    if val is None or val == "" or isinstance(val, (bool, dict, list)):
+        return None
+    try:
+        ival = int(val)
+    except (TypeError, ValueError):
+        return None
+    if ival < 0:
+        return None
+    return ival
+
+
+_TB_MAT_TOKEN_RE = re.compile(r"(?:^|[/\s?&:=])m:([A-Za-z0-9_.-]+)", re.IGNORECASE)
+_TB_IDENTITY_KEYS = (
+    "doc_id",
+    "file_name",
+    "filename",
+    "source",
+    "storage_path",
+    "file_path",
+    "path",
+    "image_url",
+    "page_image_url",
+)
+_TB_STRICT_SCALAR_KEYS = (
+    "doc_id",
+    "file_name",
+    "filename",
+    "material_id",
+    "source",
+    "storage_path",
+    "file_path",
+    "path",
+)
+
+
+def _tb_norm_path(value: Any) -> str:
+    return str(value or "").strip().lower().replace("\\", "/")
+
+
+def _tb_norm_filename(name: Any) -> str:
+    return _tb_norm_path(name).split("/")[-1]
+
+
+def _tb_strip_url_query(text: str) -> str:
+    return text.split("?", 1)[0].split("#", 1)[0]
+
+
+def _tb_collect_strings(val: Any, *, _depth: int = 0) -> List[str]:
+    if val is None or _depth > 3 or isinstance(val, bool):
+        return []
+    if isinstance(val, (str, int, float)):
+        s = str(val).strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        out: List[str] = []
+        for item in list(val)[:32]:
+            out.extend(_tb_collect_strings(item, _depth=_depth + 1))
+        return out
+    if isinstance(val, dict):
+        out = []
+        for item in list(val.values())[:32]:
+            out.extend(_tb_collect_strings(item, _depth=_depth + 1))
+        return out
+    return []
+
+
+def sanitize_textbook_source(
+    raw: Any,
+    *,
+    subject_id: Optional[str] = None,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """安全解析并白名单清洗 textbook_source 元数据（不改变 page/display_page 的 0/1 基约定）。
+
+    - 容错解析 JSON 字符串；非 dict 或畸形 JSON 返回 None。
+    - 仅保留允许字段：doc_id / file_name / page / display_page / printed_page / snippet（截断 200 字）。
+    - 当 check_visibility=True 且查看者非课程教师/管理员时，覆盖裸 doc_id、f:/m: 前缀、
+      旧格式字段（filename / source / material_id / storage_path / file_path / path /
+      image_url / page_image_url）及 course_materials 的 doc_id / filename / storage_path /
+      basename 匹配；若命中 teacher_only、引用已删除 m:<id>/material_id、或缺失 subject_id，
+      一律返回 None（fail-closed，剥离全部可间接识别字段）。
+      若仅按文件名引用且课程资料表中无记录（例如离线种子文本摘录），保留清洗后元数据。
+    """
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    else:
+        data = raw
+    if not isinstance(data, dict) or not data:
+        return None
+
+    out: Dict[str, Any] = {}
+    doc_id = _tb_clean_text(data.get("doc_id"))
+    if doc_id:
+        out["doc_id"] = doc_id
+    file_name = _tb_clean_text(data.get("file_name"))
+    if file_name:
+        out["file_name"] = file_name
+    page = _tb_clean_int(data.get("page"))
+    if page is not None:
+        out["page"] = page
+    display_page = _tb_clean_int(data.get("display_page"))
+    if display_page is not None:
+        out["display_page"] = display_page
+    printed_page = _tb_clean_text(data.get("printed_page"))
+    if printed_page:
+        out["printed_page"] = printed_page
+    snippet = _tb_clean_text(data.get("snippet"), max_len=200)
+    if snippet:
+        out["snippet"] = snippet
+
+    if not out:
+        return None
+
+    if check_visibility:
+        if not subject_id:
+            return None
+        try:
+            from services import teaching_access as access, teaching_data as td
+
+            bound = access.subject_scope(subject_id)
+            if bound["scope"] == "personal":
+                if not (
+                    access.is_admin(viewer_user_id)
+                    or (viewer_user_id and viewer_user_id == bound.get("owner_user_id"))
+                ):
+                    return None
+            elif bound["scope"] == "owned":
+                course_id = bound.get("course_id")
+                if not (access.is_course_teacher(viewer_user_id, course_id) or access.is_admin(viewer_user_id)):
+                    if not access.can_read_subject(viewer_user_id, subject_id):
+                        return None
+
+                    # 畸形容器类型的标识字段直接按不可信处理（fail-closed）
+                    for skey in _TB_STRICT_SCALAR_KEYS:
+                        sval = data.get(skey)
+                        if sval is not None and isinstance(sval, (list, dict, bool)):
+                            return None
+
+                    by_id, by_name = access._material_maps(course_id)
+                    all_records: List[Dict[str, Any]] = []
+                    seen_rec_ids = set()
+                    for rec in list(by_id.values()) + list(by_name.values()):
+                        if not isinstance(rec, dict):
+                            continue
+                        rid = rec.get("id")
+                        key = rid if rid is not None else id(rec)
+                        if key in seen_rec_ids:
+                            continue
+                        seen_rec_ids.add(key)
+                        all_records.append(rec)
+
+                    def _is_hidden(rec: Dict[str, Any]) -> bool:
+                        return (rec.get("visibility") or td.VISIBILITY_STUDENTS) != td.VISIBILITY_STUDENTS
+
+                    id_exact: Dict[str, Dict[str, Any]] = {}
+                    id_lower: Dict[str, Dict[str, Any]] = {}
+                    norm_path_map: Dict[str, List[Dict[str, Any]]] = {}
+                    norm_base_map: Dict[str, List[Dict[str, Any]]] = {}
+
+                    def _index_ref(raw_ref: Any, rec: Dict[str, Any]) -> None:
+                        s = str(raw_ref or "").strip()
+                        if not s:
+                            return
+                        for variant in (s, s[2:].strip() if s[:2].lower() in ("m:", "f:") else ""):
+                            if not variant:
+                                continue
+                            np = _tb_norm_path(variant)
+                            nb = _tb_norm_filename(variant)
+                            if np:
+                                norm_path_map.setdefault(np, []).append(rec)
+                            if nb:
+                                norm_base_map.setdefault(nb, []).append(rec)
+
+                    for rec in all_records:
+                        rid = str(rec.get("id") or "").strip()
+                        if rid:
+                            id_exact[rid] = rec
+                            id_lower[rid.lower()] = rec
+                        for mkey in ("doc_id", "filename", "file_name", "storage_path", "file_path", "path"):
+                            _index_ref(rec.get(mkey), rec)
+                    for k, rec in by_name.items():
+                        if isinstance(rec, dict):
+                            _index_ref(k, rec)
+
+                    def _lookup_mat_id(mat_id: str) -> Optional[Dict[str, Any]]:
+                        clean_mid = mat_id.strip()
+                        if not clean_mid:
+                            return None
+                        return by_id.get(clean_mid) or id_exact.get(clean_mid) or id_lower.get(clean_mid.lower())
+
+                    # 1) 显式 material_id 与 m:<id> 引用（不存在或 teacher_only 均 fail-closed）
+                    out_doc_id = out.get("doc_id") or ""
+                    if out_doc_id[:2].lower() == "m:":
+                        rec = _lookup_mat_id(out_doc_id[2:])
+                        if rec is None or _is_hidden(rec):
+                            return None
+                    elif out_doc_id and out_doc_id[:2].lower() != "f:":
+                        rec = _lookup_mat_id(out_doc_id)
+                        if rec is not None and _is_hidden(rec):
+                            return None
+
+                    for raw_mid in _tb_collect_strings(data.get("material_id")):
+                        mid = raw_mid[2:].strip() if raw_mid[:2].lower() == "m:" else raw_mid.strip()
+                        rec = _lookup_mat_id(mid)
+                        if rec is None or _is_hidden(rec):
+                            return None
+
+                    for url_key in ("image_url", "page_image_url", "source", "storage_path", "file_path", "path"):
+                        for raw_val in _tb_collect_strings(data.get(url_key)):
+                            for tok in _TB_MAT_TOKEN_RE.findall(raw_val):
+                                rec = _lookup_mat_id(tok)
+                                if rec is None or _is_hidden(rec):
+                                    return None
+
+                    # 2) 按完整路径 / 文件名 / basename / URL 路径段匹配（裸 doc_id / f: / 旧字段）
+                    for key in _TB_IDENTITY_KEYS:
+                        is_url_key = key in ("image_url", "page_image_url")
+                        for raw_val in _tb_collect_strings(data.get(key)):
+                            clean_val = _tb_strip_url_query(raw_val) if is_url_key else raw_val
+                            variants = [clean_val]
+                            if clean_val[:2].lower() == "f:":
+                                stripped_f = clean_val[2:].strip()
+                                if stripped_f:
+                                    variants.append(stripped_f)
+                            for v in variants:
+                                np = _tb_norm_path(v)
+                                nb = _tb_norm_filename(v)
+                                for rec in norm_path_map.get(np, ()):
+                                    if _is_hidden(rec):
+                                        return None
+                                for rec in norm_base_map.get(nb, ()):
+                                    if _is_hidden(rec):
+                                        return None
+                                if is_url_key:
+                                    for seg in np.split("/"):
+                                        if not seg:
+                                            continue
+                                        seg_rec = _lookup_mat_id(seg)
+                                        if seg_rec is not None and _is_hidden(seg_rec):
+                                            return None
+                                        for rec in norm_base_map.get(seg, ()):
+                                            if _is_hidden(rec):
+                                                return None
+        except Exception as e:
+            logger.warning(f"教材出处可见性过滤失败，按不可见处理（fail-closed）: {e}")
+            return None
+
+    return out
 
 
 def derive_attempt_score_and_status(attempt: Optional[Dict[str, Any]],
@@ -901,6 +1180,7 @@ __all__ = [
     "RESULT_STATUS_LABELS",
     "COUNTED_GRADE_STATUSES",
     "derive_attempt_score_and_status",
+    "sanitize_textbook_source",
     "normalize_kp_name",
     "ensure_knowledge_point",
     "add_knowledge_point_alias",

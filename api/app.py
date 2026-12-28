@@ -553,9 +553,10 @@ if (_DIST_DIR / "index.html").is_file():
     from fastapi.responses import FileResponse
     from fastapi.staticfiles import StaticFiles
 
-    # Windows 注册表常把 .mjs 识别为 text/plain；PDF.js worker 是 ES module，
+    # Windows 注册表常把 .mjs 识别为 text/plain、.svg 识别不全；PDF.js worker 是 ES module，
     # 浏览器会按严格 MIME 拒绝加载，必须在 mount 前修正。
     mimetypes.add_type("text/javascript", ".mjs")
+    mimetypes.add_type("image/svg+xml", ".svg")
 
     _assets_dir = _DIST_DIR / "assets"
     if _assets_dir.is_dir():
@@ -566,10 +567,26 @@ if (_DIST_DIR / "index.html").is_file():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def _spa_fallback(full_path: str):
-        """SPA 路由回退：非后端路径一律交给前端路由（返回 index.html）"""
+        """SPA 路由回退：优先返回 dist 内真实静态文件，其余非后端路径返回 index.html。"""
         if full_path.startswith(_BACKEND_PREFIXES):
             raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(str(_DIST_DIR / "index.html"))
+        dist_root = _DIST_DIR.resolve()
+        if full_path:
+            if "\x00" in full_path or full_path.startswith(("/", "\\")) or "\\" in full_path:
+                raise HTTPException(status_code=404, detail="Not Found")
+            rel = Path(full_path)
+            if rel.is_absolute() or rel.drive or rel.root or ".." in rel.parts:
+                raise HTTPException(status_code=404, detail="Not Found")
+            try:
+                candidate = (dist_root / rel).resolve()
+            except (OSError, ValueError):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if not candidate.is_relative_to(dist_root):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if candidate.is_file():
+                media_type, _ = mimetypes.guess_type(str(candidate))
+                return FileResponse(str(candidate), media_type=media_type)
+        return FileResponse(str(dist_root / "index.html"))
 
     logger.info(f"已托管前端构建产物: {_DIST_DIR}")
 else:

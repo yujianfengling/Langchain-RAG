@@ -1749,6 +1749,7 @@ const ProfilePage: React.FC = () => {
                                 selectedKpId={selectedKpId}
                                 onSelectKp={selectKp}
                                 onAction={handleEvidenceAction}
+                                onRefresh={refreshAll}
                                 refreshToken={`${graphRefreshTick}|${graphNodeId || ''}|${graphKpId || ''}`}
                                 onLoaded={handleEvidenceLoaded}
                               />

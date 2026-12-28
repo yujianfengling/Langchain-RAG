@@ -61,12 +61,19 @@ def _json_load(raw: Any, default: Any) -> Any:
 def _bool_or_none(val: Any) -> Optional[bool]:
     if val is None or val == "":
         return None
-    return bool(val)
+    return mastery_service._truthy_correct(val)
 
 
 def _safe_limit(limit: Any, default: int = 10) -> int:
     try:
         return max(1, min(int(limit or default), 100))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_offset(offset: Any, default: int = 0) -> int:
+    try:
+        return max(0, int(offset or default))
     except (TypeError, ValueError):
         return default
 
@@ -173,6 +180,7 @@ def serialize_evidence_attempt(
     *,
     include_answers: bool = False,
     latest_effective: bool = False,
+    viewer_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """把一条 quiz_attempts 行转成证据详情 attempt（白名单序列化）。
 
@@ -190,7 +198,12 @@ def serialize_evidence_attempt(
     derived = learning_data.derive_attempt_score_and_status(dict(row), full_fallback)
     code = row.get("error_code") or None
     raw_steps = _json_load(row.get("student_steps_json"), None)
-    raw_tb = _json_load(row.get("question_textbook_source_json"), None)
+    tb_src = learning_data.sanitize_textbook_source(
+        row.get("question_textbook_source_json"),
+        subject_id=row.get("subject_id"),
+        viewer_user_id=viewer_user_id or row.get("user_id"),
+        check_visibility=not include_answers,
+    )
     item: Dict[str, Any] = {
         "attempt_id": row.get("id"),
         "question_id": row.get("question_id"),
@@ -219,7 +232,7 @@ def serialize_evidence_attempt(
         "error_label": master_error_label(code),
         "error_note": row.get("error_note"),
         "used_hint": bool(row.get("used_hint")),
-        "textbook_source": raw_tb if isinstance(raw_tb, dict) and raw_tb else None,
+        "textbook_source": tb_src,
         "counted_in_mastery": attempt_counts_in_mastery(row),
         "latest_effective": bool(latest_effective),
     }
@@ -259,10 +272,13 @@ def summarize_kp_attempt_breakdown(
     rev_w = int(eff.get("review_wrong_count") or 0)
     rows = list(all_rows or [])
     after_reveal_n = sum(1 for r in rows if r.get("attempt_kind") == "after_reveal")
-    pending_n = sum(1 for r in rows if r.get("is_correct") is None)
+    pending_n = sum(
+        1 for r in rows
+        if r.get("is_correct") is None or r.get("is_correct") == ""
+    )
     excluded_n = sum(
         1 for r in rows
-        if r.get("is_correct") is not None and not attempt_counts_in_mastery(r)
+        if r.get("is_correct") not in (None, "") and not attempt_counts_in_mastery(r)
     )
     return {
         "independent_count": int(eff.get("evidence_count") or 0),
@@ -282,7 +298,9 @@ def summarize_kp_error_clinic(all_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """聚合单知识点全部错答的错因分布与改进建议（不调用模型，仅基于学生真实自报错因）。"""
     wrong_rows = [
         r for r in (all_rows or [])
-        if r.get("is_correct") is not None and not bool(r.get("is_correct"))
+        if r.get("is_correct") is not None
+        and r.get("is_correct") != ""
+        and not mastery_service._truthy_correct(r.get("is_correct"))
     ]
     counts: Dict[str, int] = {}
     tagged = 0
@@ -518,7 +536,9 @@ def _build_metrics_by_label(snapshot: Dict[str, Any]) -> Dict[str, Dict[str, Any
                  for row in missing_rows],
             )
             for row, lv in zip(missing_rows, views):
-                if lv.get("latest_mastery_level") is not None:
+                if (lv.get("latest_mastery_level") is not None
+                        or int(lv.get("latest_excluded_count") or 0) > 0
+                        or int(lv.get("source_attempt_count") or 0) > 0):
                     derived_by_id[row.get("id")] = {
                         "knowledge_point": row.get("name") or "",
                         "knowledge_point_id": row.get("id"),
@@ -806,39 +826,60 @@ def _kp_or_404(subject_id: str, kp_id: str) -> Dict[str, Any]:
     return kp
 
 
-def _load_kp_attempt_rows(user_id: str, subject_id: str, kp_id: str,
-                          kp_name: str) -> List[Dict[str, Any]]:
-    """读取当前知识点全部作答（精确 kp_id；仅旧行 kp_id 为空时全名精确回退）。"""
+def _load_kp_attempt_rows(
+    user_id: str,
+    subject_id: str,
+    kp_id: str,
+    kp_name: str,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """读取当前知识点作答（精确 kp_id；仅旧行 kp_id 为空时全名精确回退）。
+
+    默认读取全部历史（供汇总/错因/latest 计算）；传 limit/offset 时按分页返回（limit 上限 100）。
+    """
     conn = learning_data._get_db()
     try:
         learning_data.ensure_columns(conn, "quiz_attempts")
         learning_data.ensure_columns(conn, "quiz_questions")
-        rows = conn.execute(
-            """SELECT a.*, a.rowid AS _rowid,
-                      q.stem AS stem, q.question_type AS question_type,
-                      q.full_score AS question_full_score,
-                      q.scoring_points_json AS question_scoring_points_json,
-                      q.reference_steps_json AS question_reference_steps_json,
-                      q.reference_answer AS question_reference_answer,
-                      q.correct_option_id AS question_correct_option_id,
-                      q.options_json AS question_options_json,
-                      q.textbook_source_json AS question_textbook_source_json
-               FROM quiz_attempts a
-               LEFT JOIN quiz_questions q ON q.id = a.question_id
-               WHERE a.user_id=? AND a.subject_id=?
-                 AND (a.knowledge_point_id=?
-                      OR ((a.knowledge_point_id IS NULL OR a.knowledge_point_id='')
-                          AND a.knowledge_point_name=?))
-               ORDER BY a.created_at DESC, a.rowid DESC""",
-            (user_id, subject_id, kp_id, kp_name),
-        ).fetchall()
+        sql = """SELECT a.*, a.rowid AS _rowid,
+                        q.stem AS stem, q.question_type AS question_type,
+                        q.full_score AS question_full_score,
+                        q.scoring_points_json AS question_scoring_points_json,
+                        q.reference_steps_json AS question_reference_steps_json,
+                        q.reference_answer AS question_reference_answer,
+                        q.correct_option_id AS question_correct_option_id,
+                        q.options_json AS question_options_json,
+                        q.textbook_source_json AS question_textbook_source_json
+                 FROM quiz_attempts a
+                 LEFT JOIN quiz_questions q ON q.id = a.question_id
+                 WHERE a.user_id=? AND a.subject_id=?
+                   AND (a.knowledge_point_id=?
+                        OR ((a.knowledge_point_id IS NULL OR a.knowledge_point_id='')
+                            AND a.knowledge_point_name=?))
+                 ORDER BY a.created_at DESC, a.rowid DESC"""
+        params: List[Any] = [user_id, subject_id, kp_id, kp_name]
+        offset_n = _safe_offset(offset)
+        if limit is not None or offset_n > 0:
+            limit_n = _safe_limit(limit) if limit is not None else -1
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit_n, offset_n])
+        rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
 
 
-def _wrong_questions_for(user_id: str, subject_id: str, kp_id: str,
-                         kp_name: str) -> List[Dict[str, Any]]:
+def _wrong_questions_for(
+    user_id: str,
+    subject_id: str,
+    kp_id: str,
+    kp_name: str,
+    *,
+    viewer_user_id: Optional[str] = None,
+    check_visibility: bool = True,
+) -> List[Dict[str, Any]]:
     from services import quiz_service
     wrongs = quiz_service.list_wrong_questions(user_id, subject_id) or []
     out: List[Dict[str, Any]] = []
@@ -856,7 +897,12 @@ def _wrong_questions_for(user_id: str, subject_id: str, kp_id: str,
             continue
         seen.add(qid)
         code = w.get("error_code") or None
-        tb_src = w.get("textbook_source")
+        tb_src = learning_data.sanitize_textbook_source(
+            w.get("textbook_source"),
+            subject_id=subject_id,
+            viewer_user_id=viewer_user_id or user_id,
+            check_visibility=check_visibility,
+        )
         out.append({
             "question_id": qid,
             "stem": w.get("stem") or "",
@@ -864,7 +910,7 @@ def _wrong_questions_for(user_id: str, subject_id: str, kp_id: str,
             "error_label": w.get("error_label") or master_error_label(code),
             "error_note": w.get("error_note"),
             "last_attempt_at": w.get("last_attempt_at"),
-            "textbook_source": tb_src if isinstance(tb_src, dict) and tb_src else None,
+            "textbook_source": tb_src,
         })
     return out
 
@@ -911,11 +957,13 @@ def _build_evidence_payload(
     kp: Dict[str, Any],
     *,
     limit: int = 10,
+    offset: int = 0,
     include_answers: bool = False,
 ) -> Dict[str, Any]:
     kp_id = kp["id"]
     kp_name = kp["name"]
     limit_n = _safe_limit(limit)
+    offset_n = _safe_offset(offset)
     # P1-5：单点证据只构建「目标 + 必要先修子集」的焦点快照，不再全课重算 latest。
     snapshot = build_learning_snapshot(
         user_id, subject_id, focus_kp_id=kp_id, focus_kp_name=kp_name)
@@ -937,7 +985,7 @@ def _build_evidence_payload(
             r, include_answers=include_answers,
             latest_effective=r.get("id") in latest_ids,
         )
-        for r in all_rows[:limit_n]
+        for r in all_rows[offset_n:offset_n + limit_n]
     ]
     # 旧行 knowledge_point_id 为空时按完整名称精确回退：响应中补回当前 KP 的稳定 ID，
     # 让前端始终能用稳定 kp_id 做选中/定位；底层过滤仍只认「空 ID + 全名相等」。
@@ -980,13 +1028,14 @@ def get_student_knowledge_point_evidence(
     subject_id: str,
     kp_id: str,
     limit: int = 10,
+    offset: int = 0,
 ) -> Dict[str, Any]:
     """学生本人证据详情（只读）：只能读取自己的作答；kp 必须属于该 subject。"""
     from services import teaching_access as access
     access.require_subject_read(user_id, subject_id)
     kp = _kp_or_404(subject_id, kp_id)
     return _build_evidence_payload(
-        user_id, subject_id, kp, limit=limit, include_answers=False,
+        user_id, subject_id, kp, limit=limit, offset=offset, include_answers=False,
     )
 
 
@@ -1116,6 +1165,7 @@ def get_teacher_knowledge_point_evidence(
     student_id: str,
     kp_id: str,
     limit: int = 10,
+    offset: int = 0,
 ) -> Dict[str, Any]:
     """教师授权视角证据详情：双权限校验后返回，可含参考步骤/评分点/现场补测。"""
     from services import teaching_access as access
@@ -1132,7 +1182,7 @@ def get_teacher_knowledge_point_evidence(
     kp = _kp_or_404(subject_id, kp_id)
 
     payload = _build_evidence_payload(
-        student_id, subject_id, kp, limit=limit, include_answers=True,
+        student_id, subject_id, kp, limit=limit, offset=offset, include_answers=True,
     )
     kp_rows = learning_data.list_knowledge_points(subject_id) or []
     all_pretests = td.list_live_pretest_records(

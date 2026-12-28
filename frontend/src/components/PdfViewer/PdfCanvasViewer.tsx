@@ -20,16 +20,22 @@ const PdfCanvasViewer: React.FC<{
   highlightPage?: number;
   highlight?: PdfHighlight;
   className?: string;
-}> = ({ data, pages, highlightPage, highlight, className }) => {
+  onLoadSuccess?: (numPages: number) => void;
+}> = ({ data, pages, highlightPage, highlight, className, onLoadSuccess }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRefs = useRef<Record<number, HTMLCanvasElement | null>>({});
   const renderedRef = useRef<Set<number>>(new Set());
   const generationRef = useRef(0);
   const renderTasksRef = useRef<Set<any>>(new Set());
+  const onLoadSuccessRef = useRef(onLoadSuccess);
   const [pdfDoc, setPdfDoc] = useState<any>(null);
   const [pageNumbers, setPageNumbers] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onLoadSuccessRef.current = onLoadSuccess;
+  }, [onLoadSuccess]);
 
   const pageKey = (pages || []).join(',');
 
@@ -58,6 +64,7 @@ const PdfCanvasViewer: React.FC<{
         }
         setPdfDoc(pdf);
         setPageNumbers(nums);
+        onLoadSuccessRef.current?.(pdf.numPages);
       })
       .catch((e: any) => {
         if (!cancelled) setError(e?.message || 'PDF 加载失败');

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Checkbox, Col, DatePicker, Empty, Input, InputNumber, List, Modal, Radio, Row,
   Select, Space, Statistic, Switch, Tag, Typography, message,
@@ -118,7 +118,7 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
   const weakCandidates = useMemo(() => {
     if (!p) return [] as { user_id: string; display_name: string; reason: string }[];
     const serverList = (p as any).recommended_target_students;
-    if (Array.isArray(serverList) && serverList.length > 0) return serverList;
+    if (Array.isArray(serverList)) return serverList;
     const byId = new Map<string, { user_id: string; display_name: string; reasons: string[] }>();
     (p.priority_items || []).forEach((it) => {
       (it.lost_students || []).forEach((stu) => {
@@ -141,8 +141,11 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
     }));
   }, [p]);
 
+  const prevPubOpenRef = useRef(false);
   useEffect(() => {
-    if (pubOpen) {
+    const wasOpen = prevPubOpenRef.current;
+    prevPubOpenRef.current = pubOpen;
+    if (pubOpen && !wasOpen) {
       setPubTargetMode('all');
       setPubTargetIds(weakCandidates.map((c) => c.user_id));
     }
@@ -403,7 +406,11 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="发布后将创建正式补弱作业并物化到本班每位学生的「任务与复习」列表，学生后续作答将重新反馈至班级学情。"
+          message={
+            pubTargetMode === 'targeted'
+              ? `发布后将创建正式补弱作业并物化到已选定的 ${pubTargetIds.length} 名目标学生的「任务与复习」列表，学生后续作答将重新反馈至班级学情。`
+              : '发布后将创建正式补弱作业并物化到本班每位学生的「任务与复习」列表，学生后续作答将重新反馈至班级学情。'
+          }
         />
         <Space direction="vertical" style={{ width: '100%' }} size={10}>
           <div>
