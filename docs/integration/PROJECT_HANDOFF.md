@@ -17,7 +17,7 @@
 
 ## 验证与已知边界
 
-- `python scripts/check_docs.py --all`：23 个有效文档/模板 0 断链、0 个人绝对路径、0 疑似密钥（详见本轮汇报）。
+- `python scripts/check_docs.py --all`：28 个有效文档/模板 0 断链、0 个人绝对路径、0 疑似密钥（含按新组员盲测返工清理的 5 份专题指南）。
 - `ruff check scripts/check_docs.py` 与 `tests/test_credentials_hygiene.py`（7/7）均通过。
 - 隔离环境团队交接演练：在临时本地 Git 仓库验证「新组员阅读入口 → 建分支 → 小改动 → 任务记录 → 负责人接收审查合并」闭环（不推送真实 GitHub，不碰正式库）。
 - **未验证的工具**：`Claude Code`、`Cursor` 仅完成轻量入口文件配置，未在本机安装实测；重构后的去绑定 `AGENTS.md` 未在 `DSH` 重新实测。

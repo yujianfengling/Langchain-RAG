@@ -18,14 +18,14 @@
    - [docs/integration/PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md) — 现在在哪个阶段、有哪些风险
    - [docs/ROADMAP.md](docs/ROADMAP.md) — 长期方向与各阶段边界
    - [docs/tasks/README.md](docs/tasks/README.md) — 去哪里找你的任务与验收标准
-3. **准备 Python 环境**（推荐 Python 3.11 或 3.12）
+3. **准备 Python 环境**（推荐 Python 3.11 或 3.12；统一使用 `venv` 目录以兼容 `install.ps1` / `install.sh` / `start_production.ps1`）
    ```bash
-   python -m venv .venv
-   # Windows PowerShell: .venv\Scripts\Activate.ps1
-   # Linux/macOS:        source .venv/bin/activate
+   python -m venv venv
+   # Windows PowerShell: venv\Scripts\Activate.ps1
+   # Linux/macOS:        source venv/bin/activate
    python -m pip install -r requirements.txt
-   python -m pip install ruff   # 如需本地静态检查
    ```
+   > 说明：`requirements.txt` 已包含 `pytest`、`pytest-xdist` 和 `ruff`，无需单独安装。
 4. **配置本地环境变量与密钥**（切勿提交 `.env` 或 `config/local_secrets.json`）
    ```bash
    # Windows: copy config\env.example .env
@@ -51,6 +51,8 @@
    ```
 
 > **Windows PowerShell 提示**：若执行 `npm` 报执行策略限制，可改用 `npm.cmd`（如 `npm.cmd run lint`、`npm.cmd run build`）。
+>
+> **前端测试约定**：`frontend/package.json` 当前未配置 `npm test`（Vitest/Jest）；前端改动常规验证为 `cd frontend && npm run lint && npm run build`，逻辑与端到端脚本统一放在 `tests/test_*_client.cjs`、`tests/e2e_*.js` 及 `scripts/e2e/*.cjs`（通过 `node` 运行，E2E 需指向隔离后端）。
 
 ---
 

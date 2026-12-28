@@ -35,10 +35,10 @@
    ```
    > 安全提示：历史提交曾包含旧密钥，对外部署前请按 [docs/CREDENTIALS.md](docs/CREDENTIALS.md) 完成轮换。
 
-2. **安装后端依赖并运行只读自检**：
+2. **安装后端依赖并运行只读自检**（统一使用 `venv` 目录，与 `install.ps1` / `start_production.ps1` 一致）：
    ```bash
-   python -m venv .venv
-   # Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
+   python -m venv venv
+   # Windows: venv\Scripts\activate  |  Linux/macOS: source venv/bin/activate
    python -m pip install -r requirements.txt
    python tests/check_first_run.py
    ```

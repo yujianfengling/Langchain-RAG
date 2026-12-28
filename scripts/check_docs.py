@@ -44,6 +44,11 @@ ACTIVE_FILES = [
     "docs/IMPORT_API_CONTRACT.md",
     "docs/CLOUD_EMBEDDING.md",
     "docs/DEMO_GUIDE.md",
+    "docs/DEMO_SCRIPT.md",
+    "docs/LOCAL_SPEECH.md",
+    "docs/TEACHING_EVAL.md",
+    "docs/TRIAL_PACKAGE.md",
+    "docs/TRIAL_RUNBOOK.md",
 ]
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")

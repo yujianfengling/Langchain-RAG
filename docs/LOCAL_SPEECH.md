@@ -2,7 +2,8 @@
 
 > 更新时间：2026-09-26
 > 目标环境：Windows 笔记本 · RTX 4060 Laptop（8 GB 显存）· 32 GB 内存 · Python 3.11
-> 本文不含任何真实密钥。模型文件、缓存、参考音频、录音均在仓库之外（`E:/WORKBUDDY/Game/speech_stack`）。
+> **说明**：新环境推荐优先参考 [DEPLOY.md](DEPLOY.md) 中的轻量语音方案（`sherpa-onnx`）；本文保留 FunASR `speech_stack` 选型、安装与实测记录（2026-12-28 已移除个人绝对路径）。
+> 本文不含任何真实密钥。模型文件、缓存、参考音频、录音均在仓库之外（`<speech-stack-dir>`）。
 
 ---
 
@@ -33,8 +34,8 @@ torch 2.3.1+cu121（独立 venv，不影响主项目 torch 2.6.0+cu124）
 
 ```powershell
 # 1) 语音栈目录（仓库之外，已被 .gitignore 忽略）
-mkdir E:\WORKBUDDY\Game\speech_stack
-cd E:\WORKBUDDY\Game\speech_stack
+mkdir <speech-stack-dir>
+cd <speech-stack-dir>
 
 # 2) 独立虚拟环境
 python -m venv venv
@@ -54,10 +55,10 @@ python -m venv venv
 ### 3.2 模型下载
 
 ```powershell
-cd E:\WORKBUDDY\Game\speech_stack
+cd <speech-stack-dir>
 
 # ASR 模型（FunASR 首次加载会自动下载到 MODELSCOPE_CACHE，约 1 GB）
-$env:MODELSCOPE_CACHE="E:\WORKBUDDY\Game\speech_stack\models\asr"
+$env:MODELSCOPE_CACHE="<speech-stack-dir>\models\asr"
 ..\venv\Scripts\python.exe -c "from funasr import AutoModel; AutoModel(model='paraformer-zh', vad_model='fsmn-vad', punc_model='ct-punc', device='cuda:0', disable_update=True, hub='ms')"
 ```
 
@@ -65,10 +66,10 @@ $env:MODELSCOPE_CACHE="E:\WORKBUDDY\Game\speech_stack\models\asr"
 
 ```powershell
 # 终端一：本地语音服务（模型只加载一次，常驻显存）
-cd E:\WORKBUDDY\Game\git_text
-$env:SPEECH_STACK_DIR="E:\WORKBUDDY\Game\speech_stack"
+cd <repo-root>
+$env:SPEECH_STACK_DIR="<speech-stack-dir>"
 $env:SPEECH_WARMUP_ON_START="1"
-E:\WORKBUDDY\Game\speech_stack\venv\Scripts\python.exe -m speech_service.server
+<speech-stack-dir>\venv\Scripts\python.exe -m speech_service.server
 # 就绪判断：curl http://127.0.0.1:8100/health  → engines.asr.state=ready
 
 # 终端二：主后端（语音默认走本地；SPEECH_BACKEND=auto）

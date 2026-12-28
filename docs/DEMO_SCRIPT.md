@@ -7,7 +7,7 @@
 
 ```powershell
 # 用隔离目录起后端（演示数据与正式数据分开）
-$env:EDU_DATA_DIR="E:/WORKBUDDY/Game/git_text_demo_data"
+$env:EDU_DATA_DIR="../git_text_demo_data"
 $env:ADMIN_USERS="demo_admin"
 python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 cd frontend; npm run dev
