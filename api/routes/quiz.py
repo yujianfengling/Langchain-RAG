@@ -258,6 +258,28 @@ async def list_questions(subject_id: str,
     return SuccessResponse(data={"questions": data}, message="获取题目成功")
 
 
+@router.get("/quiz/questions/{question_id}")
+async def get_question_for_practice(question_id: str,
+                                    subject_id: Optional[str] = None,
+                                    user_id: str = Depends(require_current_user)):
+    """
+    获取单道题目的公开题面与脱敏历史作答（原题重做入口）。
+
+    严格校验学科/作业访问权限且拒绝已删除题目（404/403）；
+    **不下发标准答案与解析，也不登记「已查看答案」**。
+    """
+    try:
+        data = await run_in_threadpool(
+            quiz_service.get_question_for_practice,
+            user_id,
+            question_id,
+            subject_id,
+        )
+        return SuccessResponse(data=data, message="获取题目成功")
+    except QuizServiceError as e:
+        return _quiz_error(e)
+
+
 @router.get("/quiz/wrong")
 async def list_wrong(subject_id: Optional[str] = None,
                      user_id: str = Depends(require_current_user)):

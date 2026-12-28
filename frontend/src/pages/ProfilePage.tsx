@@ -6,9 +6,9 @@ import {
 } from 'antd';
 import {
   ApiOutlined, BookOutlined, BulbOutlined, ClockCircleOutlined, EditOutlined,
-  ExperimentOutlined, FileTextOutlined, FormOutlined, MessageOutlined, ReloadOutlined,
-  RightOutlined, RobotOutlined, SettingOutlined, UnorderedListOutlined, UserOutlined,
-  WarningOutlined,
+  ExperimentOutlined, EyeOutlined, FileTextOutlined, FormOutlined, MessageOutlined,
+  PlayCircleOutlined, PrinterOutlined, ReloadOutlined, RightOutlined, RobotOutlined,
+  SettingOutlined, UnorderedListOutlined, UserOutlined, WarningOutlined,
 } from '@ant-design/icons';
 import type { EChartsOption } from 'echarts';
 import { AuthUser, isLoggedIn, me, updateProfile, uploadAvatar } from '../api/auth';
@@ -27,6 +27,13 @@ import PersonalizationSettings from '../components/PersonalizationSettings';
 import SystemStatusPanel from '../components/SystemStatusPanel';
 import EChart from '../components/EChart';
 import LearningEvidence from '../components/LearningEvidence';
+import WrongQuestionExplainModal from '../components/WrongQuestionExplainModal';
+import ArtifactViewModal, { type ViewableArtifact } from '../components/ArtifactViewModal';
+import DiagnosticBriefModal from '../components/StudentDiagnosticBrief/DiagnosticBriefModal';
+import {
+  buildDiagnosticBriefModel,
+  type DiagnosticBriefModel,
+} from '../components/StudentDiagnosticBrief/briefModel';
 import type { GraphNode, KnowledgeGraphAction } from '../components/KnowledgeGraph';
 import {
   getKnowledgePointLinks, pickPrimaryKnowledgePointLink,
@@ -44,11 +51,14 @@ interface QuizStats {
   accuracy: number | null;
 }
 
-interface ArtifactItem {
+interface ArtifactItem extends ViewableArtifact {
   id: string;
   kind: string;
   kind_label?: string;
   title: string;
+  content?: any;
+  node_id?: string | null;
+  subject_id?: string | null;
   updated_at?: string;
   edited?: boolean;
   stale?: boolean;
@@ -102,8 +112,8 @@ function normalizeIsCorrect(value: unknown): boolean | null {
  */
 const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
-  const { refreshUser } = useAuth();
-  const { currentSubjectId, subjects, courses, select, selectSubject } = useCourse();
+  const { user: authUser, refreshUser } = useAuth();
+  const { currentSubjectId, subjects, courses, status: courseStatus, select, selectSubject } = useCourse();
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
@@ -135,16 +145,23 @@ const ProfilePage: React.FC = () => {
   const [chartView, setChartView] = useState<'trend' | 'causes'>('trend');
   const [feedExpanded, setFeedExpanded] = useState(false);
   const [teacherExpanded, setTeacherExpanded] = useState(false);
+  const [wrongsExpanded, setWrongsExpanded] = useState(false);
+  const [artifactsExpanded, setArtifactsExpanded] = useState(false);
+  const [explainWrong, setExplainWrong] = useState<WrongQuestion | null>(null);
+  const [viewingArtifact, setViewingArtifact] = useState<ArtifactItem | null>(null);
+  const [briefOpen, setBriefOpen] = useState(false);
+  const [briefSnapshot, setBriefSnapshot] = useState<DiagnosticBriefModel | null>(null);
   const [kpFilter, setKpFilter] = useState<'all' | 'focus' | 'strong'>('all');
 
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [userLoading, setUserLoading] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(authUser ?? null);
+  const [userLoading, setUserLoading] = useState(!authUser);
 
   const [feedback, setFeedback] = useState<StudentFeedbackSummary | null>(null);
   const [quizStats, setQuizStats] = useState<QuizStats | null>(null);
   const [wrongs, setWrongs] = useState<WrongQuestion[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [loadedScope, setLoadedScope] = useState<{ userId: string | null; subjectId: string; days: number } | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -161,17 +178,26 @@ const ProfilePage: React.FC = () => {
   const evidenceScrollPendingRef = useRef(false);
   const handleEvidenceLoaded = useCallback(() => setEvidenceLoaded(true), []);
   const dataSeqRef = useRef(0);
+  const lastLoadedSubjectRef = useRef<string | null>(null);
+  const lastAuthUserIdRef = useRef<string | null>(authUser?.id ?? null);
   const subjectInitRef = useRef(false);
   const pendingSubjectRef = useRef<string | null>(null);
 
   const loggedIn = isLoggedIn();
-  // URL 的 subject 是首屏真源；数据/请求一律使用 effectiveSubjectId。
-  const subjectValid = !urlSubject || subjects.length === 0 || subjects.some((s) => s.subject_id === urlSubject);
+  // URL 的 subject 是首屏真源；等 CourseContext 就绪后再验证空课表场景，防止旧账号 URL 学科被误用。
+  const subjectValid = !urlSubject
+    || (subjects.length === 0 ? courseStatus !== 'ready' : subjects.some((s) => s.subject_id === urlSubject));
   const effectiveSubjectId = (urlSubject && subjectValid) ? urlSubject : (currentSubjectId || undefined);
 
   // 首屏：URL 指定学科则同步到全局课程上下文；无 URL subject 时用当前学科补全 URL。
   useEffect(() => {
-    if (subjectInitRef.current || !subjects.length) return;
+    if (courseStatus !== 'ready') return;
+    if (subjectInitRef.current) return;
+    if (!subjects.length) {
+      subjectInitRef.current = true;
+      if (urlSubject) updateQuery({ subject: null, node: null, kp: null }, { replace: true });
+      return;
+    }
     subjectInitRef.current = true;
     if (urlSubject && subjects.some((s) => s.subject_id === urlSubject)) {
       if (urlSubject !== currentSubjectId) {
@@ -184,7 +210,7 @@ const ProfilePage: React.FC = () => {
     } else if (currentSubjectId) {
       updateQuery({ subject: currentSubjectId }, { replace: true });
     }
-  }, [subjects, courses, urlSubject, currentSubjectId, select, selectSubject, updateQuery]);
+  }, [courseStatus, subjects, courses, urlSubject, currentSubjectId, select, selectSubject, updateQuery]);
 
   // 全局学科（顶栏）被切换时 → 同步 URL 并清空不再属于新学科的 node/kp（首次由 URL 同步上下文时不干扰深链）。
   useEffect(() => {
@@ -212,18 +238,65 @@ const ProfilePage: React.FC = () => {
     }
   }, []);
 
+  // 账号切换时彻底清零旧账号的所有档案切片、弹窗状态与学科初始化标记，绝不串号。
+  useEffect(() => {
+    const nextUid = authUser?.id ?? null;
+    if (lastAuthUserIdRef.current !== nextUid) {
+      lastAuthUserIdRef.current = nextUid;
+      dataSeqRef.current += 1;
+      subjectInitRef.current = false;
+      pendingSubjectRef.current = null;
+      lastLoadedSubjectRef.current = null;
+      setFeedback(null);
+      setQuizStats(null);
+      setWrongs([]);
+      setArtifacts([]);
+      setMemories([]);
+      setLoadedScope(null);
+      setGraphNodes([]);
+      setGraphLoaded(false);
+      setExplainWrong(null);
+      setViewingArtifact(null);
+      setWrongsExpanded(false);
+      setArtifactsExpanded(false);
+      setDataError(null);
+      setFeedbackError(null);
+    }
+    if (authUser) {
+      setUser(authUser);
+      setUserLoading(false);
+    } else {
+      void loadUser();
+    }
+  }, [authUser, loadUser]);
+
   const loadData = useCallback(async () => {
     const seq = ++dataSeqRef.current;
+    const currentUid = authUser?.id ?? user?.id ?? null;
     if (!isLoggedIn() || !effectiveSubjectId) {
+      lastLoadedSubjectRef.current = null;
       setFeedback(null); setQuizStats(null);
       setWrongs([]); setArtifacts([]); setMemories([]);
+      setLoadedScope(null);
       setDataError(null); setFeedbackError(null); setDataLoading(false);
       return;
+    }
+    const sid = effectiveSubjectId;
+    // 切换学科时立即清空上一学科的旧切片，避免在途或局部失败时跨科串数。
+    if (lastLoadedSubjectRef.current !== sid) {
+      lastLoadedSubjectRef.current = sid;
+      setFeedback(null);
+      setQuizStats(null);
+      setWrongs([]);
+      setArtifacts([]);
+      setMemories([]);
+      setLoadedScope(null);
+      setExplainWrong(null);
+      setViewingArtifact(null);
     }
     setDataLoading(true);
     setDataError(null);
     setFeedbackError(null);
-    const sid = effectiveSubjectId;
     const [fb, q, w, a, mem] = await Promise.allSettled([
       getStudentFeedback(sid, days),
       getQuizStats(sid),
@@ -231,7 +304,7 @@ const ProfilePage: React.FC = () => {
       listArtifacts(sid),
       getEffectiveMemory(sid),
     ]);
-    if (seq !== dataSeqRef.current) return; // 旧响应不覆盖新学科/新周期
+    if (seq !== dataSeqRef.current) return; // 旧响应不覆盖新学科/新周期/新账号
     if (fb.status === 'fulfilled') setFeedback(fb.value?.data ?? null);
     else {
       // 反馈失败必须明确报错，不能把空反馈当『未评估 / 没有证据』；其他已加载数据保留
@@ -239,27 +312,33 @@ const ProfilePage: React.FC = () => {
       setFeedbackError(errorText(fb.reason, '学情反馈加载失败，请稍后重试'));
     }
     if (q.status === 'fulfilled') setQuizStats((q.value?.data as QuizStats) ?? null);
+    else setQuizStats(null);
     if (w.status === 'fulfilled') setWrongs(w.value?.data ?? []);
+    else setWrongs([]);
     if (a.status === 'fulfilled') setArtifacts(Array.isArray(a.value) ? a.value as ArtifactItem[] : []);
+    else setArtifacts([]);
     if (mem.status === 'fulfilled') setMemories(mem.value?.data?.items ?? []);
+    else setMemories([]);
+    setLoadedScope({ userId: currentUid, subjectId: sid, days });
     if ([fb, q, w, a, mem].every((r) => r.status === 'rejected')) {
       setDataError('学习数据加载失败，请稍后重试');
     }
     setDataLoading(false);
-  }, [effectiveSubjectId, days]);
+  }, [effectiveSubjectId, days, authUser?.id, user?.id]);
 
   const refreshAll = useCallback(() => {
     setGraphRefreshTick((n) => n + 1);
     void loadData();
   }, [loadData]);
 
-  useEffect(() => { loadUser(); }, [loadUser]);
   useEffect(() => { loadData(); }, [loadData]);
 
   // 学科切换时旧图谱节点不可复用（防止把旧学科的节点映射/证据当作新学科结果）。
   useEffect(() => {
     setGraphNodes([]);
     setGraphLoaded(false);
+    setWrongsExpanded(false);
+    setArtifactsExpanded(false);
   }, [effectiveSubjectId]);
 
   const handleGraphLoaded = useCallback((nodes: GraphNode[]) => {
@@ -267,16 +346,30 @@ const ProfilePage: React.FC = () => {
     setGraphLoaded(true);
   }, []);
 
+  // 切换学科、统计周期或账号时立即关闭并丢弃旧简报快照，杜绝跨科/跨账号混入。
+  useEffect(() => {
+    setBriefOpen(false);
+    setBriefSnapshot(null);
+  }, [authUser?.id, effectiveSubjectId, days]);
+
   // 切换学科或时间周期时折叠回精简重点流，避免一次性摊开过多内容
   useEffect(() => {
     setFeedExpanded(false);
+  }, [effectiveSubjectId, days]);
+
+  const assetsReturnPath = useMemo(() => {
+    const qs = new URLSearchParams();
+    if (effectiveSubjectId) qs.set('subject', effectiveSubjectId);
+    qs.set('days', String(days));
+    qs.set('tab', 'assets');
+    return `/me?${qs.toString()}`;
   }, [effectiveSubjectId, days]);
 
   const jumpStudy = useCallback((
     kp: string,
     action: 'explain' | 'practice' | 'prereq' | 'review' | 'adaptive_quiz' | 'plan',
     nodeId?: string | null,
-    opts?: { graphNodeId?: string | null; kpId?: string | null },
+    opts?: { graphNodeId?: string | null; kpId?: string | null; from?: string | null },
   ) => {
     if (!effectiveSubjectId) return;
     const qs = new URLSearchParams();
@@ -287,8 +380,45 @@ const ProfilePage: React.FC = () => {
     qs.set('days', String(days));
     if (opts?.graphNodeId) qs.set('graphNode', opts.graphNodeId);
     if (opts?.kpId) qs.set('kpId', opts.kpId);
+    if (opts?.from) qs.set('from', opts.from);
     navigate(`/student?${qs.toString()}`);
   }, [effectiveSubjectId, days, navigate]);
+
+  const jumpRedoWrong = useCallback((w: WrongQuestion) => {
+    const sid = w.subject_id || effectiveSubjectId || '';
+    const qs = new URLSearchParams();
+    if (sid) qs.set('subject', sid);
+    qs.set('questionId', w.question_id);
+    qs.set('action', 'redo');
+    qs.set('days', String(days));
+    if (w.knowledge_point_id) qs.set('kpId', w.knowledge_point_id);
+    if (w.knowledge_point && w.knowledge_point !== '待确认') qs.set('kp', w.knowledge_point);
+    qs.set('from', assetsReturnPath);
+    navigate(`/student?${qs.toString()}`);
+  }, [effectiveSubjectId, days, assetsReturnPath, navigate]);
+
+  const jumpSameKpWrong = useCallback((w: WrongQuestion) => {
+    const sid = w.subject_id || effectiveSubjectId || '';
+    if (!sid) return;
+    const qs = new URLSearchParams();
+    qs.set('subject', sid);
+    qs.set('action', 'practice');
+    qs.set('days', String(days));
+    if (w.knowledge_point_id) qs.set('kpId', w.knowledge_point_id);
+    if (w.knowledge_point && w.knowledge_point !== '待确认') qs.set('kp', w.knowledge_point);
+    qs.set('from', assetsReturnPath);
+    navigate(`/student?${qs.toString()}`);
+  }, [effectiveSubjectId, days, assetsReturnPath, navigate]);
+
+  const jumpArtifactInTutor = useCallback((a: ViewableArtifact) => {
+    const sid = a.subject_id || effectiveSubjectId || '';
+    const qs = new URLSearchParams();
+    if (sid) qs.set('subject', sid);
+    qs.set('artifact', a.id);
+    if (a.node_id) qs.set('node', a.node_id);
+    qs.set('from', assetsReturnPath);
+    navigate(`/student?${qs.toString()}`);
+  }, [effectiveSubjectId, assetsReturnPath, navigate]);
 
   const handleSubjectChange = (sid: string) => {
     setUrlNotice(null);
@@ -574,6 +704,38 @@ const ProfilePage: React.FC = () => {
   const hasLearningData = totalAttempts > 0 || kpList.length > 0 || wrongs.length > 0
     || teacherFeedback.length > 0 || pretestFeedback.length > 0;
   const currentSubjectName = subjects.find((s) => s.subject_id === effectiveSubjectId)?.name || '未选学科';
+  const currentCourseTitle = courses.find((c) => c.subject_id === effectiveSubjectId)?.title || null;
+  const activeUserId = authUser?.id ?? user?.id ?? null;
+  const briefScopeReady = Boolean(
+    effectiveSubjectId
+    && !dataLoading
+    && !userLoading
+    && !dataError
+    && loadedScope
+    && loadedScope.subjectId === effectiveSubjectId
+    && loadedScope.days === days
+    && loadedScope.userId === activeUserId
+    && (!feedback || (feedback.subject_id === effectiveSubjectId && feedback.days === days)),
+  );
+
+  const handleOpenBrief = () => {
+    if (!briefScopeReady || !effectiveSubjectId) return;
+    const model = buildDiagnosticBriefModel({
+      snapshotKey: `${effectiveSubjectId}|${days}`,
+      studentName: displayName,
+      subjectId: effectiveSubjectId,
+      subjectName: currentSubjectName,
+      courseTitle: currentCourseTitle,
+      days,
+      feedback,
+      feedbackError,
+      quizStats,
+      wrongs,
+      artifacts,
+    });
+    setBriefSnapshot(model);
+    setBriefOpen(true);
+  };
 
   // 主卡优先目标：后端 priority_target 是唯一权威；缺失时回退 weakest/next_action/首个知识点（不硬编码示例）
   const priorityTarget: StudentFeedbackPoint | null = feedback?.priority_target
@@ -913,6 +1075,18 @@ const ProfilePage: React.FC = () => {
                 { label: '90天', value: 90 },
               ]}
             />
+            <Tooltip title={briefScopeReady ? '基于当前已加载真实记录生成可打印/PDF 简报（不调用大模型）' : '请先选择学科并等待当前学情加载完成'}>
+              <span>
+                <Button
+                  icon={<PrinterOutlined />}
+                  disabled={!briefScopeReady}
+                  data-testid="profile-open-brief-btn"
+                  onClick={handleOpenBrief}
+                >
+                  导出诊断简报
+                </Button>
+              </span>
+            </Tooltip>
             <Button type="primary" icon={<RobotOutlined />} onClick={() => navigate('/student')}>
               进入 AI 伴学
             </Button>
@@ -1788,35 +1962,89 @@ const ProfilePage: React.FC = () => {
                               <Button size="small" onClick={() => navigate('/student')}>去做几道练习</Button>
                             </EmptyBlock>
                           ) : (
-                            <List
-                              size="small"
-                              dataSource={wrongs.slice(0, 6)}
-                              renderItem={(w) => (
-                                <List.Item
-                                  actions={w.knowledge_point ? [
-                                    <Button key="ex" size="small" type="link" style={{ padding: 0 }}
-                                            onClick={() => jumpStudy(w.knowledge_point!, 'explain')}>
-                                      精讲
+                            <>
+                              <List
+                                size="small"
+                                dataSource={wrongsExpanded ? wrongs : wrongs.slice(0, 6)}
+                                rowKey={(w) => w.question_id}
+                                renderItem={(w) => {
+                                  const hasKp = Boolean(
+                                    w.knowledge_point_id
+                                    || (w.knowledge_point && w.knowledge_point !== '待确认'),
+                                  );
+                                  const itemActions: React.ReactNode[] = [
+                                    <Tooltip key="redo" title={w.deleted ? '该题已从题库移除，仅可查看历史解析' : undefined}>
+                                      <Button
+                                        size="small"
+                                        type="link"
+                                        icon={<PlayCircleOutlined />}
+                                        disabled={Boolean(w.deleted)}
+                                        style={{ padding: 0 }}
+                                        data-testid={`profile-wrong-redo-${w.question_id}`}
+                                        onClick={() => jumpRedoWrong(w)}
+                                      >
+                                        原题重做
+                                      </Button>
+                                    </Tooltip>,
+                                  ];
+                                  if (hasKp) {
+                                    itemActions.push(
+                                      <Button
+                                        key="same-kp"
+                                        size="small"
+                                        type="link"
+                                        style={{ padding: 0 }}
+                                        data-testid={`profile-wrong-samekp-${w.question_id}`}
+                                        onClick={() => jumpSameKpWrong(w)}
+                                      >
+                                        同考点练
+                                      </Button>,
+                                    );
+                                  }
+                                  itemActions.push(
+                                    <Button
+                                      key="explain"
+                                      size="small"
+                                      type="link"
+                                      icon={<EyeOutlined />}
+                                      style={{ padding: 0 }}
+                                      data-testid={`profile-wrong-explain-${w.question_id}`}
+                                      onClick={() => setExplainWrong(w)}
+                                    >
+                                      查看解析
                                     </Button>,
-                                    <Button key="qz" size="small" type="link" style={{ padding: 0 }}
-                                            onClick={() => jumpStudy(w.knowledge_point!, 'adaptive_quiz')}>
-                                      定制练
-                                    </Button>,
-                                  ] : undefined}
-                                >
-                                  <List.Item.Meta
-                                    title={<Text ellipsis={{ tooltip: w.stem }} style={{ fontSize: 13 }}>{w.stem}</Text>}
-                                    description={
-                                      <Space size={4} wrap>
-                                        {w.knowledge_point && <Tag>{w.knowledge_point}</Tag>}
-                                        {w.error_label && <Tag color="orange">{w.error_label}</Tag>}
-                                        {w.teacher_regraded && <Tag color="blue">含教师评语</Tag>}
-                                      </Space>
-                                    }
-                                  />
-                                </List.Item>
+                                  );
+                                  return (
+                                    <List.Item actions={itemActions} data-testid={`profile-wrong-item-${w.question_id}`}>
+                                      <List.Item.Meta
+                                        title={<Text ellipsis={{ tooltip: w.stem }} style={{ fontSize: 13 }}>{w.stem}</Text>}
+                                        description={
+                                          <Space size={4} wrap>
+                                            {w.knowledge_point && <Tag>{w.knowledge_point}</Tag>}
+                                            {w.error_label && <Tag color="orange">{w.error_label}</Tag>}
+                                            {w.source_channel === 'teacher_assignment' && <Tag color="blue">来自教师作业</Tag>}
+                                            {w.revealed && <Tag color="gold">已看解析</Tag>}
+                                            {w.teacher_regraded && <Tag color="blue">含教师评语</Tag>}
+                                            {w.deleted && <Tag color="red">题目已移除</Tag>}
+                                          </Space>
+                                        }
+                                      />
+                                    </List.Item>
+                                  );
+                                }}
+                              />
+                              {wrongs.length > 6 && (
+                                <div style={{ textAlign: 'center', marginTop: 8 }}>
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    onClick={() => setWrongsExpanded((v) => !v)}
+                                  >
+                                    {wrongsExpanded ? '收起部分错题' : `展开全部 ${wrongs.length} 道待清错题`}
+                                  </Button>
+                                </div>
                               )}
-                            />
+                            </>
                           )}
                         </Card>
                       </Col>
@@ -1832,25 +2060,63 @@ const ProfilePage: React.FC = () => {
                             {artifacts.length === 0 ? (
                               <EmptyBlock description="在 AI 伴学里整理笔记或生成学习路线后会保存在这里。" />
                             ) : (
-                              <List
-                                size="small"
-                                dataSource={artifacts.slice(0, 5)}
-                                renderItem={(a) => (
-                                  <List.Item>
-                                    <List.Item.Meta
-                                      title={
-                                        <Space size={6} wrap>
-                                          <Tag color="green">{a.kind_label || a.kind}</Tag>
-                                          <Text ellipsis={{ tooltip: a.title }} style={{ maxWidth: 280 }}>{a.title}</Text>
-                                          {a.edited && <Tag>已编辑</Tag>}
-                                          {a.stale && <Tag color="orange">资料已更新</Tag>}
-                                        </Space>
-                                      }
-                                      description={<Text type="secondary" style={{ fontSize: 11 }}>更新于 {formatTime(a.updated_at)}</Text>}
-                                    />
-                                  </List.Item>
+                              <>
+                                <List
+                                  size="small"
+                                  dataSource={artifactsExpanded ? artifacts : artifacts.slice(0, 5)}
+                                  rowKey={(a) => a.id}
+                                  renderItem={(a) => (
+                                    <List.Item
+                                      data-testid={`profile-artifact-item-${a.id}`}
+                                      actions={[
+                                        <Button
+                                          key="view"
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: 0 }}
+                                          data-testid={`profile-artifact-view-${a.id}`}
+                                          onClick={() => setViewingArtifact(a)}
+                                        >
+                                          查看
+                                        </Button>,
+                                        <Button
+                                          key="goto"
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: 0 }}
+                                          data-testid={`profile-artifact-goto-${a.id}`}
+                                          onClick={() => jumpArtifactInTutor(a)}
+                                        >
+                                          回到伴学
+                                        </Button>,
+                                      ]}
+                                    >
+                                      <List.Item.Meta
+                                        title={
+                                          <Space size={6} wrap>
+                                            <Tag color="green">{a.kind_label || a.kind}</Tag>
+                                            <Text ellipsis={{ tooltip: a.title }} style={{ maxWidth: 240 }}>{a.title}</Text>
+                                            {a.edited && <Tag>已编辑</Tag>}
+                                            {a.stale && <Tag color="orange">资料已更新</Tag>}
+                                          </Space>
+                                        }
+                                        description={<Text type="secondary" style={{ fontSize: 11 }}>更新于 {formatTime(a.updated_at)}</Text>}
+                                      />
+                                    </List.Item>
+                                  )}
+                                />
+                                {artifacts.length > 5 && (
+                                  <div style={{ textAlign: 'center', marginTop: 8 }}>
+                                    <Button
+                                      size="small"
+                                      type="link"
+                                      onClick={() => setArtifactsExpanded((v) => !v)}
+                                    >
+                                      {artifactsExpanded ? '收起成果列表' : `展开全部 ${artifacts.length} 项学习成果`}
+                                    </Button>
+                                  </div>
                                 )}
-                              />
+                              </>
                             )}
                           </Card>
 
@@ -1980,6 +2246,32 @@ const ProfilePage: React.FC = () => {
           </Card>
         </>
       )}
+
+      <WrongQuestionExplainModal
+        open={Boolean(explainWrong)}
+        wrong={explainWrong}
+        subjectId={explainWrong?.subject_id || effectiveSubjectId}
+        onClose={() => setExplainWrong(null)}
+        onRevealed={() => { void loadData(); }}
+        onRedo={(w) => jumpRedoWrong(w)}
+        onSameKpPractice={(w) => jumpSameKpWrong(w)}
+      />
+
+      <ArtifactViewModal
+        open={Boolean(viewingArtifact)}
+        artifact={viewingArtifact}
+        onClose={() => setViewingArtifact(null)}
+        onOpenInTutor={(a) => jumpArtifactInTutor(a)}
+      />
+
+      <DiagnosticBriefModal
+        open={briefOpen}
+        model={briefSnapshot}
+        onClose={() => {
+          setBriefOpen(false);
+          setBriefSnapshot(null);
+        }}
+      />
     </div>
   );
 };

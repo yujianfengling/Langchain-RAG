@@ -174,13 +174,16 @@ def to_public(
     - 标准答案只在"提交作答后"或"显式查看答案"时返回，避免答案随题目批量下发
     """
     if isinstance(row, dict):
-        options = row.get("options") or []
+        if "options" in row and row.get("options") is not None:
+            options = row.get("options") or []
+        else:
+            options = json.loads(row.get("options_json") or "[]")
         version = row.get("version") or 1
         source = row.get("source")
         raw_full = row.get("full_score")
-        raw_sp = row.get("scoring_points")
-        raw_hints = row.get("hints")
-        raw_ref_steps = row.get("reference_steps")
+        raw_sp = row.get("scoring_points") if "scoring_points" in row else json.loads(row.get("scoring_points_json") or "null")
+        raw_hints = row.get("hints") if "hints" in row else json.loads(row.get("hints_json") or "null")
+        raw_ref_steps = row.get("reference_steps") if "reference_steps" in row else json.loads(row.get("reference_steps_json") or "null")
         raw_tb = row.get("textbook_source") if "textbook_source" in row else row.get("textbook_source_json")
         row_subject_id = subject_id or row.get("subject_id")
     else:
@@ -1694,6 +1697,151 @@ def list_practice_questions(subject_id: str, user_id: str,
             conn.close()
 
 
+def _question_attempt_history(conn: sqlite3.Connection, user_id: str,
+                              question_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """获取该生在单题上的脱敏作答历史（最新在前，不含标准答案与解析）。"""
+    effective_limit = max(1, min(int(limit or 20), 50))
+    rows = conn.execute(
+        """SELECT * FROM quiz_attempts
+           WHERE user_id=? AND question_id=?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?""",
+        (user_id, question_id, effective_limit),
+    ).fetchall()
+    return [_practice_attempt_summary(r) for r in rows]
+
+
+def _is_question_in_wrong_book(conn: sqlite3.Connection, user_id: str,
+                               question_id: str) -> bool:
+    """判断题目当前是否仍在学生错题本中（与 list_wrong_questions 同口径）。"""
+    row = conn.execute(
+        """SELECT is_correct FROM quiz_attempts
+           WHERE user_id = ? AND question_id = ?
+             AND is_correct IS NOT NULL
+             AND is_correct != ''
+             AND COALESCE(NULLIF(attempt_kind, ''), 'independent') IN ('independent', 'review')
+             AND NOT (
+                 COALESCE(grade_status, '') = 'self_evaluated'
+                 AND LOWER(TRIM(CAST(is_correct AS TEXT))) NOT IN ('0', 'false', 'no')
+             )
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1""",
+        (user_id, question_id),
+    ).fetchone()
+    if row is None or row["is_correct"] is None or row["is_correct"] == "":
+        return False
+    from services import mastery_service
+    return not mastery_service._truthy_correct(row["is_correct"])
+
+
+def _source_task_channel_map(user_id: str, task_ids: List[str]) -> Dict[str, Dict[str, Optional[str]]]:
+    """批量识别错题来源任务属于教师作业还是自主练习（只读，按 user_id 隔离并分批查询）。"""
+    ids = list(dict.fromkeys(str(t).strip() for t in (task_ids or []) if str(t or "").strip()))
+    if not ids or not user_id:
+        return {}
+    try:
+        from services import learning_service
+        lconn = learning_service._get_db()
+        try:
+            out: Dict[str, Dict[str, Optional[str]]] = {}
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                marks = ",".join("?" for _ in chunk)
+                rows = lconn.execute(
+                    f"SELECT id, source, assignment_id FROM learning_tasks WHERE user_id = ? AND id IN ({marks})",
+                    [user_id, *chunk],
+                ).fetchall()
+                for r in rows:
+                    src = str(r["source"] or "").strip()
+                    aid = r["assignment_id"]
+                    is_teacher = (src == "teacher_assignment") or bool(aid)
+                    out[str(r["id"])] = {
+                        "source_channel": "teacher_assignment" if is_teacher else "self_practice",
+                        "source_assignment_id": str(aid) if aid else None,
+                    }
+            return out
+        finally:
+            lconn.close()
+    except Exception as e:
+        logger.debug(f"读取错题来源任务渠道跳过: {e}")
+        return {}
+
+
+def get_question_for_practice(
+    user_id: str,
+    question_id: str,
+    subject_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """单题只读获取（原题重做/查看题面）：严格鉴权、不下发答案、不登记已看答案。
+
+    与 `get_wrong_question_detail` 的核心区别：
+    - 绝不调用 `reveal_answer`，不写入 `quiz_answer_revealed` 事件；
+    - 仅通过 `to_public(..., check_visibility=True)` 输出公开题面与非答案元数据；
+    - 返回脱敏历史作答列表（无 `correct_option_id` / `reference_answer` / `explanation`），
+      并告知该题此前是否已揭晓过答案（`revealed`）及是否仍在错题本中（`in_wrong_book`）。
+    """
+    if not user_id or not question_id:
+        raise QuizServiceError("缺少必要参数", "invalid_request")
+
+    q = check_question_access(
+        user_id,
+        question_id,
+        subject_id=subject_id,
+        action="read",
+        require_not_deleted=True,
+    )
+    q_subject_id = q["subject_id"]
+    public_item = to_public(
+        q,
+        subject_id=q_subject_id,
+        viewer_user_id=user_id,
+        check_visibility=True,
+    )
+    public_item["subject_id"] = q_subject_id
+
+    conn = _get_db()
+    try:
+        attempt_history = _question_attempt_history(conn, user_id, question_id, limit=20)
+        attempt_count = _attempt_count(conn, user_id, question_id)
+        in_wrong_book = _is_question_in_wrong_book(conn, user_id, question_id)
+    finally:
+        conn.close()
+
+    try:
+        revealed = has_revealed(user_id, question_id)
+    except Exception as e:
+        logger.warning(
+            f"读取单题揭晓状态失败（按未揭晓 fail-closed 展示）: question={question_id}, err={e}"
+        )
+        revealed = False
+
+    latest_attempt = attempt_history[0] if attempt_history else None
+    public_item["attempt_count"] = attempt_count
+    public_item["latest_attempt"] = latest_attempt
+    public_item["attempt_history"] = attempt_history
+    public_item["revealed"] = revealed
+    # 重练场景刻意不锁提交：attempt 为 None，历史作答通过 latest_attempt / attempt_history 展示
+    public_item["attempt"] = None
+
+    kp_id = q.get("knowledge_point_id") or None
+    kp_name = q.get("knowledge_point_name") or None
+    kp_obj = (
+        {"knowledge_point_id": kp_id, "knowledge_point": kp_name}
+        if (kp_id or kp_name)
+        else None
+    )
+    return {
+        "question": public_item,
+        "subject_id": q_subject_id,
+        "kp": kp_obj,
+        "revealed": revealed,
+        "in_wrong_book": in_wrong_book,
+        "attempt_count": attempt_count,
+        "latest_attempt": latest_attempt,
+        "attempt_history": attempt_history,
+    }
+
+
 def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
                          include_answers: bool = False) -> List[Dict[str, Any]]:
     """
@@ -1713,7 +1861,8 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
     conn = _get_db()
     try:
         q = """
-        SELECT a.*, qs.stem, qs.options_json, qs.explanation, qs.reference_answer,
+        SELECT a.*, qs.stem, qs.question_type, qs.deleted_at, qs.options_json,
+               qs.explanation, qs.reference_answer,
                qs.correct_option_id AS question_correct_option_id,
                qs.textbook_source_json AS question_textbook_source_json
         FROM quiz_attempts a
@@ -1740,6 +1889,10 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
             p.append(subject_id)
         q += " ORDER BY a.created_at DESC, a.rowid DESC"
         rows = conn.execute(q, p).fetchall()
+        task_channels = _source_task_channel_map(
+            user_id,
+            [r["source_task_id"] for r in rows if "source_task_id" in r.keys() and r["source_task_id"]],
+        )
         from services import mastery_service
         wrong: List[Dict[str, Any]] = []
         for r in rows:
@@ -1758,8 +1911,15 @@ def list_wrong_questions(user_id: str, subject_id: Optional[str] = None,
                 reveal_check_failed = True
             expose = False if reveal_check_failed else (include_answers or revealed)
             correct_id = r["question_correct_option_id"]
+            src_tid = str(r["source_task_id"]) if ("source_task_id" in r.keys() and r["source_task_id"]) else ""
+            channel_info = task_channels.get(src_tid) or {}
             item: Dict[str, Any] = {
                 "question_id": r["question_id"],
+                "subject_id": r["subject_id"],
+                "question_type": r["question_type"],
+                "deleted": bool((r["deleted_at"] or "").strip()) if "deleted_at" in r.keys() else False,
+                "source_channel": channel_info.get("source_channel") or "self_practice",
+                "source_assignment_id": channel_info.get("source_assignment_id"),
                 "stem": r["stem"],
                 "options": options,
                 "knowledge_point": r["knowledge_point_name"],
@@ -1899,6 +2059,7 @@ __all__ = [
     "map_answer_to_option",
     "persist_questions",
     "get_question_public",
+    "get_question_for_practice",
     "get_question_admin",
     "check_question_access",
     "reveal_answer",

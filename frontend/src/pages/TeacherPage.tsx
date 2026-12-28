@@ -342,7 +342,14 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                 setReviewKps(undefined);
                 setAssignDraft(null);
                 setPlanDraft(null);
-                updateUrlParams({ courseId: v, classId: undefined, assignmentId: undefined }, { replace: false });
+                updateUrlParams({
+                  courseId: v,
+                  classId: undefined,
+                  assignmentId: undefined,
+                  qSearch: undefined,
+                  qType: undefined,
+                  qPage: undefined,
+                }, { replace: false });
               }}
               loading={coursesLoading}
               options={courses.map((c) => ({
@@ -649,6 +656,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                           key={'bank-' + currentCourse.id}
                           courseId={currentCourse.id}
                           courseTitle={currentCourse.title}
+                          subjectId={currentCourse.subject_id}
                           initialSearch={searchParams.get('qSearch') || ''}
                           initialType={searchParams.get('qType') || undefined}
                           initialPage={Number(searchParams.get('qPage') || '1') || 1}
@@ -769,6 +777,7 @@ const TeacherPage: React.FC<TeacherPageProps> = () => {
                     <ReviewPlanPanel
                       key={'review-' + currentCourse.id}
                       courseId={currentCourse.id}
+                      subjectId={currentCourse.subject_id}
                       classId={focusClassId}
                       assignmentId={focusAssignmentId}
                       days={focusDays}

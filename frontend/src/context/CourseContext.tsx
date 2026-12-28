@@ -1,7 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { listMyCourses } from '../api/studentCourses';
 import { listTeacherCourses } from '../api/teacher';
 import { getSubjects } from '../api/subjects';
+import { StaleAuthError } from '../api/authState';
 import { useAuth } from './AuthContext';
 import { Subject } from '../types';
 
@@ -62,12 +63,20 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [personal, setPersonal] = useState<Subject[]>([]);
   const [currentId, setCurrentId] = useState<string>('');
   const [personalSubjectId, setPersonalSubjectId] = useState<string>('');
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     // 未登录 / 校验中：**不发起**任何课程请求（2026-10-07 修复未登录刷个人接口）
     if (authStatus !== 'authenticated') {
       setStatus('ready'); setCourses([]); setPersonal([]); setError(null); setForbidden(null);
       setCurrentId(''); setPersonalSubjectId('');
+      if (authStatus === 'anonymous' || authStatus === 'expired') {
+        try {
+          localStorage.removeItem(LAST_COURSE_KEY);
+          localStorage.removeItem(LAST_SUBJECT_KEY);
+        } catch { /* 忽略 */ }
+      }
       return;
     }
     setStatus('loading'); setError(null); setForbidden(null);
@@ -91,6 +100,7 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           description: c.description, assignment_count: c.assignment_count,
         }));
       }
+      if (seq !== loadSeqRef.current) return;
       setCourses(items);
       // 个人资料学科（学生自己的知识库）：只作为次级入口，明确与课程分开
       let personalList: Subject[] = [];
@@ -101,8 +111,10 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         personalList = (Array.isArray(all) ? all : []).filter(
           (s) => s && s.subject_id && !courseSubjectIds.has(s.subject_id));
       } catch (e) {
+        if (e instanceof StaleAuthError) return;
         personalList = [];
       }
+      if (seq !== loadSeqRef.current) return;
       setPersonal(personalList);
       setStatus('ready');
 
@@ -132,6 +144,7 @@ export const CourseProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return '';
       });
     } catch (e: any) {
+      if (seq !== loadSeqRef.current || e instanceof StaleAuthError) return;
       const httpStatus = e && e.response ? e.response.status : null;
       const msg = (e && e.response && e.response.data && e.response.data.message)
         || (e && e.message) || '课程列表加载失败';

@@ -1,11 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Spin } from 'antd';
 import TutorWorkspace, { type TargetedPracticeView, type TargetedPracticeState } from '../components/TutorWorkspace';
 import type { PracticeQuestion } from '../components/TutorWorkspace/PracticeCard';
 import { useAuth } from '../context/AuthContext';
 import {
-  getKnowledgeMap, listPracticeQuestions, type PracticeQuestionSet,
+  getKnowledgeMap, getQuestionForPractice, listPracticeQuestions,
+  type PracticeQuestionDetail, type PracticeQuestionSet,
 } from '../api/tutor';
 import { getStudentKnowledgeGraph } from '../api/student';
 
@@ -30,8 +31,37 @@ const TARGETED_ACTION_LABEL: Record<string, string> = {
   adaptive_quiz: '基础检测',
   review: '间隔复测',
   prereq: '先修补强',
+  redo: '原题重做',
 };
 const EMPTY_COUNTS = { total: 0, answerable: 0, history: 0 };
+const ALLOWED_FROM_PATHS = new Set(['/me', '/student', '/student/tasks', '/student/assignments']);
+
+function sanitizeFromPath(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const url = new URL(raw, base);
+    if (url.origin !== base) return null;
+    if (!ALLOWED_FROM_PATHS.has(url.pathname)) return null;
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return null;
+  }
+}
+
+function labelForReturnPath(path?: string | null): string {
+  if (!path) return '返回学情档案';
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const url = new URL(path, base);
+    if (url.pathname === '/student/tasks') return '返回任务与复习';
+    if (url.pathname === '/student/assignments') return '返回我的作业';
+    if (url.pathname === '/me' && url.searchParams.get('tab') === 'assets') return '返回错题与成果';
+    return '返回学情档案';
+  } catch {
+    return '返回学情档案';
+  }
+}
 
 type PracticePhase = TargetedPracticeState;
 
@@ -55,6 +85,9 @@ interface PracticeUi {
   errorStatus: number | null;
   kpName: string | null;
   kpId: string | null;
+  subjectId: string | null;
+  inWrongBook?: boolean;
+  questionRevealed?: boolean;
 }
 
 /** 知识点名归一化：仅用于『唯一精确/归一化』匹配，绝不做子串回退。 */
@@ -180,10 +213,13 @@ function selectTrustedNode(input: {
 const StudentLearningPage: React.FC = () => {
   const [params, setParams] = useSearchParams();
   const { user } = useAuth();
-  const subjectId = params.get('subject') || undefined;
+  const subjectIdParam = params.get('subject') || undefined;
   const nodeParam = params.get('node') || undefined;
   const kp = params.get('kp') || undefined;
   const actionParam = params.get('action') || undefined;
+  const questionIdParam = params.get('questionId') || undefined;
+  const artifactParam = params.get('artifact') || undefined;
+  const fromParam = useMemo(() => sanitizeFromPath(params.get('from')), [params]);
   // 从学情档案跳转时附带的图谱定位信息（返回档案时保留 node=<graphNodeId>&kp=<kpId>）
   const graphNodeParam = params.get('graphNode') || undefined;
   const kpIdParam = params.get('kpId') || undefined;
@@ -197,28 +233,49 @@ const StudentLearningPage: React.FC = () => {
     return raw.split(',').map((s) => s.trim()).filter(Boolean);
   }, [params]);
 
-  // ==================== 一次性 action：进入即消费，URL replace 移除 ====================
+  const singleQuestionEligible = Boolean(questionIdParam);
+  // 题库直达模式（单题重做或指定知识点题库练习）：刷新 F5 保留 URL 参数、不触发大模型，
+  // 仅从后端重新加载当前权威题面/历史状态；仅对自动触发 LLM 的 action 执行一次性消费移除。
+  const isBankOnlyUrlAction = Boolean(
+    singleQuestionEligible
+    || (subjectIdParam && actionParam && TARGETED_ACTIONS.has(actionParam) && (kpIdParam || kp)),
+  );
+
+  // ==================== 一次性 LLM action：进入即消费，URL replace 移除 ====================
   const [action, setAction] = useState<string | null>(actionParam || null);
   const consumedSigRef = useRef<string | null>(
-    actionParam ? `${actionParam}|${subjectId || ''}|${kp || ''}|${nodeParam || ''}` : null,
+    actionParam ? `${actionParam}|${subjectIdParam || ''}|${questionIdParam || ''}|${kpIdParam || ''}|${kp || ''}|${nodeParam || ''}` : null,
   );
   useEffect(() => {
-    if (!actionParam) return;
-    const sig = `${actionParam}|${subjectId || ''}|${kp || ''}|${nodeParam || ''}`;
+    if (!actionParam) {
+      if (isBankOnlyUrlAction) return;
+      return;
+    }
+    const sig = `${actionParam}|${subjectIdParam || ''}|${questionIdParam || ''}|${kpIdParam || ''}|${kp || ''}|${nodeParam || ''}`;
     if (consumedSigRef.current !== sig) {
       consumedSigRef.current = sig;
       setAction(actionParam);
     }
-    setParams((prev) => {
-      if (!prev.get('action')) return prev;
-      const next = new URLSearchParams(prev);
-      next.delete('action');
-      return next;
-    }, { replace: true });
-  }, [actionParam, subjectId, kp, nodeParam, setParams]);
+    if (!isBankOnlyUrlAction) {
+      setParams((prev) => {
+        if (!prev.get('action')) return prev;
+        const next = new URLSearchParams(prev);
+        next.delete('action');
+        return next;
+      }, { replace: true });
+    }
+  }, [actionParam, isBankOnlyUrlAction, subjectIdParam, questionIdParam, kpIdParam, kp, nodeParam, setParams]);
 
-  const targetedEligible = Boolean(subjectId && action && TARGETED_ACTIONS.has(action) && (kpIdParam || kp));
-  const needsResolve = Boolean(subjectId && (kpIdParam || kp || nodeParam || graphNodeParam));
+  const effectiveAction = isBankOnlyUrlAction ? (actionParam || (singleQuestionEligible ? 'redo' : action)) : action;
+  const targetedEligible = Boolean(
+    !singleQuestionEligible
+    && subjectIdParam
+    && effectiveAction
+    && TARGETED_ACTIONS.has(effectiveAction)
+    && (kpIdParam || kp),
+  );
+  const practiceActive = singleQuestionEligible || targetedEligible;
+  const needsResolve = Boolean(singleQuestionEligible || (subjectIdParam && (kpIdParam || kp || nodeParam || graphNodeParam)));
   const [practiceView, setPracticeView] = useState<'answerable' | 'review'>('answerable');
   const [retryNonce, setRetryNonce] = useState(0);
   const [resolved, setResolved] = useState<ResolvedContext>(() => ({
@@ -230,8 +287,8 @@ const StudentLearningPage: React.FC = () => {
     hints: [],
   }));
   const [practice, setPractice] = useState<PracticeUi>(() => ({
-    state: targetedEligible ? 'loading' : 'idle',
-    mode: 'answerable',
+    state: practiceActive ? 'loading' : 'idle',
+    mode: singleQuestionEligible ? 'review' : 'answerable',
     questions: [],
     history: [],
     counts: EMPTY_COUNTS,
@@ -240,22 +297,23 @@ const StudentLearningPage: React.FC = () => {
     errorStatus: null,
     kpName: kpIdParam ? null : (kp || null),
     kpId: kpIdParam || null,
+    subjectId: subjectIdParam || null,
   }));
   const resolveSeq = useRef(0);
   const idlePractice = (): PracticeUi => ({
     state: 'idle', mode: 'answerable', questions: [], history: [], counts: EMPTY_COUNTS,
-    warnings: [], error: null, errorStatus: null, kpName: null, kpId: null,
+    warnings: [], error: null, errorStatus: null, kpName: null, kpId: null, subjectId: null,
   });
 
-  // 学科 / 知识点 / 动作变化时回到 answerable（避免把上一个知识点的 review 视图带过来）
+  // 学科 / 知识点 / 题号 / 动作变化时重置子视图状态
   useEffect(() => {
-    setPracticeView('answerable');
+    setPracticeView(singleQuestionEligible ? 'review' : 'answerable');
     setRetryNonce(0);
-  }, [subjectId, kpIdParam, kp, nodeParam, graphNodeParam, action]);
+  }, [subjectIdParam, questionIdParam, kpIdParam, kp, nodeParam, graphNodeParam, effectiveAction, singleQuestionEligible]);
 
-  // ==================== 统一解析：kpId 权威 → 校验节点链 → 按状态取题 ====================
+  // ==================== 统一解析：单题原题重做优先；否则 kpId 权威 → 校验节点链 → 按状态取题 ====================
   useEffect(() => {
-    if (!subjectId) {
+    if (!singleQuestionEligible && !subjectIdParam) {
       resolveSeq.current += 1;
       setResolved({ loading: false, kpId: null, kpName: null, nodeId: undefined, graphNodeId: null, hints: [] });
       setPractice(idlePractice());
@@ -270,13 +328,121 @@ const StudentLearningPage: React.FC = () => {
     let cancelled = false;
     const seq = ++resolveSeq.current;
     setResolved((prev) => ({ ...prev, loading: true }));
-    if (targetedEligible) {
+    if (practiceActive) {
       setPractice((prev) => ({
-        ...prev, state: 'loading', mode: practiceView, error: null, errorStatus: null,
+        ...prev,
+        state: 'loading',
+        mode: singleQuestionEligible ? 'review' : practiceView,
+        error: null,
+        errorStatus: null,
         kpName: kpIdParam ? prev.kpName : (kp || null),
       }));
     }
     (async () => {
+      // ---- 分支 A：单题原题重做（不登记已看答案，绝不回落触发 LLM）----
+      if (singleQuestionEligible && questionIdParam) {
+        let detail: PracticeQuestionDetail | null = null;
+        let qErr: unknown = null;
+        try {
+          detail = await getQuestionForPractice(questionIdParam, subjectIdParam || null);
+        } catch (e) {
+          qErr = e;
+        }
+        if (cancelled || seq !== resolveSeq.current) return;
+
+        if (qErr || !detail?.question) {
+          const status = (qErr as { response?: { status?: number } })?.response?.status ?? null;
+          const phase: PracticePhase = status === 404 ? 'not_found' : status === 403 ? 'forbidden' : 'error';
+          setResolved({
+            loading: false,
+            kpId: kpIdParam || null,
+            kpName: kp || null,
+            nodeId: undefined,
+            graphNodeId: graphNodeParam || null,
+            hints: [],
+          });
+          setPractice({
+            state: phase,
+            mode: 'review',
+            questions: [],
+            history: [],
+            counts: EMPTY_COUNTS,
+            warnings: [],
+            error: errorText(qErr, '题目读取失败，请稍后重试'),
+            errorStatus: status,
+            kpName: kp || null,
+            kpId: kpIdParam || null,
+            subjectId: subjectIdParam || null,
+          });
+          return;
+        }
+
+        const resolvedSubj = detail.subject_id || subjectIdParam || null;
+        const resolvedKpId = detail.kp?.knowledge_point_id || detail.question.knowledge_point_id || kpIdParam || null;
+        const resolvedKpName = detail.kp?.knowledge_point || detail.question.knowledge_point || kp || null;
+
+        // 可选同步知识地图/图谱节点用于返回档案定位（失败不阻断单题重做）
+        let nodeId: string | undefined;
+        let graphNodeId: string | null = graphNodeParam || null;
+        if (resolvedSubj) {
+          const [mapR, graphR] = await Promise.allSettled([
+            getKnowledgeMap(resolvedSubj),
+            getStudentKnowledgeGraph(resolvedSubj),
+          ]);
+          if (cancelled || seq !== resolveSeq.current) return;
+          const rawMapNodes: any[] = mapR.status === 'fulfilled'
+            ? ((mapR.value as any)?.map?.nodes || (mapR.value as any)?.nodes || [])
+            : [];
+          const overlay: any = graphR.status === 'fulfilled' ? ((graphR.value as any)?.data ?? graphR.value) : null;
+          const graphNodes: any[] = overlay?.exists ? (overlay.graph?.nodes || []) : [];
+          const sel = selectTrustedNode({
+            kpId: resolvedKpId,
+            kpName: resolvedKpName,
+            graphNodes,
+            rawMapNodes,
+            graphNodeParam,
+            nodeParam,
+          });
+          nodeId = sel.nodeId;
+          graphNodeId = sel.graphNodeId;
+        }
+
+        const qItem: PracticeQuestion = {
+          ...(detail.question as PracticeQuestion),
+          attempt: null,
+          latest_attempt: detail.latest_attempt,
+          attempt_history: detail.attempt_history,
+          attempt_count: detail.attempt_count,
+          revealed: detail.revealed,
+        };
+        setResolved({
+          loading: false,
+          kpId: resolvedKpId,
+          kpName: resolvedKpName,
+          nodeId,
+          graphNodeId,
+          hints: [],
+        });
+        setPractice({
+          state: 'review',
+          mode: 'review',
+          questions: [qItem],
+          history: [],
+          counts: { total: 1, answerable: 0, history: detail.attempt_count > 0 ? 1 : 0 },
+          warnings: [],
+          error: null,
+          errorStatus: null,
+          kpName: resolvedKpName,
+          kpId: resolvedKpId,
+          subjectId: resolvedSubj,
+          inWrongBook: detail.in_wrong_book,
+          questionRevealed: detail.revealed,
+        });
+        return;
+      }
+
+      // ---- 分支 B：按学科 + 知识点解析与题库练习 ----
+      const subjectId = subjectIdParam!;
       const [mapR, graphR] = await Promise.allSettled([
         getKnowledgeMap(subjectId),
         getStudentKnowledgeGraph(subjectId),
@@ -413,6 +579,7 @@ const StudentLearningPage: React.FC = () => {
           errorStatus,
           kpName: kpNameFinal,
           kpId: kpIdFinal,
+          subjectId,
         });
       } else {
         setPractice((prev) => (prev.state === 'idle' ? prev : idlePractice()));
@@ -420,20 +587,26 @@ const StudentLearningPage: React.FC = () => {
     })().catch((err) => {
       if (cancelled || seq !== resolveSeq.current) return;
       setResolved((prev) => ({ ...prev, loading: false }));
-      if (targetedEligible) {
+      if (practiceActive) {
         setPractice((prev) => ({
           ...prev, state: 'error', error: errorText(err, '加载学习内容失败，请稍后重试'), errorStatus: null,
         }));
       }
     });
     return () => { cancelled = true; };
-  }, [subjectId, kpIdParam, kp, nodeParam, graphNodeParam, action, practiceView, retryNonce, targetedEligible, needsResolve]);
+  }, [
+    subjectIdParam, questionIdParam, kpIdParam, kp, nodeParam, graphNodeParam,
+    effectiveAction, practiceView, retryNonce, singleQuestionEligible, targetedEligible,
+    practiceActive, needsResolve,
+  ]);
 
-  // ==================== 非针对性动作：保留原自动 prompt（explain/plan；无 kp 的旧 action 链接） ====================
+  const effectiveSubjectId = practice.subjectId || subjectIdParam || undefined;
+
+  // ==================== 非针对性动作：保留原自动 prompt（explain/plan；绝不在单题/题库练习下触发） ====================
   const initialAction = useMemo(() => {
-    if (!action || targetedEligible) return undefined;
+    if (!effectiveAction || practiceActive) return undefined;
     const topic = resolved.kpName || kp || '';
-    if (action === 'adaptive_quiz') {
+    if (effectiveAction === 'adaptive_quiz') {
       return {
         prompt: topic
           ? `请围绕「${topic}」结合我的个人学情档案与错因倾向，给我出 3 道针对性巩固检测题。`
@@ -441,7 +614,7 @@ const StudentLearningPage: React.FC = () => {
         ability: 'practice',
       };
     }
-    if (action === 'plan') {
+    if (effectiveAction === 'plan') {
       return {
         prompt: topic
           ? `请结合我的个人学情档案、错因画像与知识图谱先修攻克链，围绕「${topic}」及关联薄弱项制定一份分天可执行的学习规划并保存。`
@@ -449,55 +622,77 @@ const StudentLearningPage: React.FC = () => {
         ability: 'organize',
       };
     }
-    if (action === 'practice') {
+    if (effectiveAction === 'practice') {
       return {
         prompt: topic ? `请围绕「${topic}」给我出 2 道巩固检测题。` : '请围绕当前知识点给我出 2 道巩固检测题。',
         ability: 'practice',
       };
     }
-    if (action === 'review') {
+    if (effectiveAction === 'review') {
       return {
         prompt: topic ? `我到了「${topic}」的遗忘复测节点，请出 2 道检验题帮我复测巩固。` : '请帮我复测当前知识点。',
         ability: 'practice',
       };
     }
-    if (action === 'prereq') {
+    if (effectiveAction === 'prereq') {
       return {
         prompt: topic ? `知识图谱提示我的前置概念「${topic}」存在薄弱，请先用通俗例子帮我补齐「${topic}」，再给 1 道小检查题。` : '请先帮我补齐当前知识点的前置基础。',
         ability: 'explain',
       };
     }
-    if (action === 'explain') {
+    if (effectiveAction === 'explain') {
       return {
         prompt: topic ? `请结合课程资料和知识图谱关系，系统讲解「${topic}」的核心概念、公式与易错点。` : '请讲解当前知识点的核心概念与易错点。',
         ability: 'explain',
       };
     }
     return undefined;
-  }, [action, targetedEligible, resolved.kpName, kp]);
+  }, [effectiveAction, practiceActive, resolved.kpName, kp]);
 
-  // ==================== 返回学情档案：保留 subject/days/tab=graph/node/kp（用校验后的权威 kpId/graphNode） ====================
+  // ==================== 返回来源：优先使用合法 from 参数，其次回到学情档案图谱 ====================
   const returnTo = useMemo(() => {
-    if (!subjectId) return null;
+    if (fromParam) return fromParam;
+    if (!effectiveSubjectId) return null;
     const qs = new URLSearchParams();
-    qs.set('subject', subjectId);
+    qs.set('subject', effectiveSubjectId);
     qs.set('days', String(daysParam));
     qs.set('tab', 'graph');
     if (resolved.graphNodeId) qs.set('node', resolved.graphNodeId);
     if (resolved.kpId) qs.set('kp', resolved.kpId);
     return `/me?${qs.toString()}`;
-  }, [subjectId, daysParam, resolved.graphNodeId, resolved.kpId]);
+  }, [fromParam, effectiveSubjectId, daysParam, resolved.graphNodeId, resolved.kpId]);
+
+  const returnLabel = useMemo(() => labelForReturnPath(returnTo), [returnTo]);
 
   const identityInvalid = practice.state === 'invalid_kp' || practice.state === 'ambiguous_kp';
   const displayKpName = identityInvalid
     ? null
     : (practice.kpName || resolved.kpName || (kpIdParam ? null : kp) || null);
-  const targetedView: TargetedPracticeView | null = targetedEligible ? {
+  const effectiveKpId = practice.kpId || resolved.kpId || null;
+
+  const canSwitchSameKp = Boolean(
+    singleQuestionEligible
+    && effectiveSubjectId
+    && (effectiveKpId || (displayKpName && displayKpName !== '待确认')),
+  );
+
+  const handleSwitchSameKp = useCallback(() => {
+    if (!effectiveSubjectId) return;
+    const next = new URLSearchParams();
+    next.set('subject', effectiveSubjectId);
+    next.set('action', 'practice');
+    if (effectiveKpId) next.set('kpId', effectiveKpId);
+    if (displayKpName && displayKpName !== '待确认') next.set('kp', displayKpName);
+    if (fromParam) next.set('from', fromParam);
+    setParams(next);
+  }, [effectiveSubjectId, effectiveKpId, displayKpName, fromParam, setParams]);
+
+  const targetedView: TargetedPracticeView | null = practiceActive ? {
     state: practice.state,
-    action,
-    actionLabel: action ? (TARGETED_ACTION_LABEL[action] || action) : null,
+    action: effectiveAction,
+    actionLabel: effectiveAction ? (TARGETED_ACTION_LABEL[effectiveAction] || effectiveAction) : null,
     kpName: displayKpName,
-    kpId: practice.kpId || resolved.kpId || null,
+    kpId: effectiveKpId,
     mode: practice.mode,
     questions: practice.questions,
     history: practice.history,
@@ -505,32 +700,43 @@ const StudentLearningPage: React.FC = () => {
     warnings: practice.warnings,
     error: practice.error,
     errorStatus: practice.errorStatus,
-    generatePrompt: buildGeneratePrompt(action, displayKpName || kp || '当前知识点'),
+    singleQuestion: singleQuestionEligible,
+    inWrongBook: practice.inWrongBook,
+    questionRevealed: practice.questionRevealed,
+    onSwitchSameKp: canSwitchSameKp ? handleSwitchSameKp : undefined,
+    generatePrompt: buildGeneratePrompt(effectiveAction, displayKpName || kp || '当前知识点'),
     onRetry: () => setRetryNonce((n) => n + 1),
     onStartReview: () => setPracticeView('review'),
     onBackAnswerable: () => setPracticeView('answerable'),
   } : null;
 
   // 未做针对性练习（explain/plan/无 action）时，等待节点/知识点校验完成再挂载，确保初始 node 与提示词准确。
-  if (resolved.loading && !targetedEligible) {
+  if (resolved.loading && !practiceActive) {
     return <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}><Spin tip="正在准备学习内容…" /></div>;
   }
 
+  // 保持 workspaceKey 稳定：异步 resolved(nodeId/kpId/graphNodeId) 到达时不卸载重建 TutorWorkspace，
+  // 避免重置作答回执与重复拉取会话。
   const workspaceKey = [
-    user?.id || '', subjectId || '', (docIds || []).join(','), action || '',
-    resolved.kpId || '', resolved.nodeId || '', resolved.graphNodeId || '',
+    user?.id || '',
+    effectiveSubjectId || '',
+    (docIds || []).join(','),
+    questionIdParam || '',
+    artifactParam || '',
   ].join('|');
 
   return (
     <TutorWorkspace
       key={workspaceKey}
-      initialSubjectId={subjectId}
+      initialSubjectId={effectiveSubjectId}
       initialDocIds={docIds}
       initialNodeId={resolved.nodeId}
       initialPrompt={initialAction?.prompt}
       initialAbility={initialAction?.ability}
+      initialArtifactId={artifactParam || null}
       targetedPractice={targetedView}
       returnTo={returnTo}
+      returnLabel={returnLabel}
       initialNotice={resolved.hints.length ? resolved.hints.join(' ') : null}
       role="student"
     />

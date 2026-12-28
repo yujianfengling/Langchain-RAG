@@ -17,12 +17,18 @@ import {
   type TeacherClass,
 } from '../../../api/teacher';
 import { formatTime } from '../common';
+import TextbookPageDrawer, {
+  formatTextbookSourceLabel,
+  hasTextbookSource,
+  type TextbookSourceMeta,
+} from '../../TextbookPageDrawer';
 import './teacherFusion.css';
 
 const { Text, Paragraph } = Typography;
 
 export interface ReviewPlanPanelProps {
   courseId: string;
+  subjectId?: string;
   classId?: string;
   assignmentId?: string;
   days?: number;
@@ -36,7 +42,7 @@ export interface ReviewPlanPanelProps {
  * 遵循「预算取舍三段论」：优先讲评 / 暂缓讲评 / 补测观察，并可一键发布为补弱作业回流学生端。
  */
 const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
-  courseId, classId: propClassId, assignmentId, days = 30,
+  courseId, subjectId = '', classId: propClassId, assignmentId, days = 30,
   initialKnowledgePoints, onClassChange, onPublished,
 }) => {
   const [classes, setClasses] = useState<TeacherClass[]>([]);
@@ -47,6 +53,7 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [plans, setPlans] = useState<ReviewPlanRecord[]>([]);
   const [active, setActive] = useState<ReviewPlanRecord | null>(null);
+  const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
 
   const [pubOpen, setPubOpen] = useState(false);
   const [pubTitle, setPubTitle] = useState('');
@@ -302,14 +309,23 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
                           </Space>
                           <Paragraph style={{ marginBottom: 4 }}>{it.stem}</Paragraph>
                           <Text type="secondary" style={{ fontSize: 12 }}>理由：{it.rationale}</Text>
-                          {it.textbook_source && (
-                            <div style={{ marginTop: 4 }}>
-                              <Tag icon={<BookOutlined />} color="geekblue">
-                                教材：{it.textbook_source.file_name || it.textbook_source.doc_id}
-                                {it.textbook_source.display_page != null ? ` 第 ${it.textbook_source.display_page} 页` : ''}
-                              </Tag>
-                            </div>
-                          )}
+                          <div style={{ marginTop: 4 }}>
+                            {hasTextbookSource(it.textbook_source) ? (
+                              <Button
+                                size="small"
+                                type="link"
+                                icon={<BookOutlined />}
+                                style={{ padding: 0, height: 'auto', fontSize: 12.5 }}
+                                disabled={!subjectId}
+                                data-testid={`rp-priority-textbook-${it.question_id}`}
+                                onClick={() => setPreviewTextbook(it.textbook_source as TextbookSourceMeta)}
+                              >
+                                对照课件原页：{formatTextbookSourceLabel(it.textbook_source)} →
+                              </Button>
+                            ) : (
+                              <Text type="secondary" style={{ fontSize: 12 }}>无教材出处</Text>
+                            )}
+                          </div>
                         </div>
                       </List.Item>
                     )}
@@ -329,11 +345,26 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
                     renderItem={(it) => (
                       <List.Item>
                         <div>
-                          <Space size={6}>
+                          <Space size={6} wrap>
                             <Tag>{it.knowledge_point}</Tag>
                             <Text>{it.stem.slice(0, 38)}{it.stem.length > 38 ? '…' : ''}</Text>
                           </Space>
                           <div><Text type="secondary" style={{ fontSize: 12 }}>{it.defer_reason}</Text></div>
+                          {hasTextbookSource(it.textbook_source) && (
+                            <div style={{ marginTop: 2 }}>
+                              <Button
+                                size="small"
+                                type="link"
+                                icon={<BookOutlined />}
+                                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                                disabled={!subjectId}
+                                data-testid={`rp-deferred-textbook-${it.question_id}`}
+                                onClick={() => setPreviewTextbook(it.textbook_source as TextbookSourceMeta)}
+                              >
+                                {formatTextbookSourceLabel(it.textbook_source)} →
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       </List.Item>
                     )}
@@ -475,6 +506,13 @@ const ReviewPlanPanel: React.FC<ReviewPlanPanelProps> = ({
           </div>
         </Space>
       </Modal>
+
+      <TextbookPageDrawer
+        open={Boolean(previewTextbook) && Boolean(subjectId)}
+        subjectId={subjectId}
+        source={previewTextbook}
+        onClose={() => setPreviewTextbook(null)}
+      />
     </div>
   );
 };

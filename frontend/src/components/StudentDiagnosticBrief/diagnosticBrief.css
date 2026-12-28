@@ -1,0 +1,325 @@
+/* 个人学情诊断简报：屏幕预览与 A4 打印/PDF 导出样式（作用域隔离，不影响全站） */
+
+.diag-brief-print-portal {
+  display: none;
+}
+
+.diag-brief-sheet {
+  color: #182033;
+  background: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 20px 24px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.diag-brief-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid #1e293b;
+  margin-bottom: 14px;
+}
+
+.diag-brief-eyebrow {
+  font-size: 11px;
+  color: #4f46e5;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+
+.diag-brief-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.3;
+}
+
+.diag-brief-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.diag-brief-badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.diag-brief-badge.is-normal {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.diag-brief-badge.is-low_sample {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fde68a;
+}
+
+.diag-brief-badge.is-empty {
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+
+.diag-brief-headline {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border-left: 3px solid #4f46e5;
+  font-size: 13.5px;
+  color: #1e293b;
+}
+
+.diag-brief-callout {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.diag-brief-callout-title {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.diag-brief-callout ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.diag-brief-section {
+  margin-top: 16px;
+}
+
+.diag-brief-section-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #e2e8f0;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.diag-brief-subsection-title {
+  margin: 10px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.diag-brief-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.diag-brief-kpi-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #fafbfc;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.diag-brief-kpi-label {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.diag-brief-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.3;
+  margin-top: 2px;
+}
+
+.diag-brief-kpi-sub {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.diag-brief-dist-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.diag-brief-dist-pill {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.diag-brief-dist-pill.is-mastered { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.diag-brief-dist-pill.is-developing { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+.diag-brief-dist-pill.is-forgetting { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+.diag-brief-dist-pill.is-weak { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+.diag-brief-dist-pill.is-unassessed { background: #f8fafc; border-color: #cbd5e1; color: #475569; }
+
+.diag-brief-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.diag-brief-table thead {
+  display: table-header-group;
+}
+
+.diag-brief-table th,
+.diag-brief-table td {
+  border: 1px solid #e2e8f0;
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.diag-brief-table th {
+  background: #f1f5f9;
+  color: #334155;
+  font-weight: 600;
+}
+
+.diag-brief-table tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.diag-brief-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diag-brief-item {
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.diag-brief-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.diag-brief-tag {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+}
+
+.diag-brief-tag.is-correct { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.diag-brief-tag.is-wrong { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+.diag-brief-tag.is-pending { background: #f1f5f9; border-color: #cbd5e1; color: #475569; }
+.diag-brief-tag.is-warn { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+.diag-brief-tag.is-blue { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+
+.diag-brief-muted {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.diag-brief-footer {
+  margin-top: 18px;
+  padding-top: 10px;
+  border-top: 1px dashed #cbd5e1;
+  font-size: 11.5px;
+  color: #64748b;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+@media (max-width: 720px) {
+  .diag-brief-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ==================== 打印 / 保存为 PDF 专用规则 ==================== */
+@page {
+  size: A4 portrait;
+  margin: 12mm 14mm;
+}
+
+@media print {
+  html,
+  body {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  body.zhixue-printing-brief > :not(.diag-brief-print-portal) {
+    display: none !important;
+  }
+
+  body.zhixue-printing-brief > .diag-brief-print-portal {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body.zhixue-printing-brief .diag-brief-sheet {
+    border: 0 !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+  }
+}

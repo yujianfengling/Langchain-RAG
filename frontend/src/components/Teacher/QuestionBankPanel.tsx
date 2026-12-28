@@ -25,6 +25,11 @@ import {
 import {
   ErrorAlert, LoadingBlock, PermissionAlert, questionTypeColor, questionTypeLabel,
 } from './common';
+import TextbookPageDrawer, {
+  formatTextbookSourceLabel,
+  hasTextbookSource,
+  type TextbookSourceMeta,
+} from '../TextbookPageDrawer';
 import './fusion/teacherFusion.css';
 
 const { Text, Title } = Typography;
@@ -33,6 +38,7 @@ const { TextArea } = Input;
 export interface QuestionBankPanelProps {
   courseId: string;
   courseTitle?: string;
+  subjectId?: string;
   initialSearch?: string;
   initialType?: string;
   initialPage?: number;
@@ -67,7 +73,7 @@ const EPS = 1e-4;
  * - 教材出处直接读取 course page_index 真实页码，无任何硬编码
  */
 const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
-  courseId, courseTitle, initialSearch = '', initialType, initialPage = 1, onFilterChange,
+  courseId, courseTitle, subjectId: propSubjectId, initialSearch = '', initialType, initialPage = 1, onFilterChange,
 }) => {
   const [searchInput, setSearchInput] = useState(initialSearch);
   const [search, setSearch] = useState(initialSearch);
@@ -79,6 +85,10 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
   const [forbidden, setForbidden] = useState<string | null>(null);
   const [items, setItems] = useState<QuestionBankListItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [fetchedSubjectId, setFetchedSubjectId] = useState('');
+  const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
+
+  const effectiveSubjectId = propSubjectId || fetchedSubjectId;
 
   const [docs, setDocs] = useState<PageIndexDocOption[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
@@ -124,6 +134,7 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
       const d = res?.data;
       setItems(d?.items || []);
       setTotal(d?.total || 0);
+      if (d?.subject_id) setFetchedSubjectId(String(d.subject_id));
     } catch (e) {
       const f = describeTeacherError(e, '加载题库失败');
       if (isForbiddenError(e)) setForbidden(f.message);
@@ -138,6 +149,7 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
     try {
       const res = await listCoursePageIndexPages(courseId);
       setDocs(res?.data?.documents || []);
+      if (res?.data?.subject_id) setFetchedSubjectId(String(res.data.subject_id));
     } catch {
       setDocs([]);
     }
@@ -406,7 +418,7 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
             size="small"
             loading={loading}
             dataSource={items}
-            scroll={{ x: 960 }}
+            scroll={{ x: 1020 }}
             pagination={{
               current: page,
               pageSize: PAGE_SIZE,
@@ -421,13 +433,22 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
                 render: (_: unknown, r) => (
                   <div>
                     <div style={{ maxWidth: 380, wordBreak: 'break-word' }}>{r.question}</div>
-                    <Space size={4} wrap style={{ marginTop: 4 }}>
+                    <Space size={6} wrap style={{ marginTop: 4 }}>
                       <Tag color="blue" style={{ margin: 0 }}>{r.knowledge_point}</Tag>
-                      {r.textbook_source?.file_name && (
-                        <Tag icon={<BookOutlined />} color="geekblue" style={{ margin: 0 }}>
-                          {r.textbook_source.file_name}
-                          {r.textbook_source.display_page != null ? ` 第 ${r.textbook_source.display_page} 页` : ''}
-                        </Tag>
+                      {hasTextbookSource(r.textbook_source) ? (
+                        <Button
+                          size="small"
+                          type="link"
+                          icon={<BookOutlined />}
+                          style={{ padding: '0 4px', height: 22, fontSize: 12 }}
+                          disabled={!effectiveSubjectId}
+                          data-testid={`qb-open-textbook-${r.id}`}
+                          onClick={() => setPreviewTextbook(r.textbook_source as TextbookSourceMeta)}
+                        >
+                          {formatTextbookSourceLabel(r.textbook_source)}
+                        </Button>
+                      ) : (
+                        <Tag style={{ margin: 0, color: '#94a3b8' }}>无教材出处</Tag>
                       )}
                     </Space>
                   </div>
@@ -476,16 +497,29 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
               },
               {
                 title: '操作',
-                width: 130,
+                width: 162,
                 fixed: 'right',
                 render: (_: unknown, r) => (
-                  <Space size={0}>
-                    <Button size="small" type="link" icon={<EditOutlined />} onClick={() => void openEdit(r)}>
+                  <Space size={4}>
+                    <Button
+                      size="small"
+                      type="link"
+                      icon={<EditOutlined />}
+                      style={{ paddingInline: 4 }}
+                      onClick={() => void openEdit(r)}
+                    >
                       编辑
                     </Button>
                     {r.assignment_ref_count > 0 ? (
                       <Tooltip title="已被作业引用，不能删除；请先从草稿作业中移除">
-                        <Button size="small" type="link" danger icon={<DeleteOutlined />} disabled>
+                        <Button
+                          size="small"
+                          type="link"
+                          danger
+                          icon={<DeleteOutlined />}
+                          style={{ paddingInline: 4 }}
+                          disabled
+                        >
                           删除
                         </Button>
                       </Tooltip>
@@ -501,7 +535,13 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
                         cancelText="取消"
                         onConfirm={() => void handleDelete(r)}
                       >
-                        <Button size="small" type="link" danger icon={<DeleteOutlined />}>
+                        <Button
+                          size="small"
+                          type="link"
+                          danger
+                          icon={<DeleteOutlined />}
+                          style={{ paddingInline: 4 }}
+                        >
                           删除
                         </Button>
                       </Popconfirm>
@@ -754,16 +794,24 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
                 <Form.Item name="tb_doc_id" label="教材出处资料（来自课程页面索引）" style={{ minWidth: 250, flex: 1 }}>
                   <Select
                     allowClear
-                    placeholder={docs.length ? '选择课程已索引 PDF' : '当前课程暂无已索引PDF页'}
+                    placeholder={docs.length ? '选择课程已索引课件' : '当前课程暂无已索引课件页'}
                     onChange={() => form.setFieldValue('tb_page', undefined)}
-                    options={docs.map((d) => ({ value: d.doc_id, label: `${d.file_name}（${d.pages.length} 页）` }))}
+                    options={[
+                      ...docs.map((d) => ({ value: d.doc_id, label: `${d.file_name}（${d.pages.length} 页）` })),
+                      ...(watchTbDocId && !docs.some((d) => d.doc_id === watchTbDocId)
+                        ? [{
+                            value: watchTbDocId,
+                            label: `${editing?.textbook_source?.file_name || watchTbDocId.replace(/^f:/, '')}（未索引或已移除）`,
+                          }]
+                        : []),
+                    ]}
                   />
                 </Form.Item>
-                <Form.Item name="tb_page" label="PDF 页码" style={{ width: 220 }}>
+                <Form.Item name="tb_page" label="页码" style={{ width: 220 }}>
                   <Select
                     allowClear
                     disabled={!selectedDoc}
-                    placeholder="选择页码"
+                    placeholder={selectedDoc ? '选择页码' : '该资料暂无可选索引页'}
                     options={(selectedDoc?.pages || []).map((p) => ({
                       value: p.page,
                       label: `第 ${p.display_page} 页${p.snippet ? ` · ${p.snippet.slice(0, 14)}` : ''}`,
@@ -773,11 +821,39 @@ const QuestionBankPanel: React.FC<QuestionBankPanelProps> = ({
                 <Form.Item name="tb_printed_page" label="印刷页（可选）" style={{ width: 120 }}>
                   <Input placeholder="如 P12" maxLength={20} />
                 </Form.Item>
+                {watchTbDocId && effectiveSubjectId && (
+                  <Button
+                    style={{ marginTop: 30 }}
+                    icon={<BookOutlined />}
+                    onClick={() => {
+                      const doc = docs.find((d) => d.doc_id === watchTbDocId);
+                      const tbPage = form.getFieldValue('tb_page');
+                      const sameDoc = watchTbDocId === editing?.textbook_source?.doc_id;
+                      setPreviewTextbook({
+                        doc_id: watchTbDocId,
+                        file_name: doc?.file_name || (sameDoc ? editing?.textbook_source?.file_name : undefined) || undefined,
+                        page: tbPage != null ? Number(tbPage) : (sameDoc ? editing?.textbook_source?.page : 0),
+                        display_page: tbPage != null ? Number(tbPage) + 1 : (sameDoc ? editing?.textbook_source?.display_page : 1),
+                        printed_page: form.getFieldValue('tb_printed_page') || undefined,
+                        snippet: sameDoc ? (editing?.textbook_source?.snippet || undefined) : undefined,
+                      });
+                    }}
+                  >
+                    预览原页
+                  </Button>
+                )}
               </Space>
             </Form>
           </>
         )}
       </Modal>
+
+      <TextbookPageDrawer
+        open={Boolean(previewTextbook) && Boolean(effectiveSubjectId)}
+        subjectId={effectiveSubjectId}
+        source={previewTextbook}
+        onClose={() => setPreviewTextbook(null)}
+      />
     </div>
   );
 };

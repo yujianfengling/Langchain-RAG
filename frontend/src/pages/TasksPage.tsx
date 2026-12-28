@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert, Button, Card, Collapse, Dropdown, Empty, List, Modal, Select, Space, Spin,
-  Tag, Typography, message,
+  Tag, Tooltip, Typography, message,
 } from 'antd';
 import {
   CalendarOutlined, CheckOutlined, ClockCircleOutlined,
-  ExclamationCircleOutlined, FormOutlined, PlayCircleOutlined, ReloadOutlined,
+  ExclamationCircleOutlined, EyeOutlined, FormOutlined, PlayCircleOutlined, ReloadOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
@@ -22,6 +22,7 @@ import { listMyAssignments } from '../api/studentCourses';
 import type { StudentAssignment } from '../api/studentCourses';
 import type { ApiResponse } from '../types';
 import { listAdjustments, applyAdjustment, rejectAdjustment } from '../api/planAgent';
+import WrongQuestionExplainModal from '../components/WrongQuestionExplainModal';
 
 const { Title, Text } = Typography;
 
@@ -118,6 +119,7 @@ const changesToText = (adj: PlanAdjustment): string[] => {
 
 const TasksPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const ctx = useCourse();
 
   const [home, setHome] = useState<LearningHome | null>(null);
@@ -128,8 +130,23 @@ const TasksPage: React.FC = () => {
   const [adjustments, setAdjustments] = useState<PlanAdjustment[]>([]);
   const [failed, setFailed] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
-  /** 任务页自己的学科筛选：默认全部，不跟随 AI 伴学里的当前学科 */
-  const [subjectFilter, setSubjectFilter] = useState('');
+  /** 任务页自己的学科筛选：默认全部，并支持 URL ?subject= 保持返回来源一致 */
+  const [subjectFilter, setSubjectFilter] = useState(() => searchParams.get('subject') || '');
+  const [explainWrong, setExplainWrong] = useState<WrongQuestion | null>(null);
+
+  const handleSubjectFilterChange = (val: string) => {
+    setSubjectFilter(val);
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (val) next.set('subject', val);
+      else next.delete('subject');
+      return next;
+    }, { replace: true });
+  };
+
+  const currentReturnPath = useMemo(() => (
+    subjectFilter ? `/student/tasks?subject=${encodeURIComponent(subjectFilter)}` : '/student/tasks'
+  ), [subjectFilter]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -196,9 +213,46 @@ const TasksPage: React.FC = () => {
     const out: UnifiedItem[] = [];
     const taskSeen = new Set<string>();
     const coveredKp = new Set<string>();
+    // 教师布置的作业（含已发布/已关闭）以 assignments 列表为权威呈现，
+    // 避免 learning_tasks 中同步物化的 teacher_assignment 任务重复展示或被误当作自主任务改期。
+    const knownAssignmentIds = new Set(assignments.map((a) => a.id).filter(Boolean));
+
+    const asgSeen = new Set<string>();
+    for (const a of assignments) {
+      if (!a || a.status !== 'published') continue;
+      const asgSubjectId = a.subject_id || courseSubject(a.course_id);
+      if (subjectFilter && asgSubjectId !== subjectFilter) continue;
+      const total = (a.questions || []).length || a.question_count || 0;
+      const done = Object.keys(a.results || {}).length;
+      if (total > 0 && done >= total) continue;
+      if (asgSeen.has(a.id)) continue;
+      asgSeen.add(a.id);
+      const due = a.due_date ? String(a.due_date).slice(0, 10) : null;
+      const purposeNote = a.purpose === 'remedial'
+        ? '教师定向补弱作业'
+        : a.targeted
+          ? '教师定向作业'
+          : '教师布置作业';
+      out.push({
+        key: 'asg:' + a.id,
+        kind: 'assignment',
+        subjectId: asgSubjectId,
+        courseTitle: a.course_title || courseName(a.course_id),
+        title: a.title,
+        detail: `${purposeNote} · 已完成 ${done}/${total} 题`,
+        due,
+        overdue: !!due && due < today,
+        assignment: a,
+      });
+    }
+
     const addTask = (t: StudentTask) => {
       if (!t || !t.id || t.status === 'COMPLETED') return;
       if (taskSeen.has(t.id)) return;
+      // 教师作业物化行由上方 assignment 卡片统一承接（不重复出现、不允许误点改期/走错路由）
+      if (t.source === 'teacher_assignment' && t.assignment_id) {
+        if (knownAssignmentIds.has(t.assignment_id) || assignments.length > 0) return;
+      }
       taskSeen.add(t.id);
       // 复习去重会丢掉 review 行：FSRS 到期日以 review_tasks 为准，别用计划任务的旧日期
       const rv = t.task_type === 'REVIEW' && t.knowledge_point_id
@@ -229,28 +283,6 @@ const TasksPage: React.FC = () => {
       (home.today_tasks || []).forEach(addTask);
     }
 
-    const asgSeen = new Set<string>();
-    for (const a of assignments) {
-      if (!a || a.status !== 'published') continue;
-      const total = (a.questions || []).length || a.question_count || 0;
-      const done = Object.keys(a.results || {}).length;
-      if (total > 0 && done >= total) continue;
-      if (asgSeen.has(a.id)) continue;
-      asgSeen.add(a.id);
-      const due = a.due_date ? String(a.due_date).slice(0, 10) : null;
-      out.push({
-        key: 'asg:' + a.id,
-        kind: 'assignment',
-        subjectId: courseSubject(a.course_id),
-        courseTitle: a.course_title || courseName(a.course_id),
-        title: a.title,
-        detail: '已完成 ' + done + '/' + total + ' 题',
-        due,
-        overdue: !!due && due < today,
-        assignment: a,
-      });
-    }
-
     const reviewSeen = new Set<string>();
     for (const r of reviews) {
       if (!r || !r.id) continue;
@@ -274,21 +306,23 @@ const TasksPage: React.FC = () => {
       });
     }
 
+    // 待清错题绝不被 auto_review 任务吞掉：学生需要能直达具体错题做「原题重做 / 同考点练习 / 查看解析」。
     const wrongSeen = new Set<string>();
     for (const w of wrongs) {
       if (!w || !w.question_id) continue;
-      if (w.knowledge_point_id && coveredKp.has(w.knowledge_point_id)) continue;
       if (wrongSeen.has(w.question_id)) continue;
       wrongSeen.add(w.question_id);
+      const wSid = w.subject_id || null;
       out.push({
         key: 'wrong:' + w.question_id,
         kind: 'wrong',
-        subjectId: null,
-        courseTitle: '错题',
+        subjectId: wSid,
+        courseTitle: wSid ? subjectName(wSid) : '错题本',
         title: w.stem || '错题',
         detail: [
-          w.knowledge_point ? '知识点：' + w.knowledge_point : '重新做一遍',
+          w.knowledge_point ? '知识点：' + w.knowledge_point : '原题重做巩固',
           w.error_label ? '错因：' + w.error_label : '',
+          w.attempt_count ? `已作答 ${w.attempt_count} 次` : '',
         ].filter(Boolean).join(' · '),
         due: null,
         overdue: false,
@@ -296,7 +330,7 @@ const TasksPage: React.FC = () => {
       });
     }
     return out;
-  }, [buckets, home, assignments, reviews, wrongs, ctx.courses, ctx.personalSubjects]);
+  }, [buckets, home, assignments, reviews, wrongs, subjectFilter, ctx.courses, ctx.personalSubjects]);
 
   const todayStr = dayjs().format('YYYY-MM-DD');
   const overdueItems = useMemo(() => items.filter((i) => i.overdue), [items]);
@@ -310,12 +344,12 @@ const TasksPage: React.FC = () => {
   const actionLabel = (it: UnifiedItem): string => {
     if (it.kind === 'assignment') {
       const done = Object.keys(it.assignment?.results || {}).length;
-      return done > 0 ? '继续作答' : '提交作业';
+      return done > 0 ? '继续作答' : '去做作业';
     }
-    if (it.kind === 'review') return '开始复习';
-    if (it.kind === 'wrong') return '重做错题';
-    if (it.task?.task_type === 'REVIEW') return '开始复习';
-    if (it.task?.task_type === 'QUIZ') return '再做一次';
+    if (it.kind === 'review') return '同考点复测';
+    if (it.kind === 'wrong') return '原题重做';
+    if (it.task?.task_type === 'REVIEW') return '同考点复测';
+    if (it.task?.task_type === 'QUIZ' || it.task?.task_type === 'PRACTICE') return '同考点练习';
     return '开始学习';
   };
 
@@ -323,32 +357,79 @@ const TasksPage: React.FC = () => {
     it.kind === 'task' && (it.task?.task_type === 'READ' || it.task?.task_type === 'PRACTICE')
   );
 
+  const gotoRedoWrong = (w: WrongQuestion) => {
+    const sid = w.subject_id || subjectFilter || '';
+    const params = new URLSearchParams();
+    if (sid) params.set('subject', sid);
+    params.set('questionId', w.question_id);
+    params.set('action', 'redo');
+    if (w.knowledge_point_id) params.set('kpId', w.knowledge_point_id);
+    if (w.knowledge_point && w.knowledge_point !== '待确认') params.set('kp', w.knowledge_point);
+    params.set('from', currentReturnPath);
+    navigate('/student?' + params.toString());
+  };
+
+  const gotoSameKpWrong = (w: WrongQuestion) => {
+    const sid = w.subject_id || subjectFilter || '';
+    if (!sid) {
+      message.warning('缺少学科信息，无法定位该错题的同考点题库');
+      return;
+    }
+    const params = new URLSearchParams();
+    params.set('subject', sid);
+    params.set('action', 'practice');
+    if (w.knowledge_point_id) params.set('kpId', w.knowledge_point_id);
+    if (w.knowledge_point && w.knowledge_point !== '待确认') params.set('kp', w.knowledge_point);
+    params.set('from', currentReturnPath);
+    navigate('/student?' + params.toString());
+  };
+
   const go = (it: UnifiedItem) => {
     if (it.kind === 'assignment' && it.assignment) {
       navigate('/student/assignments?assignment=' + encodeURIComponent(it.assignment.id));
       return;
     }
-    const id = it.kind === 'task' ? it.task?.id
-      : it.kind === 'review' ? it.review?.id
-        : it.wrong?.question_id;
-    if (!id) return;
+    if (it.kind === 'wrong' && it.wrong) {
+      gotoRedoWrong(it.wrong);
+      return;
+    }
     const sid = it.subjectId || subjectFilter || ctx.currentSubjectId || '';
     const params = new URLSearchParams();
     if (sid) params.set('subject', sid);
-    params.set('task', id);
-    // 伴学页只认 subject/docs/node：把知识点名字带过去，才能定位到对应节点
-    const kp = it.task?.knowledge_point || it.review?.knowledge_point_name || it.wrong?.knowledge_point;
-    if (kp) params.set('kp', kp);
-    navigate('/student?' + params.toString());
+    if (it.kind === 'review' && it.review) {
+      if (it.review.knowledge_point_id) params.set('kpId', it.review.knowledge_point_id);
+      if (it.review.knowledge_point_name) params.set('kp', it.review.knowledge_point_name);
+      params.set('action', 'review');
+      params.set('from', currentReturnPath);
+      navigate('/student?' + params.toString());
+      return;
+    }
+    if (it.kind === 'task' && it.task) {
+      if (it.task.source === 'teacher_assignment' && it.task.assignment_id) {
+        navigate('/student/assignments?assignment=' + encodeURIComponent(it.task.assignment_id));
+        return;
+      }
+      const hasKp = Boolean(it.task.knowledge_point_id || it.task.knowledge_point);
+      if (it.task.knowledge_point_id) params.set('kpId', it.task.knowledge_point_id);
+      if (it.task.knowledge_point) params.set('kp', it.task.knowledge_point);
+      if (hasKp && it.task.task_type === 'REVIEW') {
+        params.set('action', 'review');
+      } else if (hasKp && (it.task.task_type === 'QUIZ' || it.task.task_type === 'PRACTICE')) {
+        params.set('action', 'practice');
+      }
+      params.set('task', it.task.id);
+      params.set('from', currentReturnPath);
+      navigate('/student?' + params.toString());
+    }
   };
 
   const openTutor = (it: UnifiedItem) => {
     if (!it.assignment) return;
     const params = new URLSearchParams();
     if (it.subjectId) params.set('subject', it.subjectId);
-    params.set('task', it.assignment.id);
     const kp = it.assignment.knowledge_points?.[0];
     if (kp) params.set('kp', kp);
+    params.set('from', currentReturnPath);
     navigate('/student?' + params.toString());
   };
 
@@ -411,12 +492,25 @@ const TasksPage: React.FC = () => {
   };
 
   const kindTag = (it: UnifiedItem): React.ReactNode => {
-    if (it.kind === 'assignment') return <Tag color="blue">作业</Tag>;
-    if (it.kind === 'review') return <Tag color="orange">复习</Tag>;
-    if (it.kind === 'wrong') return <Tag>错题</Tag>;
-    if (it.task?.task_type === 'QUIZ') return <Tag>自测</Tag>;
-    if (it.task?.task_type === 'REVIEW') return <Tag color="orange">复习</Tag>;
-    return <Tag>任务</Tag>;
+    if (it.kind === 'assignment') {
+      if (it.assignment?.purpose === 'remedial') return <Tag color="purple">教师补弱作业</Tag>;
+      if (it.assignment?.targeted) return <Tag color="geekblue">教师定向作业</Tag>;
+      return <Tag color="blue">教师作业</Tag>;
+    }
+    if (it.kind === 'review') return <Tag color="cyan">自主复习</Tag>;
+    if (it.kind === 'wrong') {
+      return (
+        <>
+          <Tag color="orange">待清错题</Tag>
+          {it.wrong?.source_channel === 'teacher_assignment' && <Tag color="blue">来自教师作业</Tag>}
+          {it.wrong?.revealed && <Tag color="gold">已看解析</Tag>}
+          {it.wrong?.deleted && <Tag color="red">题目已移除</Tag>}
+        </>
+      );
+    }
+    if (it.task?.task_type === 'QUIZ') return <Tag color="cyan">自主自测</Tag>;
+    if (it.task?.task_type === 'REVIEW') return <Tag color="cyan">自主复习</Tag>;
+    return <Tag>自主任务</Tag>;
   };
 
   const avatarOf = (it: UnifiedItem): React.ReactNode => {
@@ -432,6 +526,53 @@ const TasksPage: React.FC = () => {
   ];
 
   const actionsOf = (it: UnifiedItem): React.ReactNode[] => {
+    if (it.kind === 'wrong' && it.wrong) {
+      const w = it.wrong;
+      const hasKp = Boolean(
+        (w.subject_id || subjectFilter)
+        && (w.knowledge_point_id || (w.knowledge_point && w.knowledge_point !== '待确认')),
+      );
+      const nodes: React.ReactNode[] = [
+        <Tooltip key="redo" title={w.deleted ? '该题已从题库移除，仅可查看历史解析' : undefined}>
+          <Button
+            type="primary"
+            size="small"
+            icon={<PlayCircleOutlined />}
+            disabled={Boolean(w.deleted)}
+            data-testid={`task-wrong-redo-${w.question_id}`}
+            onClick={() => gotoRedoWrong(w)}
+          >
+            原题重做
+          </Button>
+        </Tooltip>,
+      ];
+      if (hasKp) {
+        nodes.push(
+          <Button
+            key="same-kp"
+            size="small"
+            data-testid={`task-wrong-samekp-${w.question_id}`}
+            onClick={() => gotoSameKpWrong(w)}
+          >
+            同考点练习
+          </Button>,
+        );
+      }
+      nodes.push(
+        <Button
+          key="explain"
+          size="small"
+          type="text"
+          icon={<EyeOutlined />}
+          data-testid={`task-wrong-explain-${w.question_id}`}
+          onClick={() => setExplainWrong(w)}
+        >
+          查看解析
+        </Button>,
+      );
+      return nodes;
+    }
+
     const nodes: React.ReactNode[] = [
       <Button key="go" type="primary" icon={<PlayCircleOutlined />} onClick={() => go(it)}>
         {actionLabel(it)}
@@ -464,7 +605,10 @@ const TasksPage: React.FC = () => {
         dataSource={list}
         rowKey={(it) => it.key}
         renderItem={(it) => (
-          <List.Item actions={actionsOf(it)}>
+          <List.Item
+            actions={actionsOf(it)}
+            data-testid={it.kind === 'wrong' ? `task-wrong-item-${it.wrong?.question_id}` : it.kind === 'assignment' ? `task-asg-item-${it.assignment?.id}` : undefined}
+          >
             <List.Item.Meta
               avatar={avatarOf(it)}
               title={(
@@ -505,7 +649,7 @@ const TasksPage: React.FC = () => {
             placeholder="全部学科"
             style={{ minWidth: 180 }}
             options={ctx.subjects.map((s) => ({ value: s.subject_id, label: s.name }))}
-            onChange={(value) => setSubjectFilter(String(value || ''))}
+            onChange={(value) => handleSubjectFilterChange(String(value || ''))}
           />
           <Button type="text" icon={<ReloadOutlined />} aria-label="刷新任务" onClick={() => load()} />
         </Space>
@@ -609,6 +753,16 @@ const TasksPage: React.FC = () => {
           )}
         </>
       )}
+
+      <WrongQuestionExplainModal
+        open={Boolean(explainWrong)}
+        wrong={explainWrong}
+        subjectId={explainWrong?.subject_id || subjectFilter || undefined}
+        onClose={() => setExplainWrong(null)}
+        onRevealed={() => { void load(); }}
+        onRedo={(w) => gotoRedoWrong(w)}
+        onSameKpPractice={(w) => gotoSameKpWrong(w)}
+      />
     </div>
   );
 };

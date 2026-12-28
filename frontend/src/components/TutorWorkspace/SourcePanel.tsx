@@ -26,14 +26,15 @@ const SourcePanel: React.FC<{
   onDeleteArtifact?: (artifact: any) => void;
   onUpdateArtifact?: (artifact: any, content: any) => void;
   focusSourceId?: number | null;
+  focusArtifactId?: string | null;
   /** 2026-10-24：白板承接“课件依据”后，右栏不再重复展示引用原文 */
   showSources?: boolean;
   /** 学科 ID：文本检索来源只有页码没有页面图地址，用它反推「查看页面图」入口 */
   subjectId?: string;
 }> = ({ sources, citedIds, artifacts, trace, stages, onOpenArtifact, onDeleteArtifact,
-        onUpdateArtifact, focusSourceId, showSources = true, subjectId = '' }) => {
+        onUpdateArtifact, focusSourceId, focusArtifactId, showSources = true, subjectId = '' }) => {
   const [tab, setTab] = useState<'sources' | 'artifacts' | 'trace'>(
-    showSources ? 'sources' : 'artifacts');
+    focusArtifactId ? 'artifacts' : (showSources ? 'sources' : 'artifacts'));
   const [pulseSourceId, setPulseSourceId] = useState<number | null>(null);
   useEffect(() => {
     if (!showSources || focusSourceId == null) return;
@@ -103,8 +104,15 @@ const SourcePanel: React.FC<{
     };
   };
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(focusArtifactId || null);
   const [draft, setDraft] = useState('');
+
+  useEffect(() => {
+    if (!focusArtifactId) return;
+    setTab('artifacts');
+    setOpenId(focusArtifactId);
+    setEditingId(null);
+  }, [focusArtifactId]);
 
   // 2026-10-31：学生界面移除「执行详情」（工具日志对学生没有行动价值）；
   // trace/stages props 保留（服务端诊断与加载阶段仍需要），仅不再展示 tab。

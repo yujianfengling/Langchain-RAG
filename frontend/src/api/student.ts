@@ -25,6 +25,7 @@ export interface StudentTask {
   defer_count?: number;
   source?: string | null;
   source_attempt_id?: string | null;
+  assignment_id?: string | null;
   completed_at: string | null;
   actual_minutes: number | null;
   created_at: string;
@@ -127,6 +128,11 @@ export interface AttemptResult {
 
 export interface WrongQuestion {
   question_id: string;
+  subject_id?: string | null;
+  question_type?: string | null;
+  deleted?: boolean;
+  source_channel?: 'teacher_assignment' | 'self_practice' | string;
+  source_assignment_id?: string | null;
   stem: string;
   options: QuizOption[];
   knowledge_point?: string | null;
@@ -153,6 +159,7 @@ export interface WrongQuestion {
   teacher_regraded?: boolean;
   teacher_reason?: string | null;
   teacher_graded_at?: string | null;
+  textbook_source?: QuestionTextbookSource | null;
 }
 
 export interface ReviewTask {
@@ -527,6 +534,10 @@ export interface StudentFeedbackPoint {
   evidence_count: number;
   correct_count: number;
   wrong_count: number;
+  review_count?: number;
+  review_correct_count?: number;
+  review_wrong_count?: number;
+  excluded_count?: number;
   consolidated: boolean;
   spaced_review: boolean;
   bkt_p_known: number | null;

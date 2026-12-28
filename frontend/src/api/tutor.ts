@@ -274,9 +274,35 @@ export interface PracticeQuestionItem {
   attempt?: PracticeAttemptSummary | null;
   /** review/history 均带最新作答摘要（脱敏，无标准答案） */
   latest_attempt?: PracticeAttemptSummary | null;
+  /** 单题重做视图返回的脱敏历史作答列表（最新在前，不含标准答案） */
+  attempt_history?: PracticeAttemptSummary[];
+  /** 服务端已记录该生是否查看过本题答案（fail-closed） */
+  revealed?: boolean;
   attempt_count?: number;
   [key: string]: any;
 }
+
+export interface PracticeQuestionDetail {
+  question: PracticeQuestionItem;
+  subject_id: string;
+  kp: { knowledge_point_id?: string | null; knowledge_point?: string | null } | null;
+  revealed: boolean;
+  in_wrong_book: boolean;
+  attempt_count: number;
+  latest_attempt: PracticeAttemptSummary | null;
+  attempt_history: PracticeAttemptSummary[];
+}
+
+/** 单题只读获取（原题重做入口）：不下发标准答案，不登记已查看答案。 */
+export const getQuestionForPractice = async (
+  questionId: string,
+  subjectId?: string | null,
+): Promise<PracticeQuestionDetail> => {
+  const params: Record<string, string> = {};
+  if (subjectId) params.subject_id = subjectId;
+  const res: any = await apiClient.get(`/quiz/questions/${encodeURIComponent(questionId)}`, { params });
+  return (res?.data ?? res) as PracticeQuestionDetail;
+};
 
 export type PracticeQuestionState = 'ready' | 'exhausted' | 'empty' | 'invalid_kp' | 'ambiguous_kp';
 

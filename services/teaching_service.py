@@ -384,6 +384,15 @@ def upload_material(user_id: str, course_id: str, file_content: bytes,
         course_id, course["subject_id"], filename,
         size_bytes=int(result.get("size") or len(file_content)),
         status="ready", error_message=None, visibility=visibility, uploaded_by=user_id)
+    # 覆盖同名资料时失效旧页面索引，并同步登记稳定别名 m:<material_id> -> f:<filename>
+    try:
+        from services import page_index
+        doc_id = f"f:{filename}"
+        page_index.delete_document_pages(course["subject_id"], file_name=filename)
+        page_index.clear_cancel_request(course["subject_id"], doc_id)
+        page_index.set_doc_alias(course["subject_id"], f"m:{material['id']}", doc_id)
+    except Exception as e:
+        logger.debug(f"同步课程资料页面索引状态跳过: {e}")
     td.audit(course_id, user_id, "material.upload", "material", material["id"],
              {"filename": filename, "visibility": visibility})
     logger.info(f"课程资料上传: course={course_id} file={filename}")

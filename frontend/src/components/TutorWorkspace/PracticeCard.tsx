@@ -10,7 +10,7 @@ import TextbookPageDrawer, {
 } from '../TextbookPageDrawer';
 import { answerPractice } from '../../api/tutor';
 import {
-  ERROR_CAUSE_ADVICE, ERROR_CAUSE_LABELS, reportErrorCause, revealAnswer,
+  ERROR_CAUSE_ADVICE, ERROR_CAUSE_LABELS, reportErrorCause, revealAnswer, selfEvaluate,
   type ProfileAdaptation,
 } from '../../api/student';
 
@@ -32,6 +32,10 @@ export interface PracticeQuestion {
   attempt?: any;
   /** review 视图/历史单列的最新作答摘要（脱敏，无标准答案） */
   latest_attempt?: any;
+  /** 单题重做视图返回的脱敏历史作答列表（最新在前，不含标准答案） */
+  attempt_history?: any[];
+  /** 服务端已登记该生是否此前查看过本题答案 */
+  revealed?: boolean;
   attempt_count?: number;
 }
 
@@ -105,6 +109,8 @@ const PracticeCard: React.FC<{
     explanation?: string | null;
   }>>({});
   const [revealingId, setRevealingId] = useState<string | null>(null);
+  const [selfEvaluatingId, setSelfEvaluatingId] = useState<string | null>(null);
+  const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
   const [previewTextbook, setPreviewTextbook] = useState<TextbookSourceMeta | null>(null);
   const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   // 幂等 token：同一题在成功前始终复用同一个 client_token（双击/网络重试不会重复计分）；
@@ -126,6 +132,8 @@ const PracticeCard: React.FC<{
     setBusy({});
     setTaggingId(null);
     setRevealingId(null);
+    setSelfEvaluatingId(null);
+    setExpandedHistory({});
     submittingRef.current = {};
   }, [subjectId, questionSignature]);
 
@@ -221,6 +229,34 @@ const PracticeCard: React.FC<{
     }
   };
 
+  const handleSelfEvaluate = async (qId: string, attemptId: string, isCorrect: boolean) => {
+    if (!attemptId || selfEvaluatingId) return;
+    setSelfEvaluatingId(qId);
+    try {
+      const res = await selfEvaluate(attemptId, isCorrect);
+      const updated = res?.data || {};
+      setResults((prev) => {
+        const cur = prev[qId];
+        if (!cur) return prev;
+        const nextAttempt = {
+          ...(cur.attempt || {}),
+          is_correct: updated.is_correct ?? isCorrect,
+          grade_status: updated.grade_status || 'self_evaluated',
+        };
+        const nextRes = { ...cur, attempt: nextAttempt };
+        onAnswered?.(nextRes);
+        return { ...prev, [qId]: nextRes };
+      });
+      message.success(isCorrect
+        ? '已记录自评为「答对」（注：自评答对不替代客观证据或覆盖历史错题）'
+        : '已记录自评为「答错」，已同步纳入薄弱点与复习安排');
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || e?.response?.data?.detail || '自评保存失败，请重试');
+    } finally {
+      setSelfEvaluatingId(null);
+    }
+  };
+
   const findNextUnansweredId = (currentId: string): string | null => {
     const current = questions.find((item) => item.id === currentId);
     if (!current) return null;
@@ -291,9 +327,12 @@ const PracticeCard: React.FC<{
         const hintsList = getHintsFor(q);
         const shownHintCount = hintStep[q.id] || 0;
         const revealed = revealedMap[q.id] || null;
-        const isAfterRevealAttempt = attempt?.attempt_kind === 'after_reveal' || Boolean(revealed);
+        const serverPriorRevealed = Boolean(q.revealed);
+        const isAfterRevealAttempt = attempt?.attempt_kind === 'after_reveal' || Boolean(revealed) || (Boolean(attempt) && serverPriorRevealed && !(result as any)?.prior);
+        const attemptHistory = Array.isArray(q.attempt_history) ? q.attempt_history : [];
         const activeCauseCode = taggedCause[q.id] || attempt?.error_code || '';
         const nextSiblingId = findNextUnansweredId(q.id);
+        const priorCorrectFlag = priorSummary ? toCorrectFlag(priorSummary.is_correct) : null;
         return (
           <div
             className="tutor-practice-item"
@@ -306,18 +345,96 @@ const PracticeCard: React.FC<{
               <Tag color="blue">{TYPE_LABEL[q.type || ''] || q.type || '题目'}</Tag>
               <span className="tutor-practice-index">第 {index + 1} 题</span>
               {q.knowledge_point && <Text type="secondary" style={{ fontSize: 12 }}>{q.knowledge_point}</Text>}
+              {serverPriorRevealed && <Tag color="gold" style={{ margin: 0 }}>曾查看过解析</Tag>}
             </div>
             <div className="tutor-practice-stem">{q.question}</div>
+            {reviewMode && serverPriorRevealed && !result && (
+              <div
+                data-testid="practice-prior-revealed-warning"
+                style={{
+                  marginBottom: 8,
+                  padding: '6px 10px',
+                  borderRadius: 8,
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  fontSize: 12,
+                  color: '#92400e',
+                }}
+              >
+                提示：你此前已查看过本题答案与解析，本次重做会记为「看答案后练习」，保留历史记录，不计入独立掌握证据；建议同时完成一道同考点题做独立检验。
+              </div>
+            )}
             {reviewMode && priorSummary && (
               <div className="tutor-practice-prior" data-testid="practice-prior">
-                <Tag color={toCorrectFlag(priorSummary.is_correct) === true ? 'success' : 'warning'} style={{ marginInlineEnd: 6 }}>
-                  {toCorrectFlag(priorSummary.is_correct) === true ? '上次答对' : toCorrectFlag(priorSummary.is_correct) === false ? '上次答错' : '上次待判分'}
+                <Tag
+                  color={priorCorrectFlag === true ? 'success' : priorCorrectFlag === false ? 'warning' : 'default'}
+                  style={{ marginInlineEnd: 6 }}
+                >
+                  {priorCorrectFlag === true ? '上次答对' : priorCorrectFlag === false ? '上次答错' : '上次待判分'}
                 </Tag>
                 <span>上次作答：{priorSummary.user_answer_text || priorSummary.user_answer || '（未作答）'}</span>
                 {priorSummary.created_at && (
                   <span className="le-muted"> · {String(priorSummary.created_at).replace('T', ' ').slice(0, 16)}</span>
                 )}
-                <span style={{ marginLeft: 6, color: '#64748b' }}>（本次为复测重练，不计为独立首次证据）</span>
+                <span style={{ marginLeft: 6, color: '#64748b' }}>
+                  {serverPriorRevealed
+                    ? '（已看过解析，本次重练按看答案后记录）'
+                    : '（本次为复测重练，不改写正式作业成绩）'}
+                </span>
+                {attemptHistory.length > 0 && (
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: '0 4px', height: 'auto', fontSize: 12 }}
+                    data-testid="practice-toggle-history"
+                    onClick={() => setExpandedHistory((prev) => ({ ...prev, [q.id]: !prev[q.id] }))}
+                  >
+                    {expandedHistory[q.id] ? '收起历史作答' : `查看全部 ${attemptHistory.length} 次历史作答`}
+                  </Button>
+                )}
+              </div>
+            )}
+            {reviewMode && expandedHistory[q.id] && attemptHistory.length > 0 && (
+              <div
+                data-testid="practice-attempt-history"
+                style={{
+                  marginBottom: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: '#f8fafc',
+                  border: '1px solid #e2e8f0',
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ fontWeight: 600, color: '#334155', marginBottom: 6 }}>
+                  历史作答回看（共 {attemptHistory.length} 次，不含标准答案）
+                </div>
+                <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                  {attemptHistory.map((h: any, hIdx: number) => {
+                    const hOk = toCorrectFlag(h.is_correct);
+                    return (
+                      <div
+                        key={h.id || h.attempt_id || hIdx}
+                        data-testid="practice-attempt-history-row"
+                        style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, color: '#475569' }}
+                      >
+                        <Tag
+                          color={hOk === true ? 'success' : hOk === false ? 'warning' : 'default'}
+                          style={{ margin: 0 }}
+                        >
+                          {hOk === true ? '答对' : hOk === false ? '答错' : '待判分'}
+                        </Tag>
+                        <span>作答：{h.user_answer_text || h.user_answer || '（未作答）'}</span>
+                        {h.attempt_kind === 'review' && <Tag style={{ margin: 0 }}>复测</Tag>}
+                        {h.attempt_kind === 'after_reveal' && <Tag color="orange" style={{ margin: 0 }}>看答案后练习</Tag>}
+                        {h.error_label && <Tag color="orange" style={{ margin: 0 }}>{h.error_label}</Tag>}
+                        {h.created_at && (
+                          <span style={{ color: '#94a3b8' }}>{String(h.created_at).replace('T', ' ').slice(0, 16)}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </Space>
               </div>
             )}
             {options.length > 0 ? (
@@ -334,7 +451,7 @@ const PracticeCard: React.FC<{
                         {selected === o.id && (
                           <Tag color="blue" style={{ marginLeft: 6 }}>你的选择</Tag>
                         )}
-                        {(result as any)?.prior && attempt?.correct_option_id === o.id
+                        {attempt?.correct_option_id === o.id
                           && selected !== o.id && (
                           <Tag color="green" style={{ marginLeft: 6 }}>正确答案</Tag>
                         )}
@@ -476,7 +593,29 @@ const PracticeCard: React.FC<{
                 description={(
                   <div style={{ fontSize: 12 }}>
                     {isCorrect == null && (
-                      <div style={{ marginBottom: 4 }}>已收到作答，待老师/系统判分；判分前不按「答错」计入，返回学情档案可查看最新状态。</div>
+                      <div style={{ marginBottom: 4 }}>
+                        <div>已收到作答，待老师/系统判分；判分前不按「答错」或 0 分计入，返回来源可查看最新状态。</div>
+                        {attempt.grade_status === 'pending_self_eval' && attempt.attempt_id && !(result as any)?.prior && (
+                          <Space size={6} wrap style={{ marginTop: 6 }}>
+                            <span style={{ color: '#64748b' }}>对照参考答案后可自评：</span>
+                            <Button
+                              size="small"
+                              loading={selfEvaluatingId === q.id}
+                              onClick={() => void handleSelfEvaluate(q.id, attempt.attempt_id, true)}
+                            >
+                              自评：答对
+                            </Button>
+                            <Button
+                              size="small"
+                              danger
+                              loading={selfEvaluatingId === q.id}
+                              onClick={() => void handleSelfEvaluate(q.id, attempt.attempt_id, false)}
+                            >
+                              自评：答错
+                            </Button>
+                          </Space>
+                        )}
+                      </div>
                     )}
                     {isAfterRevealAttempt && !(result as any)?.prior && (
                       <div style={{ marginBottom: 4, color: '#92400e' }} data-testid="practice-after-reveal-note">
@@ -484,13 +623,34 @@ const PracticeCard: React.FC<{
                       </div>
                     )}
                     {reviewMode && !isAfterRevealAttempt && (
-                      <div style={{ marginBottom: 4 }}>本次为复测重练，服务端会标记为复测 / 查看答案后的重练，不计为独立首次证据。</div>
+                      <div style={{ marginBottom: 4 }}>本次为复测重练，服务端会按复测规则记录，不改写正式作业成绩。</div>
                     )}
                     {(result as any)?.prior && selected && (
                       <div>你的作答：{optionText(attempt.user_answer) || attempt.user_answer_text || selected}</div>
                     )}
-                    {attempt.explanation && <div>{attempt.explanation}</div>}
-                    {attempt.standard_answer && <div>参考答案：{attempt.standard_answer}</div>}
+                    {attempt.correct_option_id && (
+                      <div data-testid="practice-correct-answer">
+                        正确答案：
+                        <strong>
+                          {attempt.correct_option_id}
+                          {(attempt.correct_option_text || optionText(attempt.correct_option_id))
+                            && (attempt.correct_option_text || optionText(attempt.correct_option_id)) !== attempt.correct_option_id
+                            ? `（${attempt.correct_option_text || optionText(attempt.correct_option_id)}）`
+                            : ''}
+                        </strong>
+                      </div>
+                    )}
+                    {(attempt.reference_answer || attempt.standard_answer) && (
+                      <div data-testid="practice-reference-answer">
+                        参考答案：{attempt.reference_answer || attempt.standard_answer}
+                      </div>
+                    )}
+                    {attempt.ai_feedback && (
+                      <div data-testid="practice-ai-feedback">评判说明：{attempt.ai_feedback}</div>
+                    )}
+                    {attempt.explanation && (
+                      <div data-testid="practice-explanation">解析：{attempt.explanation}</div>
+                    )}
                     {q.textbook_source && (q.textbook_source.file_name || q.textbook_source.doc_id) && (
                       <div style={{ marginTop: 4 }}>
                         <Button
@@ -504,9 +664,6 @@ const PracticeCard: React.FC<{
                           对照课件原页：{formatTextbookSourceLabel(q.textbook_source)} →
                         </Button>
                       </div>
-                    )}
-                    {(result as any)?.prior && attempt.correct_option_id && (
-                      <div>正确答案：{optionText(attempt.correct_option_id) || attempt.correct_option_id}</div>
                     )}
                     {result?.node && (
                       <div style={{ marginTop: 4 }}>

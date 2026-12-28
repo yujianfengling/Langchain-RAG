@@ -6,7 +6,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
@@ -366,15 +366,15 @@ async def _guard_subject_write(subject_id: str, user_id: str) -> None:
 
 def _student_visible_names(user_id: str, subject_id: str):
     """
-    课程学科下"该用户可见的文件名"集合；None = 不做文件级过滤（历史全局学科/授课教师）
+    课程学科下"该用户可见的文件名"集合；None = 不做文件级过滤（历史全局学科/个人学科/授课教师）。
+    异常时 fail-closed 返回空集合，严禁因读取归属异常而放行 teacher_only 资料。
     """
     try:
         from services import teaching_access
         return teaching_access.student_visible_document_names(user_id, subject_id)
     except Exception as e:
-        # 归属信息异常时不误伤历史数据，但要在日志里留痕
-        logging.getLogger(__name__).warning(f"课程资料可见性判定失败: {e}")
-        return None
+        logging.getLogger(__name__).warning(f"课程资料可见性判定失败（fail-closed）: {e}")
+        return set()
 
 
 def _page_doc_file_name(subject_id: str, doc_id: str) -> str:
@@ -697,7 +697,250 @@ async def page_index_status(subject_id: str,
     _ensure_subject_id(subject_id)
     from services import page_index
     data = await run_in_threadpool(page_index.get_page_index_status, subject_id)
+    allowed = _student_visible_names(user_id, subject_id)
+    if allowed is not None:
+        docs = [
+            d for d in (data.get("document_details") or [])
+            if str(d.get("file_name") or "") in allowed
+        ]
+        active = [
+            a for a in (data.get("active") or [])
+            if str(a.get("file_name") or "") in allowed
+        ]
+        updated_candidates = [str(d.get("updated_at")) for d in docs if d.get("updated_at")]
+        data = {
+            **data,
+            "document_details": docs,
+            "active": active,
+            "documents": len(docs),
+            "pages": sum(int(d.get("indexed_pages") or 0) for d in docs),
+            "updated_at": max(updated_candidates) if updated_candidates else None,
+        }
     return SuccessResponse(data=data, message="ok")
+
+
+def _subject_file_exists(subject_id: str, filename: str) -> bool:
+    if not filename:
+        return False
+    try:
+        from services.knowledge_service import get_subject_document_path
+        path = get_subject_document_path(subject_id, filename)
+        return Path(path).is_file()
+    except Exception:
+        return False
+
+
+@router.get("/knowledge/{subject_id}/pages/resolve", response_model=SuccessResponse)
+async def resolve_page_source(
+    subject_id: str,
+    doc_id: Optional[str] = None,
+    file_name: Optional[str] = None,
+    page: Optional[int] = None,
+    user_id: str = Depends(require_subject_read),
+):
+    """
+    解析课件出处并返回真实可读状态（教师原页对照 / 学生原页预览统一权威入口）。
+
+    关键不变量：
+    - `m:<material_id>` 严格按当前课程/学科内的 material 记录解析；记录已删或不属于本学科时
+      直接返回 `status="deleted"`，**绝不静默回退到其他同名文件**。
+    - 区分 `ready`（`pdf` / `page_index`）、`indexing`、`index_not_ready`、`deleted`，
+      避免把已删除资料误报为「未建立页面索引」。
+    - 学生访问 `teacher_only` 资料一律 403，不泄露资料存在性或文件名。
+    """
+    _ensure_subject_id(subject_id)
+    from services import page_index, teaching_data as td
+
+    raw_doc_id = str(doc_id or "").strip()
+    raw_file_name = str(file_name or "").strip()
+    if raw_file_name.startswith("f:"):
+        raw_file_name = raw_file_name[2:].strip()
+
+    allowed = _student_visible_names(user_id, subject_id)
+    is_privileged = allowed is None
+
+    resolved_file_name = ""
+    canonical_doc_id = ""
+
+    if raw_doc_id.startswith("m:"):
+        mat_id = raw_doc_id[2:].strip()
+        mat = await run_in_threadpool(td.get_material, mat_id) if mat_id else None
+        if not mat or str(mat.get("subject_id") or "") != subject_id:
+            # 若存在同名文件但原 material_id 已删/跨科，严禁跳去别的文件。
+            # 学生视角若对未知/不可见资料也不泄露额外信息。
+            return SuccessResponse(
+                data={
+                    "status": "deleted",
+                    "mode": None,
+                    "doc_id": raw_doc_id,
+                    "canonical_doc_id": None,
+                    "file_name": raw_file_name or None,
+                    "pages": [],
+                    "total_pages": None,
+                    "indexed_pages": 0,
+                    "truncated": False,
+                    "uncovered_from": None,
+                    "requested_page": page,
+                    "reason": "该课件资料已删除或不存在于当前课程，不会自动跳转到其他文件。",
+                },
+                message="ok",
+            )
+        resolved_file_name = str(mat.get("filename") or "").strip()
+        if allowed is not None and resolved_file_name not in allowed:
+            raise HTTPException(status_code=403, detail="该资料仅授课教师可见")
+        canonical_doc_id = "f:" + resolved_file_name
+    else:
+        if raw_doc_id.startswith("f:"):
+            resolved_file_name = raw_doc_id[2:].strip()
+        elif raw_file_name:
+            resolved_file_name = raw_file_name
+        elif raw_doc_id:
+            resolved_file_name = raw_doc_id
+
+        if not resolved_file_name:
+            return SuccessResponse(
+                data={
+                    "status": "missing",
+                    "mode": None,
+                    "doc_id": raw_doc_id or None,
+                    "canonical_doc_id": None,
+                    "file_name": None,
+                    "pages": [],
+                    "total_pages": None,
+                    "indexed_pages": 0,
+                    "truncated": False,
+                    "uncovered_from": None,
+                    "requested_page": page,
+                    "reason": "该题未关联具体课件出处。",
+                },
+                message="ok",
+            )
+
+        # 学生必须先过文件级可见性，防止通过 status 探测 teacher_only 资料是否存在
+        if allowed is not None and resolved_file_name not in allowed:
+            raise HTTPException(status_code=403, detail="该资料仅授课教师可见")
+        canonical_doc_id = "f:" + resolved_file_name
+
+    file_exists = await run_in_threadpool(_subject_file_exists, subject_id, resolved_file_name)
+    pages_payload = await run_in_threadpool(page_index.list_document_pages, subject_id, canonical_doc_id)
+    pages = pages_payload.get("pages") or []
+    doc_status = await run_in_threadpool(page_index.get_document_status, subject_id, canonical_doc_id)
+    active_list = await run_in_threadpool(page_index.get_active_progress, subject_id)
+    is_indexing = any(
+        str(a.get("doc_id") or "") == canonical_doc_id
+        or str(a.get("file_name") or "") == resolved_file_name
+        for a in (active_list or [])
+    )
+
+    if raw_doc_id.startswith("m:") and (pages or file_exists):
+        # 补齐稳定 material 别名映射，确保后续 /pages/image?doc_id=m:... 也能解析
+        await run_in_threadpool(page_index.set_doc_alias, subject_id, raw_doc_id, canonical_doc_id)
+
+    max_indexed_page = max((int(p.get("page") or 0) for p in pages), default=0)
+    state_total = int((doc_status or {}).get("total_pages") or 0)
+    total_pages = max(state_total, max_indexed_page) or None
+    truncated = bool((doc_status or {}).get("truncated"))
+    uncovered_from = (doc_status or {}).get("uncovered_from")
+
+    is_pdf = resolved_file_name.lower().endswith(".pdf")
+    if file_exists and is_pdf:
+        return SuccessResponse(
+            data={
+                "status": "ready",
+                "mode": "pdf",
+                "doc_id": raw_doc_id or canonical_doc_id,
+                "canonical_doc_id": canonical_doc_id,
+                "file_name": resolved_file_name,
+                "pages": pages,
+                "total_pages": total_pages,
+                "indexed_pages": len(pages),
+                "truncated": truncated,
+                "uncovered_from": uncovered_from,
+                "requested_page": page,
+                "reason": None,
+            },
+            message="ok",
+        )
+
+    if pages:
+        return SuccessResponse(
+            data={
+                "status": "ready",
+                "mode": "page_index",
+                "doc_id": raw_doc_id or canonical_doc_id,
+                "canonical_doc_id": canonical_doc_id,
+                "file_name": resolved_file_name,
+                "pages": pages,
+                "total_pages": total_pages,
+                "indexed_pages": len(pages),
+                "truncated": truncated,
+                "uncovered_from": uncovered_from,
+                "requested_page": page,
+                "reason": None,
+            },
+            message="ok",
+        )
+
+    if is_indexing:
+        return SuccessResponse(
+            data={
+                "status": "indexing",
+                "mode": None,
+                "doc_id": raw_doc_id or canonical_doc_id,
+                "canonical_doc_id": canonical_doc_id,
+                "file_name": resolved_file_name,
+                "pages": [],
+                "total_pages": total_pages,
+                "indexed_pages": 0,
+                "truncated": False,
+                "uncovered_from": None,
+                "requested_page": page,
+                "reason": "该课件正在建立页面索引，请稍候刷新查看。",
+            },
+            message="ok",
+        )
+
+    if file_exists:
+        reason = (
+            "该课件已上传，但逐页预览索引尚未就绪；请先在「资料库」点击「建立页面索引」。"
+            if is_privileged
+            else "该课件暂未生成逐页预览索引，以下展示题目关联的出处摘录。"
+        )
+        return SuccessResponse(
+            data={
+                "status": "index_not_ready",
+                "mode": None,
+                "doc_id": raw_doc_id or canonical_doc_id,
+                "canonical_doc_id": canonical_doc_id,
+                "file_name": resolved_file_name,
+                "pages": [],
+                "total_pages": None,
+                "indexed_pages": 0,
+                "truncated": False,
+                "uncovered_from": None,
+                "requested_page": page,
+                "reason": reason,
+            },
+            message="ok",
+        )
+
+    return SuccessResponse(
+        data={
+            "status": "deleted",
+            "mode": None,
+            "doc_id": raw_doc_id or canonical_doc_id,
+            "canonical_doc_id": canonical_doc_id,
+            "file_name": resolved_file_name,
+            "pages": [],
+            "total_pages": None,
+            "indexed_pages": 0,
+            "truncated": False,
+            "uncovered_from": None,
+            "requested_page": page,
+            "reason": "该课件资料已删除或不存在于当前课程。",
+        },
+        message="ok",
+    )
 
 
 @router.get("/knowledge/{subject_id}/documents/{filename}/pages", response_model=SuccessResponse)
@@ -710,6 +953,9 @@ async def document_page_list(subject_id: str, filename: str,
     doc_id = "f:" + filename
     data = await run_in_threadpool(page_index.list_document_pages, subject_id, doc_id)
     if not data["pages"]:
+        exists = await run_in_threadpool(_subject_file_exists, subject_id, filename)
+        if not exists:
+            raise HTTPException(status_code=404, detail="该课件资料已删除或不存在")
         raise HTTPException(status_code=404,
                             detail="该资料还没有页面索引，请先点击「建立页面索引」")
     return SuccessResponse(data=data, message="ok")

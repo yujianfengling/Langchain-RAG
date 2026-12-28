@@ -73,13 +73,19 @@ export interface TutorWorkspaceProps {
   greeting?: string;
   /** 从学情档案/图谱带 action 进入时的针对性练习状态机视图（loading/error/empty/exhausted/ready/review…） */
   targetedPractice?: TargetedPracticeView | null;
-  /** 返回学情档案的站内地址；仅接受 /me 或 /student 路径，其余忽略 */
+  /** 返回来源页的站内地址；仅接受白名单路径，其余忽略 */
   returnTo?: string | null;
+  /** 返回按钮文案（默认「返回学情档案」） */
+  returnLabel?: string | null;
+  /** 从个人档案点击某条学习成果进入时，自动展开右栏并聚焦该成果 */
+  initialArtifactId?: string | null;
   /** 路线节点不可信/未找到等提示（如实呈现，不假装已定位） */
   initialNotice?: string | null;
 }
 
-export type TargetedPracticeState = 'idle' | 'loading' | 'error' | 'empty' | 'exhausted' | 'ready' | 'review' | 'invalid_kp' | 'ambiguous_kp';
+export type TargetedPracticeState =
+  | 'idle' | 'loading' | 'error' | 'empty' | 'exhausted' | 'ready' | 'review'
+  | 'invalid_kp' | 'ambiguous_kp' | 'not_found' | 'forbidden';
 
 export interface TargetedPracticeView {
   state: TargetedPracticeState;
@@ -94,6 +100,13 @@ export interface TargetedPracticeView {
   warnings: string[];
   error?: string | null;
   errorStatus?: number | null;
+  /** 单题原题重做模式标识（区别于整知识点练习） */
+  singleQuestion?: boolean;
+  /** 单题模式下服务端当前状态：是否仍在错题本、此前是否查看过解析 */
+  inWrongBook?: boolean;
+  questionRevealed?: boolean;
+  /** 单题模式下切换到同考点新题练习（离线题库优先，不触发 LLM） */
+  onSwitchSameKp?: () => void;
   /** 仅用户显式点击“生成变式练习（AI）”时使用 */
   generatePrompt: string;
   onRetry: () => void;
@@ -107,14 +120,16 @@ function toCorrectFlag(value: unknown): boolean | null {
   return null;
 }
 
-/** returnTo 白名单：只允许站内 /me 或 /student 路径（防开放重定向）。 */
+/** returnTo 白名单：只允许站内学生学习闭环路径（防开放重定向）。 */
+const ALLOWED_RETURN_PATHS = new Set(['/me', '/student', '/student/tasks', '/student/assignments']);
+
 function sanitizeReturnTo(raw?: string | null): string | null {
   if (!raw) return null;
   try {
     const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
     const url = new URL(raw, base);
     if (url.origin !== base) return null;
-    if (url.pathname !== '/me' && url.pathname !== '/student') return null;
+    if (!ALLOWED_RETURN_PATHS.has(url.pathname)) return null;
     return url.pathname + url.search + url.hash;
   } catch {
     return null;
@@ -171,7 +186,7 @@ const historyToMessages = (rows: any[]): ChatMessage[] => {
 
 const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   initialSubjectId, initialDocIds, initialNodeId, initialPrompt, initialAbility, role = 'student', greeting,
-  targetedPractice, returnTo, initialNotice,
+  targetedPractice, returnTo, returnLabel, initialArtifactId, initialNotice,
 }) => {
   const ctx = useCourse();
   const navigate = useNavigate();
@@ -270,7 +285,7 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     setLeftDocked(next);
     try { window.sessionStorage.setItem('tutor.leftDock', next ? '1' : '0'); } catch { /* 隐私模式忽略 */ }
   }, []);
-  const [rightOpen, setRightOpen] = useState(false);
+  const [rightOpen, setRightOpen] = useState(Boolean(initialArtifactId));
   const panelPrefKey = useMemo(() => `tutor.rightPanel:${subjectId || 'default'}`, [subjectId]);
   const panelTriggerRef = useRef<HTMLElement | null>(null);
   const leftPanelRef = useRef<HTMLDivElement>(null);
@@ -281,9 +296,19 @@ const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [atBottom, setAtBottom] = useState(true);
 
   useEffect(() => {
+    if (initialArtifactId) {
+      setRightOpen(true);
+      return;
+    }
     if (typeof window === 'undefined') return;
     setRightOpen(window.sessionStorage.getItem(panelPrefKey) === '1');
-  }, [panelPrefKey]);
+  }, [panelPrefKey, initialArtifactId]);
+
+  useEffect(() => {
+    if (initialNodeId && !currentNode && !resumeSettledRef.current) {
+      setCurrentNode(initialNodeId);
+    }
+  }, [initialNodeId, currentNode]);
   const toggleRightPanel = useCallback((next: boolean, trigger?: HTMLElement) => {
     if (next && trigger) panelTriggerRef.current = trigger;
     if (next) setLeftOpen(false);
@@ -1005,8 +1030,20 @@ const includeNodeSources = useCallback(() => {
     updateLast({ streaming: false, error: '本轮已停止；已生成内容保留' });
   }, [updateLast, flushDeltas]);
 
-  const startNodeActivity = useCallback((kind: 'learn' | 'practice' | 'note') => {
-    if (!nodeDetail) return;
+  const startNodeActivity = useCallback((kind: 'learn' | 'practice' | 'note', fallbackTopic?: string | null) => {
+    if (!nodeDetail) {
+      const topic = (fallbackTopic || '').trim();
+      if (!topic) return;
+      const presets: Record<'learn' | 'practice' | 'note', { ability: string; text: string }> = {
+        learn: { ability: 'explain', text: `请讲解知识点「${topic}」，给出概括、重点、例子与易错点，并标出资料依据。` },
+        practice: { ability: 'practice', text: `围绕知识点「${topic}」结合我的错题与薄弱点出 2 道变式练习题，我作答后由系统判分。` },
+        note: { ability: 'organize', text: `把知识点「${topic}」整理成一份可保存的复习笔记。` },
+      };
+      const preset = presets[kind];
+      setAbility(preset.ability);
+      void send(preset.text, preset.ability);
+      return;
+    }
     // 2026-10-31：章级节点不做"整章详解"（学生要的是按知识点学）。
     // 章被点击时自动落到它的第一个子知识点；没有子节点才按章名讲解概览。
     if (nodeDetail.level === 'chapter') {
@@ -1418,6 +1455,7 @@ const includeNodeSources = useCallback(() => {
         trace={lastTraceRef.current}
         stages={stages}
         focusSourceId={focusSource}
+        focusArtifactId={initialArtifactId}
         onDeleteArtifact={async (a) => {
           await deleteArtifact(a.id);
           setArtifacts((prev) => prev.filter((x) => x.id !== a.id));
@@ -1570,7 +1608,7 @@ const includeNodeSources = useCallback(() => {
               data-record-status={answerReceipt ? (answerReceipt.pending ? 'pending' : 'graded') : 'idle'}
             >
               <Button icon={<ArrowLeftOutlined />} data-testid="tutor-return-profile" onClick={() => navigate(safeReturnTo)}>
-                返回学情档案
+                {returnLabel || '返回学情档案'}
               </Button>
               <span className="tutor-return-status" data-testid="tutor-return-record-status">
                 {!answerReceipt
@@ -1599,7 +1637,7 @@ const includeNodeSources = useCallback(() => {
             <div className="tutor-targeted" data-testid="targeted-loading" data-action={tp.action || ''} data-kp={tp.kpName || ''}>
               <div className="tutor-targeted-state">
                 <Spin size="small" />
-                <span>正在读取「{tp.kpName || '该知识点'}」的题目…</span>
+                <span>{tp.singleQuestion ? '正在读取目标原题与历史作答…' : `正在读取「${tp.kpName || '该知识点'}」的题目…`}</span>
               </div>
             </div>
           )}
@@ -1612,23 +1650,63 @@ const includeNodeSources = useCallback(() => {
               data-kp={tp.kpName || ''}
               data-kp-id={tp.kpId || ''}
               data-mode={tp.mode}
+              data-single-question={tp.singleQuestion ? 'true' : 'false'}
             >
               <div className="tutor-targeted-head">
                 <Space size={6} wrap>
-                  <Tag color="geekblue" style={{ margin: 0 }}>针对性练习</Tag>
-                  {tp.actionLabel && <Tag color="blue" style={{ margin: 0 }}>{tp.actionLabel}</Tag>}
+                  <Tag color="geekblue" style={{ margin: 0 }}>{tp.singleQuestion ? '原题重做' : '针对性练习'}</Tag>
+                  {tp.actionLabel && !tp.singleQuestion && <Tag color="blue" style={{ margin: 0 }}>{tp.actionLabel}</Tag>}
                   {tp.kpName && <Text strong>「{tp.kpName}」</Text>}
-                  {tp.state === 'ready' && (
+                  {tp.singleQuestion && tp.inWrongBook === true && (
+                    <Tag color="orange" style={{ margin: 0 }}>待清错题</Tag>
+                  )}
+                  {tp.singleQuestion && tp.inWrongBook === false && tp.state === 'review' && (
+                    <Tag color="success" style={{ margin: 0 }}>已移出错题本（历史保留）</Tag>
+                  )}
+                  {tp.state === 'ready' && !tp.singleQuestion && (
                     <Text type="secondary" style={{ fontSize: 12 }}>
                       优先显示可答题；已做过的题在下方单列（只读）
                     </Text>
                   )}
                 </Space>
               </div>
-              {(tp.state === 'ready' || tp.state === 'exhausted' || tp.state === 'review' || tp.state === 'empty') && (
+              {!tp.singleQuestion && (tp.state === 'ready' || tp.state === 'exhausted' || tp.state === 'review' || tp.state === 'empty') && (
                 <div className="tutor-targeted-counts" data-testid="targeted-counts">
                   可答 {Math.max(0, tp.counts.answerable)} · 历史 {Math.max(0, tp.counts.history)} · 共 {Math.max(0, tp.counts.total)}
                 </div>
+              )}
+              {tp.state === 'not_found' && (
+                <Alert
+                  data-testid="targeted-not-found"
+                  type="warning"
+                  showIcon
+                  message="题目不存在或已被移除"
+                  description={`${tp.error || '该题目已从题库删除或链接无效。'} 历史作答记录仍保留在学情档案中；系统不会自动调用 AI。`}
+                  action={(
+                    <Space size={6} wrap>
+                      {tp.onSwitchSameKp && (
+                        <Button size="small" type="primary" onClick={tp.onSwitchSameKp}>去做同考点练习</Button>
+                      )}
+                      {safeReturnTo && (
+                        <Button size="small" onClick={() => navigate(safeReturnTo)}>{returnLabel || '返回来源'}</Button>
+                      )}
+                    </Space>
+                  )}
+                />
+              )}
+              {tp.state === 'forbidden' && (
+                <Alert
+                  data-testid="targeted-forbidden"
+                  type="error"
+                  showIcon
+                  message="无权访问该题目"
+                  description={`${tp.error || '你当前账号或所选学科无权访问本题（可能属于其他课程或未发布的作业）。'} 系统不会自动调用 AI。`}
+                  action={safeReturnTo ? (
+                    <Button size="small" type="primary" onClick={() => navigate(safeReturnTo)}>
+                      {returnLabel || '返回来源'}
+                    </Button>
+                  ) : undefined}
+                />
               )}
               {tp.state === 'error' && (
                 <Alert
@@ -1637,7 +1715,14 @@ const includeNodeSources = useCallback(() => {
                   showIcon
                   message="题目查询失败"
                   description={`${tp.error || '题目服务暂时不可用'}。查询失败不等于没有题目，也不会自动调用 AI 生成；请重试。`}
-                  action={<Button size="small" type="primary" data-testid="targeted-retry" onClick={tp.onRetry}>重试</Button>}
+                  action={(
+                    <Space size={6}>
+                      <Button size="small" type="primary" data-testid="targeted-retry" onClick={tp.onRetry}>重试</Button>
+                      {safeReturnTo && (
+                        <Button size="small" onClick={() => navigate(safeReturnTo)}>{returnLabel || '返回来源'}</Button>
+                      )}
+                    </Space>
+                  )}
                 />
               )}
               {tp.state === 'invalid_kp' && (
@@ -1695,8 +1780,8 @@ const includeNodeSources = useCallback(() => {
                     subjectId={subjectId}
                     nodeId={currentNode || null}
                     onAnswered={(data) => recordAnswerReceipt(data, true)}
-                    onAskExplain={() => startNodeActivity('learn')}
-                    onPracticeMore={() => startNodeActivity('practice')}
+                    onAskExplain={() => startNodeActivity('learn', tp.kpName)}
+                    onPracticeMore={() => startNodeActivity('practice', tp.kpName)}
                     onConsolidateBank={() => {
                       setPracticeRetryNonce((n) => n + 1);
                       if ((tp.counts?.answerable || 0) > (tp.questions?.length || 0)) tp.onRetry();
@@ -1726,7 +1811,9 @@ const includeNodeSources = useCallback(() => {
               {tp.state === 'review' && (
                 <div data-testid="targeted-review-ready">
                   <div className="tutor-targeted-review-note" data-testid="targeted-review-note">
-                    重练模式：本次提交由服务端标记为复测 / 查看答案后的重练，不计为独立首次证据；完成后返回档案可查看更新。
+                    {tp.singleQuestion
+                      ? '原题重做模式：本次提交按自主重练记录，不会改写正式作业成绩，已产生的历史作答完整保留；完成后返回来源可查看最新错题与学情状态。'
+                      : '重练模式：本次提交由服务端标记为复测 / 查看答案后的重练，不计为独立首次证据；完成后返回档案可查看更新。'}
                   </div>
                   {reviewConsolidateNotice && (
                     <Alert
@@ -1738,7 +1825,7 @@ const includeNodeSources = useCallback(() => {
                       description="系统不会自动调用 AI；你可以继续重练下方原题，或点击按钮讲解 / 生成新变式。"
                       action={(
                         <Space size={6} wrap>
-                          <Button size="small" onClick={() => startNodeActivity('learn')}>换个例子讲解</Button>
+                          <Button size="small" onClick={() => startNodeActivity('learn', tp.kpName)}>换个例子讲解</Button>
                           <Button size="small" type="primary" data-testid="targeted-generate-ai" onClick={generateTargetedAi}>
                             生成变式练习（AI）
                           </Button>
@@ -1766,15 +1853,19 @@ const includeNodeSources = useCallback(() => {
                     </div>
                   ) : (
                     <PracticeCard
-                      key={`targeted-review|${subjectId}|${tp.kpId || tp.kpName || ''}|${practiceRetryNonce}`}
+                      key={`targeted-review|${subjectId}|${tp.singleQuestion ? (tp.questions[0]?.id || '') : (tp.kpId || tp.kpName || '')}|${practiceRetryNonce}`}
                       questions={tp.questions}
                       subjectId={subjectId}
                       nodeId={currentNode || null}
                       reviewMode
                       onAnswered={(data) => recordAnswerReceipt(data, false)}
-                      onAskExplain={() => startNodeActivity('learn')}
-                      onPracticeMore={() => startNodeActivity('practice')}
+                      onAskExplain={() => startNodeActivity('learn', tp.kpName)}
+                      onPracticeMore={() => startNodeActivity('practice', tp.kpName)}
                       onConsolidateBank={() => {
+                        if (tp.singleQuestion && tp.onSwitchSameKp) {
+                          tp.onSwitchSameKp();
+                          return;
+                        }
                         setPracticeRetryNonce((n) => n + 1);
                         if ((tp.counts?.answerable || 0) > 0) {
                           setReviewConsolidateNotice(null);
@@ -1791,9 +1882,18 @@ const includeNodeSources = useCallback(() => {
                     />
                   )}
                   <div className="tutor-targeted-review-actions">
-                    <Button size="small" data-testid="targeted-back-answerable" onClick={tp.onBackAnswerable}>
-                      查看可答题
-                    </Button>
+                    <Space size={8} wrap>
+                      {tp.singleQuestion && tp.onSwitchSameKp && (
+                        <Button size="small" type="primary" ghost data-testid="targeted-switch-same-kp" onClick={tp.onSwitchSameKp}>
+                          去做同考点新题巩固
+                        </Button>
+                      )}
+                      {!tp.singleQuestion && (
+                        <Button size="small" data-testid="targeted-back-answerable" onClick={tp.onBackAnswerable}>
+                          查看可答题
+                        </Button>
+                      )}
+                    </Space>
                   </div>
                 </div>
               )}

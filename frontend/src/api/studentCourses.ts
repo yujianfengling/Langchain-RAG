@@ -60,8 +60,12 @@ export interface StudentAssignment {
   status: 'published' | 'closed';
   course_id: string;
   course_title?: string | null;
+  subject_id?: string | null;
   class_id: string;
   class_name?: string | null;
+  purpose?: 'regular' | 'remedial' | string | null;
+  targeted?: boolean;
+  source_review_plan_id?: string | null;
   knowledge_points?: string[];
   questions: AssignmentQuestion[];
   question_count?: number;

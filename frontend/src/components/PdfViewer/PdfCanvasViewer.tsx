@@ -59,12 +59,12 @@ const PdfCanvasViewer: React.FC<{
         const nums = pages && pages.length
           ? pages
           : Array.from({ length: pdf.numPages }, (_, i) => i + 1);
+        onLoadSuccessRef.current?.(pdf.numPages);
         if (nums.some((n) => !Number.isInteger(n) || n < 1 || n > pdf.numPages)) {
           throw new Error(`引用页码无效，当前文档共 ${pdf.numPages} 页`);
         }
         setPdfDoc(pdf);
         setPageNumbers(nums);
-        onLoadSuccessRef.current?.(pdf.numPages);
       })
       .catch((e: any) => {
         if (!cancelled) setError(e?.message || 'PDF 加载失败');

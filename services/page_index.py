@@ -542,6 +542,20 @@ def build_page_index(subject_id: str, force: bool = False) -> Dict[str, Any]:
         return {"ok": True, "subject_id": subject_id, "documents": 0, "pages": 0,
                 "note": "该学科没有 PDF/PPT（页面索引支持 PDF、PPTX、PPT）"}
 
+    # 若属于课程学科，提前映射 filename -> material_id，保证手动建页也会同步登记 m:<id> 别名
+    material_ids_by_name: Dict[str, str] = {}
+    try:
+        from services import teaching_data as td
+        course = td.get_course_by_subject(subject_id)
+        if course:
+            for mat in td.list_materials(course["id"], include_teacher_only=True):
+                fn = str(mat.get("filename") or "").strip()
+                mid = str(mat.get("id") or "").strip()
+                if fn and mid:
+                    material_ids_by_name[fn] = mid
+    except Exception:
+        pass
+
     total_pages = 0
     skipped = 0
     reused = 0
@@ -549,7 +563,12 @@ def build_page_index(subject_id: str, force: bool = False) -> Dict[str, Any]:
     truncated_docs: List[Dict[str, Any]] = []
     failed: List[Dict[str, str]] = []
     for source in files:
-        result = build_document_page_index(subject_id, source, force=force)
+        result = build_document_page_index(
+            subject_id,
+            source,
+            force=force,
+            material_id=material_ids_by_name.get(source.name),
+        )
         if not result.get("ok"):
             failed.append({"file_name": source.name,
                            "error": str(result.get("error") or "")[:200]})
