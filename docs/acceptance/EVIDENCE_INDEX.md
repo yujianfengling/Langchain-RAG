@@ -76,5 +76,10 @@ python -m pytest tests -n 4
   2. `member_b` 使用**全新独立克隆**（零未提交状态、无聊天记录），`git fetch origin` 检出 `member_a` 的远端任务分支，确认代码、进度、验证记录与剩余待办，补完剩余工作并提交推送；
   3. `integrator` 拉取远端并**显式检出待验分支**（核对 `HEAD` 等于交付 SHA），运行 `scripts/check_docs.py` 验证通过后 `--no-ff` 合并、更新模拟 `PROJECT_HANDOFF.md` 并推送回本地 bare 远端；
   4. `member_c` 使用**第三个全新克隆**拉取最新主线，验证能同时看到最终任务成果与更新后的全局交接。
-- **验证结论**：最终演练结果将在本轮复核汇报中记录实际提交 SHA 与通过状态。
+- **验证结论（2026-12-28 实测通过，快照基线 `811323c`）**：
+  - `setup` 创建并分配任务 `T-101`（`a94e3a8`）；
+  - `member_a` 建分支完成第 1 步并推送交接（`d943574`）；
+  - `member_b` 全新克隆准确恢复（`HEAD == d943574`、`STEP1_BY_MEMBER_A` 与待办可见），完成第 2 步并推送（`3a82b89`）；
+  - `integrator` 拉取并显式检出 `verify/T-101`（`HEAD == 3a82b89`），`scripts/check_docs.py` 自动发现新增任务文档（**29/29 通过**），`--no-ff` 合并并更新模拟全局交接后推送（`2ff88ae`）；
+  - `member_c` 第三个全新克隆拉取 `2ff88ae`，确认两步成果与全局交接更新均可见，`check_docs.py` **29/29 通过**；真实 GitHub `origin` 零推送。
 - **演练边界**：仅覆盖本地 Git 协议、文档与流程闭环；未在真实 GitHub PR UI、分支保护规则或第二台物理电脑上实测。

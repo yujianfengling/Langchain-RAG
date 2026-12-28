@@ -37,8 +37,10 @@ const BASE = process.env.E2E_BASE_URL || 'http://127.0.0.1:8151';
 const SHOT_DIR = process.env.E2E_SHOT_DIR || path.join(os.tmpdir(), 'rag-rework-002c-shots');
 const PYTHON_BIN = process.env.E2E_PYTHON || 'python';
 const BROWSER_CHANNEL = (process.env.E2E_BROWSER_CHANNEL ?? 'msedge').trim();
-const DEFAULT_PPTX_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-e2e-002c-pptx-'));
-const PPTX_PATH = process.env.E2E_PPTX_PATH || path.join(DEFAULT_PPTX_DIR, 'accept003_3pages.pptx');
+const PPTX_PATH = process.env.E2E_PPTX_PATH || path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'rag-e2e-002c-pptx-')),
+  'accept003_3pages.pptx',
+);
 const PPTX_BASENAME = path.basename(PPTX_PATH);
 if (!process.env.E2E_PPTX_PATH) {
   execFileSync(PYTHON_BIN, [path.join(__dirname, 'make_rgb_pptx.py'), PPTX_PATH], { stdio: 'inherit' });

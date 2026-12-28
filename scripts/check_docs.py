@@ -70,7 +70,7 @@ POSIX_USER_RE = re.compile(
     r"(?<![A-Za-z0-9_])/(?:Users|home)/([^\\/\s`\"'<>]+)",
 )
 EXTRA_PERSONAL_ROOT_RE = re.compile(
-    r"(?:[A-Za-z]:\\+WORKBUDDY|D:\\+神の文档|D:\\+项目\\+RAG|D:\\+Document|D:\\+APP_DATA)",
+    r"(?:[A-Za-z]:[\\/]+WORKBUDDY|D:[\\/]+神の文档|D:[\\/]+项目[\\/]+RAG|D:[\\/]+Document|D:[\\/]+APP_DATA)",
     re.IGNORECASE,
 )
 SAFE_USER_PLACEHOLDERS = {
