@@ -64,7 +64,16 @@ git status --short --branch -uall
 - **仓库即记忆**：重要进度、决策、验证结论与下一步必须写入仓库并**提交推送至任务分支**（`docs/tasks/` 或获授权的 `PROJECT_HANDOFF.md`），确保更换 AI 或电脑后无需依赖原始聊天记录或未提交文件即可续接。
 - **可复制模板**：见 [docs/agents/WORKFLOW_TEMPLATES.md](docs/agents/WORKFLOW_TEMPLATES.md)。
 
-## 7. 专题文档导航
+## 7. 仓库级 Skills 与专题文档导航
+
+> 支持自动发现 `.agents/skills/` 的工具（如 Antigravity、Codex）可直接按场景触发；不支持自动发现的工具按下列相对路径手动读取 `SKILL.md`。
+
+| Skill | 适用场景 | 入口 |
+|---|---|---|
+| `zhixue-test` | 按变更范围选择最小充分检查、数据隔离与输出模板 | [.agents/skills/zhixue-test/SKILL.md](.agents/skills/zhixue-test/SKILL.md) |
+| `zhixue-e2e` | 真实浏览器验收、页面走查与 6 项环境预检 | [.agents/skills/zhixue-e2e/SKILL.md](.agents/skills/zhixue-e2e/SKILL.md) |
+| `zhixue-review` | 对准交付 SHA 的越权/答案泄露/成绩隔离/迁移审查 | [.agents/skills/zhixue-review/SKILL.md](.agents/skills/zhixue-review/SKILL.md) |
+| `zhixue-handoff` | 领取、中途交接、恢复、暂存提交推送与集成收口 | [.agents/skills/zhixue-handoff/SKILL.md](.agents/skills/zhixue-handoff/SKILL.md) |
 
 | 主题 | 文档入口 |
 |---|---|

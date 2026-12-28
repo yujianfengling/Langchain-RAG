@@ -39,6 +39,7 @@
 | [tasks/README.md](tasks/README.md) | 任务分配、双向交接与各文档权威边界 |
 | [tasks/TASK_TEMPLATE.md](tasks/TASK_TEMPLATE.md) | 独立任务记录模板 |
 | [../.github/PULL_REQUEST_TEMPLATE.md](../.github/PULL_REQUEST_TEMPLATE.md) | Pull Request 描述与自检模板 |
+| [../.agents/skills/zhixue-test/SKILL.md](../.agents/skills/zhixue-test/SKILL.md) 等 4 项 | 仓库级共用 Skills（`zhixue-test` / `zhixue-e2e` / `zhixue-review` / `zhixue-handoff`） |
 | [../CLAUDE.md](../CLAUDE.md) · [../.cursor/rules/project.mdc](../.cursor/rules/project.mdc) | 轻量工具适配入口（均指向 `AGENTS.md`） |
 
 ---
