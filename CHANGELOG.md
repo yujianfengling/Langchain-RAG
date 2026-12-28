@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [phase35-governance-20261228] - 2026-12-28
+
+### 第 3.5 阶段正式签收（工程治理、多 AI 适配与团队协作体系建设）
+
+- 重构精简通用协作入口 `AGENTS.md`（去工具/模型硬绑定），原 §0–§13 有效技术约定与第 13 节融合契约完整迁入 `docs/development/TECHNICAL_CONVENTIONS.md`。
+- 建立统一文档导航 `docs/README.md`、长期路线图 `docs/ROADMAP.md`、便携证据索引 `docs/acceptance/EVIDENCE_INDEX.md` 与历史归档提示横幅，更新 `README.md`。
+- 新增跨工具轻量入口（`CLAUDE.md`、`.cursor/rules/project.mdc`）、`docs/agents/MULTI_AI_ADAPTERS.md` 及 6 类可复制指令模板 `docs/agents/WORKFLOW_TEMPLATES.md`。
+- 新增真人组员协作指南 `CONTRIBUTING.md`、任务模板 `docs/tasks/`、PR 模板 `.github/PULL_REQUEST_TEMPLATE.md`，统一 `git add` → 暂存检查 → 提交/推送/核验、本地跟踪分支交接、负责人与状态维护流程。
+- 新增 `scripts/check_docs.py`（自动发现有效协作目录、通用个人路径检测、拦截本地 `file://` 与越界引用）、`tests/test_check_docs.py` 与可移植 PPTX 合成脚本 `scripts/e2e/make_rgb_pptx.py`，移除 `e2e-rework-002c-teacher-ui.cjs` 与 `_e2e_run_path.cjs` 的硬编码本机路径。
+- 完成本地隔离多克隆交接演练与陌生组员盲测返工；**终审 A-，用户已正式签收**，标签：`phase35-governance-20261228`。下一阶段：**第四阶段规划准备，尚未正式启动**。
+- [当前项目交接](docs/integration/PROJECT_HANDOFF.md) · [证据索引](docs/acceptance/EVIDENCE_INDEX.md)
+
 ## [phase23-acceptance-20261228] - 2026-12-28
 
 ### 第二、三阶段正式签收

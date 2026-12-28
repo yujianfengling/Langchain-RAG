@@ -14,8 +14,8 @@
 | 第一阶段 | 个人学情档案与知识图谱融合 | **已正式签收** | `phase1-profile-graph-20261226`（`bb7797e`） |
 | 第二阶段 | 错因诊断、阶梯引导、同考点巩固 | **已正式签收** | `phase23-acceptance-20261228`（`f31b694`） |
 | 第三阶段 | 课件原页、分层补弱、教师讲评闭环 | **已正式签收** | `phase23-acceptance-20261228`（`f31b694`） |
-| **第 3.5 阶段** | **工程治理、多 AI 适配与团队协作体系建设** | **当前阶段** | `chore/phase35-engineering-governance` |
-| 第四阶段 | 全站使用流程与稳定性打磨 | 未启动（待 3.5 签收） | — |
+| **第 3.5 阶段** | **工程治理、多 AI 适配与团队协作体系建设** | **用户已正式签收** | `phase35-governance-20261228` |
+| 第四阶段 | 全站使用流程与稳定性打磨 | **第四阶段规划准备，尚未正式启动** | — |
 | 第五阶段 | 教学干预效果追踪体系 | 规划中 | — |
 | 第六阶段 | 个性化 AI 学习教练 | 规划中 | — |
 | 第七阶段 | 真实教学试点、效果评估与大学生创新项目成果准备 | 规划中 | — |
@@ -38,23 +38,23 @@
 
 ---
 
-## 当前阶段
+## 已签收阶段（第 3.5 阶段）
 
-### 第 3.5 阶段：工程治理、多 AI 适配与团队协作体系建设（当前）
+### 第 3.5 阶段：工程治理、多 AI 适配与团队协作体系建设（用户已正式签收）
 - **目标**：让项目脱离对个人聊天记录、个人绝对路径、特定 AI 软件或模型的依赖，支撑多名真人组员与多 AI 工具长期协作。
 - **交付物**：
   - 更新后的 `README.md`、`CHANGELOG.md`、`docs/README.md`、`docs/ROADMAP.md`
   - 精简通用的 `AGENTS.md` + `docs/development/TECHNICAL_CONVENTIONS.md` + `docs/agents/MULTI_AI_ADAPTERS.md` + 轻量工具入口（`CLAUDE.md`、`.cursor/rules/project.mdc`）
   - 组员协作规范 `CONTRIBUTING.md`、任务模板 `docs/tasks/`、PR 模板 `.github/PULL_REQUEST_TEMPLATE.md`、可复制指令模板 `docs/agents/WORKFLOW_TEMPLATES.md`
-  - 自动化文档检查脚本 `scripts/check_docs.py` 与便携证据索引 `docs/acceptance/EVIDENCE_INDEX.md`
-  - 隔离环境团队交接演练报告
-- **准出标准**：第 3.5 阶段验收标准全通过并获总指挥复核、用户签收后，方可启动第四阶段。
+  - 自动化文档检查脚本 `scripts/check_docs.py` + `tests/test_check_docs.py` + 可移植样本生成器 `scripts/e2e/make_rgb_pptx.py` + 便携证据索引 `docs/acceptance/EVIDENCE_INDEX.md`
+  - 本地隔离多克隆交接演练通过（见 `docs/acceptance/EVIDENCE_INDEX.md` §4）
+- **签收状态**：终审 `A-`，**用户已正式签收**（标签 `phase35-governance-20261228`）。
 
 ---
 
 ## 后续规划（未启动）
 
-### 第四阶段：全站使用流程与稳定性打磨
+### 第四阶段：全站使用流程与稳定性打磨（第四阶段规划准备，尚未正式启动）
 - **依赖**：第 3.5 阶段完成并签收；团队分支与 PR 流程生效。
 - **候选核心体验打磨（启动前由负责人确认优先级）**：
   - 打通「任务与复习」↔「待清错题 / 学习成果」跳转闭环。

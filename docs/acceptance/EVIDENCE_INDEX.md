@@ -10,9 +10,10 @@
 
 | 阶段 | Git 标签 / 提交 | 验收结论 | 仓库内权威报告 |
 |---|---|---|---|
-| 第一阶段：个人学情档案与知识图谱融合 | `phase1-profile-graph-20261226`（`bb7797e`） | 用户已正式签收 | [../integration/13_PHASE1_ACCEPTANCE.md](../integration/13_PHASE1_ACCEPTANCE.md) |
-| 第二阶段：错因诊断、阶梯引导、同考点巩固 | `phase23-acceptance-20261228`（`f31b694`） | 用户已正式签收（B 级有条件通过） | [../integration/14_PHASE2_CLINIC_SCAFFOLD.md](../integration/14_PHASE2_CLINIC_SCAFFOLD.md) · [../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md](../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) |
-| 第三阶段：课件原页、分层补弱、教师讲评闭环 | `phase23-acceptance-20261228`（`f31b694`） | 用户已正式签收（B 级有条件通过） | [../integration/15_PHASE3_FULL_CLOSURE.md](../integration/15_PHASE3_FULL_CLOSURE.md) · [../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md](../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) |
+| 第一阶段：个人学情档案与知识图谱融合 | `phase1-profile-graph-20261226`（`bb7797e`） | **用户已正式签收** | [../integration/13_PHASE1_ACCEPTANCE.md](../integration/13_PHASE1_ACCEPTANCE.md) |
+| 第二阶段：错因诊断、阶梯引导、同考点巩固 | `phase23-acceptance-20261228`（`f31b694`） | **用户已正式签收**（B 级有条件通过） | [../integration/14_PHASE2_CLINIC_SCAFFOLD.md](../integration/14_PHASE2_CLINIC_SCAFFOLD.md) · [../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md](../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) |
+| 第三阶段：课件原页、分层补弱、教师讲评闭环 | `phase23-acceptance-20261228`（`f31b694`） | **用户已正式签收**（B 级有条件通过） | [../integration/15_PHASE3_FULL_CLOSURE.md](../integration/15_PHASE3_FULL_CLOSURE.md) · [../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md](../integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) |
+| 第 3.5 阶段：工程治理、多 AI 适配与团队协作体系建设 | `phase35-governance-20261228`（合入 `master`） | **用户已正式签收**（终审 A-） | [../ROADMAP.md](../ROADMAP.md) · [../integration/PROJECT_HANDOFF.md](../integration/PROJECT_HANDOFF.md) |
 
 ---
 
@@ -56,30 +57,29 @@ python -m pytest \
 python -m pytest tests -n 4
 ```
 
-### 3.2 需要额外环境准备的验证（不承诺“拉下来裸机即跑”）
+### 3.2 需要额外环境准备的验证（与实际脚本代码一致，不承诺“拉下来裸机即跑”）
 
-| 验证类别 | 额外依赖与前提 | 代表脚本与关键环境变量 |
+| 脚本 / 验证类别 | 浏览器通道要求 | 必需环境变量 / 身份与额外依赖 |
 |---|---|---|
-| 前端静态检查与构建 | Node.js 18+ 且已在 `frontend/` 执行 `npm ci` | `cd frontend && npm run lint && npm run build` |
-| 教师端路由/搜索/PPTX 页面索引 E2E | ① 已构建 `frontend/dist`；② 安装 Playwright（`frontend` devDependencies）与 Microsoft Edge（或设 `E2E_BROWSER_CHANNEL=chromium`）；③ **LibreOffice**（真 PPTX 转 PDF）；④ 隔离 `EDU_DATA_DIR` 启动后端，并设 `TEACHER_USERS` 包含测试教师账号 | `scripts/e2e/e2e-rework-002c-teacher-ui.cjs`（`E2E_BASE_URL`、`E2E_TEACHER_USER`、`E2E_SHOT_DIR`；未设 `E2E_PPTX_PATH` 时自动调用 `scripts/e2e/make_rgb_pptx.py` 在临时目录生成 3 页红/绿/蓝样本） |
-| `002-A` / `002-B` 靶向 E2E | 同上（Playwright + Edge/Chromium + 隔离后端 + `TEACHER_USERS`） | `scripts/e2e/e2e-rework-002a-targeted.cjs`、`scripts/e2e/e2e-rework-002b-full.cjs`（均需 `E2E_BASE_URL`，具体账号参数见脚本顶部注释） |
-| 掌握度一致性六场景 E2E | 同上，且需 **Node >= 22.16**（使用内置 `node:sqlite`）与 seeded run | `scripts/e2e/e2e-mastery-review-consistency.cjs`（`E2E_BASE_URL`、`E2E_BROWSER_CHANNEL`、`E2E_EXPECTED_SEED`） |
-| 真实模型 / 联网 / 语音评测 | 真实 `DEEPSEEK_API_KEY`（或 `DASHSCOPE_API_KEY` / `TAVILY_API_KEY`）及可选本地语音服务 | `tests/eval/run_eval.py`（必须指向隔离 `EDU_DATA_DIR`，详见 [../TEACHING_EVAL.md](../TEACHING_EVAL.md)） |
-| 真实 RAR / 7z / 随包 Embedding 测试 | 外部样本文件或本地模型目录 | 缺失时 pytest 自动显式 `SKIP`，不视为失败 |
+| 前端静态检查与构建 | 无需浏览器 | Node.js 18+，且已在 `frontend/` 执行 `npm ci`：`cd frontend && npm run lint && npm run build` |
+| `scripts/e2e/e2e-rework-002a-targeted.cjs` | **固定 `channel: 'msedge'`**（不支持 Chromium 回退） | 已构建 `frontend/dist`、Playwright、隔离后端（默认 `http://127.0.0.1:8014`）；**必须提供** `E2E_TEACHER_USER` 与 `E2E_TEACHER_TOKEN`（可选 `E2E_BASE_URL`、`E2E_SHOT_DIR`） |
+| `scripts/e2e/e2e-rework-002b-full.cjs` | **固定 `channel: 'msedge'`**（不支持 Chromium 回退） | 已构建 `frontend/dist`、Playwright、隔离后端（默认 `http://127.0.0.1:8014`）；**必须提供** `E2E_TEACHER_TOKEN`（可选 `E2E_TEACHER_USER`、`E2E_MANIFEST_PATH`、`E2E_PDF_PATH`、`E2E_PYTHON` 默认 `venv/Scripts/python.exe`、`E2E_BASE_URL`、`E2E_SHOT_DIR`） |
+| `scripts/e2e/e2e-rework-002c-teacher-ui.cjs` | **支持 `E2E_BROWSER_CHANNEL`**（默认 `msedge`，设为 `chromium`/`none` 用 Playwright 自带 Chromium） | 已构建 `frontend/dist`、Playwright、**LibreOffice**（真 PPTX 转 PDF）、隔离后端（默认 `http://127.0.0.1:8151`）且 `TEACHER_USERS` 包含 `E2E_TEACHER_USER`（默认 `e2e_teacher_002c`，脚本自动注册登录，无需预先传 token）；未设 `E2E_PPTX_PATH` 时自动调用 `scripts/e2e/make_rgb_pptx.py` 在临时目录生成 3 页红/绿/蓝样本 |
+| `scripts/e2e/e2e-mastery-review-consistency.cjs` | **支持 `E2E_BROWSER_CHANNEL`**（默认 `msedge`） | 需 **Node >= 22.16**（内置 `node:sqlite`）、Playwright 与 seeded run（`E2E_BASE_URL`、`E2E_EXPECTED_SEED`） |
+| `tests/eval/run_eval.py`（真实模型/联网/语音评测） | 无需浏览器 | 真实 `DEEPSEEK_API_KEY`（或可选 `DASHSCOPE_API_KEY` / `TAVILY_API_KEY`）、本地语音服务及隔离 `EDU_DATA_DIR`（见 [../TEACHING_EVAL.md](../TEACHING_EVAL.md)） |
+| 真实 RAR / 7z / 随包 Embedding 测试 | 无需浏览器 | 外部样本文件或本地模型目录；缺失时 pytest 自动显式 `SKIP`，不视为失败 |
 
 ---
 
 ## 4. 第 3.5 阶段隔离团队交接演练记录
 
-- **演练方式**：在仓库外临时目录构建本地 bare Git 仓库（基于治理分支快照，**绝不推送真实 GitHub `origin`，绝不操作正式 `data/`**），模拟完整三克隆两段式交接：
-  1. `member_a` 从本地 bare 远端克隆，创建任务分支，完成部分改动与任务记录（只记录起始基线 SHA），`git add` → `git diff --cached --check` → `commit` → `push` 至本地 bare 远端后模拟离开；
-  2. `member_b` 使用**全新独立克隆**（零未提交状态、无聊天记录），`git fetch origin` 检出 `member_a` 的远端任务分支，确认代码、进度、验证记录与剩余待办，补完剩余工作并提交推送；
-  3. `integrator` 拉取远端并**显式检出待验分支**（核对 `HEAD` 等于交付 SHA），运行 `scripts/check_docs.py` 验证通过后 `--no-ff` 合并、更新模拟 `PROJECT_HANDOFF.md` 并推送回本地 bare 远端；
-  4. `member_c` 使用**第三个全新克隆**拉取最新主线，验证能同时看到最终任务成果与更新后的全局交接。
-- **验证结论（2026-12-28 实测通过，快照基线 `811323c`）**：
+- **演练方式**：在仓库外临时目录构建本地 bare Git 仓库（**绝不推送真实 GitHub `origin`，绝不操作正式 `data/`**），模拟完整三克隆两段式交接。
+- **第 1 次验证（基于快照 `811323c`）**：
   - `setup` 创建并分配任务 `T-101`（`a94e3a8`）；
   - `member_a` 建分支完成第 1 步并推送交接（`d943574`）；
   - `member_b` 全新克隆准确恢复（`HEAD == d943574`、`STEP1_BY_MEMBER_A` 与待办可见），完成第 2 步并推送（`3a82b89`）；
-  - `integrator` 拉取并显式检出 `verify/T-101`（`HEAD == 3a82b89`），`scripts/check_docs.py` 自动发现新增任务文档（**29/29 通过**），`--no-ff` 合并并更新模拟全局交接后推送（`2ff88ae`）；
-  - `member_c` 第三个全新克隆拉取 `2ff88ae`，确认两步成果与全局交接更新均可见，`check_docs.py` **29/29 通过**；真实 GitHub `origin` 零推送。
-- **演练边界**：仅覆盖本地 Git 协议、文档与流程闭环；未在真实 GitHub PR UI、分支保护规则或第二台物理电脑上实测。
+  - `integrator` 拉取并检出验证分支（`HEAD == 3a82b89`），`scripts/check_docs.py` 自动发现新增任务文档（**29/29 通过**），`--no-ff` 合并并更新模拟全局交接后推送（`2ff88ae`）；
+  - `member_c` 第三个全新克隆拉取 `2ff88ae`，确认两步成果与全局交接更新均可见，`check_docs.py` **29/29 通过**。
+- **第 2 次补验（归档前验证本地跟踪分支、交接负责人更新、完成状态、任务索引与全局交接一致性）**：
+  - 按最新模板验证 `git switch -c <分支> --track origin/<分支>` 非 detached HEAD 续提交、新接手人更新 `负责人` 与 `状态`（`进行中`）、集成后 `git worktree add --detach`（不用 `checkout -B`）验证、`已完成` + 任务索引 + 全局交接同步更新。
+- **演练边界**：仅覆盖本地 Git 协议、文档与流程闭环；未在真实 GitHub PR UI、分支保护规则或第二台物理电脑上实测；`Claude Code` / `Cursor` / 去绑定 `DSH` 未在本机实测。

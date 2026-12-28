@@ -71,8 +71,8 @@
 
 ## 8. 后续接手建议（中途交接必填）
 
-- 交接前已确认：改动代码与本任务记录均已 `git add` → `git diff --cached --check` → `git commit` → `git push` 至远端任务分支（`git ls-remote origin` 可见）
-- 接手人获取方式：`git fetch origin` 后检出 `origin/<任务分支>`，对照上方最新进展继续推进（具体交接提交 SHA 见 PR 或交接消息）
+- 交接前已确认：先更新本文件（状态标为 `进行中（待接手）`），再与改动代码一并 `git add` → `git diff --cached --stat` → `git diff --cached --check` → `git commit` → `git push` 至远端任务分支（`git ls-remote origin` 可见）
+- 接手人获取方式：`git fetch origin` 后创建或切换到**本地跟踪分支**（`git switch -c <任务分支> --track origin/<任务分支>`，避免停留在 detached HEAD），核对 `HEAD` 与交接消息中的 SHA 一致后，**第一时间把负责人更新为自己、状态改回 `进行中`**并更新剩余待办
 - 接手人下一步可直接执行的动作：
   1. 〈具体步骤 1〉
   2. 〈具体步骤 2〉

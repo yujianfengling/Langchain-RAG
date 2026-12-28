@@ -2,9 +2,10 @@
 
 面向高校课程场景的**多模态 RAG 智能教学平台**，打通「资料导入与原页定位 → 知识图谱与个人学情 → 错因诊断与阶梯引导 → 教师备课、分层补弱与讲评闭环」。
 
-- **第一阶段（个人学情档案与知识图谱融合）**：已正式签收（`phase1-profile-graph-20261226`）
-- **第二、三阶段（错因诊断/巩固 + 课件原页/分层补弱/讲评闭环）**：已正式签收（`phase23-acceptance-20261228`）
-- **当前阶段**：第 3.5 阶段「工程治理、多 AI 适配与团队协作体系建设」（见 [PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md)）
+- **第一阶段（个人学情档案与知识图谱融合）**：**用户已正式签收**（`phase1-profile-graph-20261226`）
+- **第二、三阶段（错因诊断/巩固 + 课件原页/分层补弱/讲评闭环）**：**用户已正式签收**（`phase23-acceptance-20261228`）
+- **第 3.5 阶段（工程治理、多 AI 适配与团队协作体系建设）**：**用户已正式签收**（`phase35-governance-20261228`）
+- **下一阶段**：**第四阶段规划准备，尚未正式启动**（见 [PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md)）
 
 ## 文档快速入口
 
@@ -28,20 +29,27 @@
 
 > 完整单机部署、离线模型、教师身份开通与语音说明请看 [docs/DEPLOY.md](docs/DEPLOY.md)。
 
-1. **配置环境变量**（**仅本地无密钥开发/Mock 自动化测试可跳过**；完整 AI 问答/出题/视觉功能需配置本地未跟踪的 `.env`）：
-   ```bash
-   cp config/env.example .env
-   # 在 .env 中填入你的模型密钥（如 DEEPSEEK_API_KEY）与初始教师/管理员账号（TEACHER_USERS / ADMIN_USERS）
-   ```
-   > 安全提示：历史提交曾包含旧密钥，对外部署前请按 [docs/CREDENTIALS.md](docs/CREDENTIALS.md) 完成轮换。
-
-2. **安装后端依赖并运行只读自检**（统一使用 `venv` 目录，与 `install.ps1` / `start_production.ps1` 一致）：
+1. **安装后端依赖**（统一使用 `venv` 目录，与 `install.ps1` / `start_production.ps1` 一致）：
    ```bash
    python -m venv venv
    # Windows: venv\Scripts\activate  |  Linux/macOS: source venv/bin/activate
    python -m pip install -r requirements.txt
-   python tests/check_first_run.py
    ```
+
+2. **按用途选择验证或运行路径**：
+   - **无密钥本地开发与基础验证**（无需 API Key，不污染正式 `data/`）：
+     ```bash
+     python -m ruff check .
+     python -m pytest tests/test_page_index.py -q
+     python scripts/check_docs.py
+     ```
+   - **完整功能运行 / 部署前自检**：
+     ```bash
+     cp config/env.example .env
+     # 在 .env 中填入 DEEPSEEK_API_KEY 及初始 TEACHER_USERS / ADMIN_USERS
+     python tests/check_first_run.py
+     ```
+     > 说明：`check_first_run.py` 会检查默认模型密钥（无密钥退出码 1），并在目标数据目录（`EDU_DATA_DIR` 或 `data/`）写入并立即删除 `.write_probe` 探测可写性（不建业务表）。历史提交曾包含旧密钥，对外部署前请按 [docs/CREDENTIALS.md](docs/CREDENTIALS.md) 完成轮换。
 
 3. **启动后端**（端口 `8000`；开发调试建议设置仓库外隔离 `EDU_DATA_DIR`）：
    ```bash
@@ -53,12 +61,6 @@
    cd frontend
    npm ci
    npm run dev
-   ```
-
-5. **安全运行测试**（强制数据隔离，禁止用 `unittest discover`）：
-   ```bash
-   python -m ruff check .
-   python -m pytest tests/test_page_index.py
    ```
 
 ## 仓库目录概览

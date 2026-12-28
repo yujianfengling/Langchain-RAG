@@ -34,10 +34,9 @@
      # Linux/macOS: cp config/env.example .env
      ```
      至少填写 `DEEPSEEK_API_KEY`（及调试教师端所需的 `TEACHER_USERS` / `ADMIN_USERS`）；可选 `DASHSCOPE_API_KEY`（视觉/云端 Embedding）、`TAVILY_API_KEY`（联网补题）。历史密钥风险与轮换见 [docs/CREDENTIALS.md](docs/CREDENTIALS.md)。
-5. **只读自检**
-   ```bash
-   python tests/check_first_run.py
-   ```
+5. **只读 / 部署前自检（适用范围说明）**
+   - `python tests/check_first_run.py` 面向**完整功能运行/部署**准备：会检查默认文本模型 API 密钥（**无密钥时返回退出码 1**），并向目标数据目录（`EDU_DATA_DIR` 或默认 `data/`）写入并立即删除一个 `.write_probe` 文件以探测可写性（不会建表或写业务数据，建库测试在系统临时目录完成）。
+   - **无密钥本地开发验证**无需运行 `check_first_run.py`，直接执行第 7 步的基础检查即可。
 6. **安装前端依赖（Node.js 18+）与启动服务**
    ```bash
    cd frontend
@@ -151,17 +150,17 @@ git ls-remote origin refs/heads/feature/T-001-example
    git log --oneline master..origin/<任务分支>
    git diff --stat master...origin/<任务分支>
    ```
-2. 切换到**待验任务分支或隔离集成候选分支**（不要停留在 `master` 直接跑测试）：
+2. 切换到**待验任务分支或隔离工作树**（不要停留在 `master` 直接跑测试，也避免用 `checkout -B` 覆盖既有验证分支）：
    ```bash
-   # 方式 A：使用独立工作树（推荐，不打断当前工作区）
-   git worktree add ../review-<任务编号> origin/<任务分支>
-   # 方式 B：在干净工作区检出临时验证分支
-   git checkout -B verify/<任务编号> origin/<任务分支>
+   # 方式 A：使用独立工作树（推荐，不打断当前工作区；仅只读验证可用 --detach）
+   git worktree add ../review-<任务编号> --detach origin/<任务分支>
+   # 方式 B：创建新的本地跟踪分支（若分支名已存在，先确认用途或换用新名称）
+   git switch -c verify/<任务编号>-<日期或序号> --track origin/<任务分支>
    ```
    确认 `git rev-parse HEAD` 与远端交付版本完全一致。
 3. 阅读任务文档或 PR 描述，核对是否越界修改公共模块、是否混入密钥 / `.env` / `*.db` / 个人路径 / 削弱断言。
 4. 在隔离数据目录复跑受影响的 `ruff`、`pytest`、`check_docs.py` 及必要的前端 lint/build；阶段汇合时统一跑一次全仓 `python -m pytest tests -n 4`。
-5. 审查通过后合入 `master`（建议 `--no-ff` 或 PR 合并），同步更新 `docs/integration/PROJECT_HANDOFF.md` 与 `docs/tasks/README.md` 索引，并清理临时验证工作树。
+5. 审查通过后合入 `master`（建议 `--no-ff` 或 PR 合并），将任务记录中的状态更新为 **`已完成`**，同步更新 `docs/tasks/README.md` 索引与 `docs/integration/PROJECT_HANDOFF.md`，并清理临时验证工作树。
 
 ---
 
@@ -187,7 +186,15 @@ git ls-remote origin refs/heads/feature/T-001-example
    git push -u origin <任务分支>
    ```
 4. 核验远端引用（`git ls-remote origin refs/heads/<任务分支>`），将**分支名与本次最终交接提交 SHA**（`git rev-parse --short HEAD` 输出）通过 PR 评论或协作消息告知接手人。
-5. **接手人**只需 `git fetch origin` → 检出 `origin/<任务分支>` → 核对最新 commit SHA 与 `docs/tasks/<任务编号>-<简述>.md` → 按 [docs/agents/WORKFLOW_TEMPLATES.md](docs/agents/WORKFLOW_TEMPLATES.md) 继续开发即可。
+5. **接手人**必须先切换到**本地跟踪分支**继续开发（避免停留在 detached HEAD）：
+   ```bash
+   git fetch origin
+   # 本地尚无该任务分支时：
+   git switch -c <任务分支> --track origin/<任务分支>
+   # 本地已有该任务分支时：
+   git switch <任务分支> && git pull --ff-only origin <任务分支>
+   ```
+   核对 `git rev-parse HEAD` 与交接 SHA 一致后，阅读 `docs/tasks/<任务编号>-<简述>.md`，**第一时间将任务记录中的负责人更新为自己、状态改回 `进行中` 并认领剩余待办**，随后按 [docs/agents/WORKFLOW_TEMPLATES.md](docs/agents/WORKFLOW_TEMPLATES.md) 继续开发。
 
 ---
 
