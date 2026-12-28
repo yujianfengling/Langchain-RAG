@@ -3,7 +3,7 @@
  * P0-2：E2E run 路径边界（共享给 e2e-profile-graph / resilience / measure）。
  *
  * 规则：
- *   - 必须提供 E2E_RUN_DIR，且它是专用根（默认 E:\\WORKBUDDY\\Game\\git_text_e2e_rework_runs）下
+ *   - 必须提供 E2E_RUN_DIR，且它是专用根（默认仓库同级的 git_text_e2e_rework_runs）下
  *     形如 run-<YYYYMMDD-HHMMSS>-<6hex> 的真实目录，带本工具 owned-run marker，父级有 run-root marker；
  *   - E2E_SEED_MANIFEST / E2E_SHOT_DIR / E2E_REPORT_PATH 若提供，必须位于同一 E2E_RUN_DIR 内；默认派生：
  *       manifest = <run>/manifest/e2e_seed_manifest.json
@@ -20,7 +20,7 @@ const TOOL_ID = 'profile-graph-e2e';
 const ROOT_MARKER = '.e2e-run-root.json';
 const RUN_MARKER = '.e2e-owned-run.json';
 const RUN_NAME_RE = /^run-\d{8}-\d{6}-[0-9a-f]{6}$/;
-const RUN_ROOT_DEFAULT = 'E:\\WORKBUDDY\\Game\\git_text_e2e_rework_runs';
+const RUN_ROOT_DEFAULT = path.resolve(__dirname, '..', '..', '..', 'git_text_e2e_rework_runs');
 
 function _fail(msg) {
   throw new Error('[E2E path guard] ' + msg);

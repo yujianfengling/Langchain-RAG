@@ -189,12 +189,19 @@ git status --short                           # 确认无密钥、数据库、临
 ## 13. 教师端 × 学生端融合与阶段二、三关键契约
 
 - **单一口径**：班级/作业/排名/两班共同题对比/四分区学生档案统一在 `services/class_analytics.py`，严格沿用 `source_task_id` 归属（`learning_tasks.assignment_id`）。
-- **五状态与诚实口径**：`valid_score`/`valid_zero`/`pending_grade`/`unanswered`/`not_in_scope` 严格区分；待评分/未作答/本次未测绝不按 0 分处理。
-- **正式成绩与练习分离**：现场补测写 `teaching.db: live_pretest_records`，绝不写回 `quiz_attempts`。
+- **数据库结构加法扩展与幂等升级**：
+  - `quiz_questions` 加法扩展 `full_score` / `scoring_points_json` / `reference_steps_json` / `textbook_source_json` / `hints_json`；
+  - `quiz_attempts` 加法扩展 `score` / `full_score` / `scoring_detail_json` / `student_steps_json` / `result_status`；
+  - 新增 `attempt_scoring_points`、`review_plans`、`live_pretest_records`；
+  - 旧库经 `ensure_columns` / `_ensure_assignment_columns`（及 `learning_tasks` 归档列与局部唯一索引迁移、`plan_constraints` `manual_teacher_deadline` / `teacher_deadline_origin` 迁移）幂等升级，不删改旧列语义。
+- **五状态与诚实口径**：`valid_score` / `valid_zero` / `pending_grade` / `unanswered` / `not_in_scope` 严格区分；待评分/未作答/本次未测绝不按 0 分处理；**合并得分率 = 得分和 ÷ 满分和**。
+- **正式成绩与练习分离**：现场补测记录写 `teaching.db: live_pretest_records`，绝不写回 `quiz_attempts`，也不依赖浏览器 `localStorage`。
+- **教师讲评方案与补弱物化闭环**：`services/review_plan_service.py` 生成并落库三段论方案，发布为补弱作业后置 `assignments.source_review_plan_id` 与 `purpose='remedial'`，经 `assignment_service.publish` 物化至学生 `learning_tasks`。
 - **定向作业权限单一权威**：统一经 `services/assignment_scope.py`（纯函数零 DB 副作用）。DB 读取 `parse_target_scope_raw` 仅合法 SQL `NULL` 返回整班，其余损坏/空/非数组/混入非法成员一律 fail-closed（`([], True)`）；API 写入 `validate_target_student_ids_input` 对异常输入直接抛 `ValueError`（400/422）。
-- **教师任务逻辑归档**：禁止对可能被 `learning_loop.db` 引用的教师任务执行物理 `DELETE`；使用 `archived_at` / `archive_reason` 归档，局部唯一索引限定 `archived_at IS NULL`，历史成绩查询传 `include_archived=True`。
-- **答案与私有资料隔离**：`quiz_service.to_public(..., check_visibility=True)` 绝不下发标准答案/解析/参考步骤，且按 `course_materials` 可见性剥离 `teacher_only` 来源元数据；组卷导出 Word 答案（`POST /api/quiz/paper/export`）仅限课程教师、管理员或个人学科创建者。
+- **教师任务逻辑归档**：禁止对可能被 `learning_loop.db` 引用的教师任务执行物理 `DELETE`；使用 `archived_at` / `archive_reason` 归档，局部唯一索引限定 `WHERE source='teacher_assignment' AND assignment_id IS NOT NULL AND archived_at IS NULL`，历史成绩查询传 `include_archived=True`。
+- **答案与私有资料隔离**：`quiz_service.to_public(..., check_visibility=True)` 绝不下发 `reference_answer` / `explanation` / `correct_option_id` / `reference_steps`（仅返回 `has_reference_steps`、`scoring_point_labels`、`hints`、`full_score`），且按 `course_materials` 可见性剥离 `teacher_only` 来源元数据；组卷导出 Word 答案（`POST /api/quiz/paper/export`）仅限课程教师、管理员或个人学科创建者。
 - **PPTX 完整性校验**：`services/page_index.py` 在转换 `.pptx` 前校验 OOXML ZIP 结构（`[Content_Types].xml` + `ppt/presentation.xml`），防止损坏/伪造文件误转为虚假成功页。
-- **结构化题库管理**：`services/question_bank_service.py` 校验评分点合计 == `full_score`；有作答或被已发布作业引用时锁定判分字段（409），被作业引用禁删（409），仅作答记录走软删除（`deleted_at`）。
-- **受限算法与样式隔离**：`frontend/src/components/Teacher/fusion/expr.ts` 仅支持线性整式，超范围诚实返回 `manual`；教师融合样式以 `.tf-` 前缀作用域隔离于 `teacherFusion.css`。
+- **结构化题库管理**：统一在 `services/question_bank_service.py`，评分点校验（`id` 唯一非空、`label` 非空、`full_score > 0`、合计 == `full_score`）；有作答或被已发布作业引用时锁定判分字段（409），被任意作业引用禁删（409），仅作答记录走软删除（`deleted_at`），未用则物理删除。
+- **受限算法与样式隔离**：`frontend/src/components/Teacher/fusion/expr.ts` 仅支持线性整式，超范围诚实返回 `manual`（待人工核对）；教师融合样式以 `.tf-` 前缀作用域隔离于 `teacherFusion.css`，不影响学生端。
+- **已清理死代码与保留接口**：`ChatBox/`、`CoursePrepPanel.tsx`、`CollapsiblePanel/`、`UserProfileDashboard/`、`POST /api/models/switch`、`DashboardPanel.tsx`、`highlight.js`（含 `.hljs`）均已清理；`/api/education/*` 与 `/api/learning/*` 因有测试/脚本依赖而保留。
 - **迁移风险提示（`N-05`）**：`plan_constraints` 升级旧库时，若历史人工 `teacher_deadline` 恰好等于历史已关闭作业 `due_date`，旧表无来源列会导致被分类为 `assignment_sync` 并在关闭后释放。存量库升级前必须先备份并人工核查同日记录。

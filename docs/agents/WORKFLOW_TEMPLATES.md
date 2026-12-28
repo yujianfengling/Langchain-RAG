@@ -12,7 +12,7 @@
 然后执行只读 Git 检查（git rev-parse --show-toplevel、git rev-parse --short HEAD、git status --short --branch）。
 不要修改任何代码或文件。请用简短清单告诉我：
 1) 当前项目阶段与最近已签收标签；
-2) 本地启动前后端与安全运行 pytest 的步骤；
+2) 本地无密钥开发测试 vs 完整功能运行的启动步骤；
 3) 当前需要注意的未解决风险与安全红线；
 4) docs/tasks/ 下我可以从哪里找任务并按什么流程交付。
 ```
@@ -22,14 +22,14 @@
 ## 2. 组员领取任务并开发
 
 ```text
-请先阅读 AGENTS.md、CONTRIBUTING.md 以及任务文档 docs/tasks/〈T-XXX-任务名〉.md。
-核实当前 Git 分支和未提交改动，确认工作区干净或先保护已有改动。
-按规范从最新 master 创建分支 〈feature|fix|chore〉/〈T-XXX-任务名〉。
-本轮只处理该任务文档规定的范围与验收标准，不改动其他人的任务文件，不并发修改 docs/integration/PROJECT_HANDOFF.md。
-完成后请：
-1) 运行 ruff、相关 pytest（隔离数据目录）及必要的 lint/build/文档检查；
-2) 更新 docs/tasks/〈T-XXX-任务名〉.md 记录修改内容、验证结果与遗留风险；
-3) 检查 git diff --check 并确保不含密钥、.env、*.db 或个人绝对路径，给我汇报提交与 PR 摘要。
+请先阅读 AGENTS.md、CONTRIBUTING.md 以及任务文档 docs/tasks/〈T-XXX-任务名〉.md（如任务文件不在当前 master，请先确认派发方指定的分支与路径）。
+核实当前 Git 分支和未提交改动，从包含该任务文件的最新基线创建分支 〈feature|fix|chore〉/〈T-XXX-任务名〉。
+本轮只处理任务文档规定的范围与验收标准，不改动他人任务文件，不并发修改 docs/integration/PROJECT_HANDOFF.md。
+完成后请严格按顺序执行：
+1) 运行 ruff、隔离 pytest 及必要的 lint/build/check_docs.py；
+2) 更新 docs/tasks/〈T-XXX-任务名〉.md（记录起始基线 SHA、修改内容、验证结果与遗留风险，不要求填入本次提交自身的哈希）；
+3) git status --short → git add <本任务相关文件> → git diff --cached --stat → git diff --cached --check；
+4) 提交并推送至我的任务分支，最后用 git rev-parse HEAD 与 git ls-remote origin 核验远端版本，并给出 PR 摘要。
 ```
 
 ---
@@ -38,10 +38,10 @@
 
 ```text
 请整理当前任务分支 〈分支名〉 的交付内容，对照 docs/tasks/〈T-XXX-任务名〉.md 和 .github/PULL_REQUEST_TEMPLATE.md：
-1) 检查 git status、git diff --stat master...HEAD 和 git diff --cached --check；
-2) 确认只包含本任务相关文件，无密钥、真实学生数据、数据库或临时产物；
-3) 更新任务文档中的「实际修改内容、验证结果（区分实跑/历史复用/未验证）、遗留问题、接手建议」；
-4) 输出可直接粘贴到 Pull Request 的标题与说明。
+1) 确认待提交变更后，按顺序执行 git add <任务相关文件>、git diff --cached --stat、git diff --cached --check；
+2) 确认无密钥、真实学生数据、数据库、个人绝对路径或临时产物；
+3) 更新任务文档中的「实际修改内容、验证结果（区分实跑/历史复用/未验证）、遗留问题、接手建议」（不填写尚未生成的本次提交自身哈希）；
+4) 提交、推送并用 git ls-remote origin 核验远端分支，最后输出可粘贴到 Pull Request 的说明及本次最终提交 SHA。
 未经我明确要求，不要强推、不要直接合入 master。
 ```
 
@@ -52,24 +52,28 @@
 ```text
 你是本轮集成负责人。请先阅读 AGENTS.md、CONTRIBUTING.md 和 docs/integration/PROJECT_HANDOFF.md。
 审查组员交付的分支 〈origin/分支名〉 及对应任务记录 docs/tasks/〈T-XXX-任务名〉.md：
-1) 检查相对 master 的提交清单与 diff --stat，核实是否越界修改公共模块或混入敏感/临时文件；
-2) 在隔离数据目录复跑受影响的 ruff、pytest（禁止 unittest discover）与必要的构建/文档检查；
-3) 明确区分阻断问题与非阻断建议；若无阻断，按我的授权将分支合入 master 并统一更新 docs/integration/PROJECT_HANDOFF.md；
-4) 若存在冲突或风险，停止合并并给出最小修复清单与证据。
+1) 执行 git fetch origin，用 git ls-remote 与 git log --oneline master..origin/〈分支名〉 确认实际交付版本 SHA；
+2) 切换到待验任务分支（或创建隔离工作树/临时验证分支指向 origin/〈分支名〉），核对 git rev-parse HEAD 等于交付版本，绝不误测旧 master；
+3) 检查 diff --stat 与任务记录，确认未越界修改公共模块、未混入敏感/临时文件；
+4) 在隔离数据目录复跑受影响的 ruff、pytest（禁止 unittest discover）、check_docs.py 及必要构建；
+5) 明确区分阻断问题与非阻断建议；若无阻断，按我的授权合入 master 并统一更新 PROJECT_HANDOFF.md 与 docs/tasks/README.md 索引。
 ```
 
 ---
 
-## 5. 异常中断 / 中途交接恢复
+## 5. 中途交接 / 异常中断恢复
 
 ```text
-上一轮任务中途暂停或中断。请先阅读 AGENTS.md、docs/tasks/〈T-XXX-任务名〉.md（如有）及 docs/integration/PROJECT_HANDOFF.md。
-执行 git status --short --branch -uall 和 git log -n 5 --oneline，核实实际代码与未提交成果，保护所有本地改动，不要回滚或删除未知文件。
-请向我核对：
-1) 已完成且已验证的部分；
-2) 尚未完成或中断处；
-3) 是否有未结束的后台进程或脏测试数据；
-然后直接从断点继续完成剩余验收标准，不要重复已完成的大型测试。
+【交给即将离开的原组员】
+请将当前未完成工作做安全中途交接：
+1) 先更新 docs/tasks/〈T-XXX-任务名〉.md（写清起始基线 SHA、已完成/未完成、验证结果、卡点与下一步，不填尚未生成的交接提交哈希）；
+2) git status --short → git add <改动文件> docs/tasks/〈T-XXX-任务名〉.md → git diff --cached --stat → git diff --cached --check；
+3) 用 wip: 前缀提交并推送到远端任务分支，核验 git ls-remote origin 后输出分支名与最终交接提交 SHA。
+
+【交给新接手人 / 恢复执行者】
+请先执行 git fetch origin，检出远端任务分支 〈origin/分支名〉 并核对 HEAD 与任务记录。
+阅读 AGENTS.md、docs/tasks/〈T-XXX-任务名〉.md 及 docs/integration/PROJECT_HANDOFF.md（不依赖原组员聊天记录）。
+向我简述：1) 已完成且已验证的部分；2) 剩余待办；3) 是否存在脏数据或后台进程；然后从断点继续完成。
 ```
 
 ---

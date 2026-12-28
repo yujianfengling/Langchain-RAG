@@ -28,7 +28,7 @@
 
 > 完整单机部署、离线模型、教师身份开通与语音说明请看 [docs/DEPLOY.md](docs/DEPLOY.md)。
 
-1. **配置环境变量**（密钥仅通过本地未跟踪文件提供，切勿提交）：
+1. **配置环境变量**（**仅本地无密钥开发/Mock 自动化测试可跳过**；完整 AI 问答/出题/视觉功能需配置本地未跟踪的 `.env`）：
    ```bash
    cp config/env.example .env
    # 在 .env 中填入你的模型密钥（如 DEEPSEEK_API_KEY）与初始教师/管理员账号（TEACHER_USERS / ADMIN_USERS）
@@ -43,12 +43,12 @@
    python tests/check_first_run.py
    ```
 
-3. **启动后端**（端口 `8000`）：
+3. **启动后端**（端口 `8000`；开发调试建议设置仓库外隔离 `EDU_DATA_DIR`）：
    ```bash
    python run_server.py
    ```
 
-4. **安装并启动前端**（开发端口 `3000`，代理 `/api` 至 `:8000`）：
+4. **安装并启动前端**（需 Node.js 18+；开发端口 `3000`，代理 `/api` 至 `:8000`）：
    ```bash
    cd frontend
    npm ci

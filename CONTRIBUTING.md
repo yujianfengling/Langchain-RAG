@@ -5,7 +5,7 @@
 
 ---
 
-## 1. 新组员首次上手（10 分钟清单）
+## 1. 新组员首次上手（区分“无密钥本地开发测试”与“完整功能运行”）
 
 1. **克隆仓库并确认当前状态**
    ```bash
@@ -15,9 +15,9 @@
    git log -n 5 --oneline
    ```
 2. **阅读三个关键入口**（无需翻找历史聊天记录）：
-   - [docs/integration/PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md) — 现在在哪个阶段、有哪些风险
+   - [docs/integration/PROJECT_HANDOFF.md](docs/integration/PROJECT_HANDOFF.md) — 当前阶段、最新验收标签与全局风险
    - [docs/ROADMAP.md](docs/ROADMAP.md) — 长期方向与各阶段边界
-   - [docs/tasks/README.md](docs/tasks/README.md) — 去哪里找你的任务与验收标准
+   - [docs/tasks/README.md](docs/tasks/README.md) — 任务创建、领取与交接规则
 3. **准备 Python 环境**（推荐 Python 3.11 或 3.12；统一使用 `venv` 目录以兼容 `install.ps1` / `install.sh` / `start_production.ps1`）
    ```bash
    python -m venv venv
@@ -25,38 +25,47 @@
    # Linux/macOS:        source venv/bin/activate
    python -m pip install -r requirements.txt
    ```
-   > 说明：`requirements.txt` 已包含 `pytest`、`pytest-xdist` 和 `ruff`，无需单独安装。
-4. **配置本地环境变量与密钥**（切勿提交 `.env` 或 `config/local_secrets.json`）
-   ```bash
-   # Windows: copy config\env.example .env
-   # Linux/macOS: cp config/env.example .env
-   ```
-   至少按需填写：
-   - `DEEPSEEK_API_KEY`（或改用其他 OpenAI 兼容模型；本地单测全部使用 Mock，不依赖真实 Key）
-   - `TEACHER_USERS=<你的教师测试用户名>`、`ADMIN_USERS=<你的管理员测试用户名>`（教师身份默认受控开通）
-   - 完整部署项与可选语音/云端 Embedding 见 [docs/DEPLOY.md](docs/DEPLOY.md) 与 [docs/CREDENTIALS.md](docs/CREDENTIALS.md)。
+   > 说明：`requirements.txt` 已包含 `pytest`、`pytest-xdist`、`ruff` 和 `python-pptx`，无需单独安装。
+4. **按用途区分密钥配置**
+   - **仅本地开发与运行 Mock 自动化测试**：**不需要真实 API 密钥**（单测使用 Mock 且 `conftest.py` 强制禁用外网）。
+   - **完整功能运行（真实 AI 问答、出题、教案、视觉识图）**：复制模板为 `.env`（切勿提交 `.env` 或 `config/local_secrets.json`）：
+     ```bash
+     # Windows: copy config\env.example .env
+     # Linux/macOS: cp config/env.example .env
+     ```
+     至少填写 `DEEPSEEK_API_KEY`（及调试教师端所需的 `TEACHER_USERS` / `ADMIN_USERS`）；可选 `DASHSCOPE_API_KEY`（视觉/云端 Embedding）、`TAVILY_API_KEY`（联网补题）。历史密钥风险与轮换见 [docs/CREDENTIALS.md](docs/CREDENTIALS.md)。
 5. **只读自检**
    ```bash
    python tests/check_first_run.py
    ```
-6. **启动前后端**
-   - 终端 1（后端 `:8000`）：`python run_server.py`
-   - 终端 2（前端 `:3000`）：`cd frontend && npm ci && npm run dev`
-   - 若仅开发前端或只跑测试，可按需启动，避免同时占用两个 `:8000` 进程。
-   - 使用隔离数据启动演示后端时，显式设置 `EDU_DATA_DIR` 指向仓库外的临时目录（如 `../my_dev_data`）。
-7. **运行一次隔离验证**（确认环境健康，且不会写入正式 `data/`）：
+6. **安装前端依赖（Node.js 18+）与启动服务**
+   ```bash
+   cd frontend
+   npm ci
+   npm run dev     # 开发端口 :3000，代理 /api 至 :8000
+   ```
+   另开终端启动后端（端口 `:8000`）：
+   ```bash
+   # 开发/人工调试建议先指定仓库外隔离数据目录
+   # Windows PowerShell: $env:EDU_DATA_DIR="..\my_dev_data"
+   # Linux/macOS:        export EDU_DATA_DIR="../my_dev_data"
+   python run_server.py
+   ```
+   完整单机部署、离线 BGE 与可选语音说明见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+7. **运行一次隔离验证**（确认环境健康且不会写入正式 `data/`）：
    ```bash
    python -m ruff check .
    python -m pytest tests/test_page_index.py -q
+   python scripts/check_docs.py
    ```
 
 > **Windows PowerShell 提示**：若执行 `npm` 报执行策略限制，可改用 `npm.cmd`（如 `npm.cmd run lint`、`npm.cmd run build`）。
 >
-> **前端测试约定**：`frontend/package.json` 当前未配置 `npm test`（Vitest/Jest）；前端改动常规验证为 `cd frontend && npm run lint && npm run build`，逻辑与端到端脚本统一放在 `tests/test_*_client.cjs`、`tests/e2e_*.js` 及 `scripts/e2e/*.cjs`（通过 `node` 运行，E2E 需指向隔离后端）。
+> **前端测试约定**：`frontend/package.json` 当前未配置 `npm test`（Vitest/Jest）；前端改动常规验证为 `cd frontend && npm run lint && npm run build`，逻辑与端到端脚本统一放在 `tests/test_*_client.cjs`、`tests/e2e_*.js` 及 `scripts/e2e/*.cjs`（通过 `node` 运行，E2E 需指向隔离后端及对应依赖，见 [docs/acceptance/EVIDENCE_INDEX.md](docs/acceptance/EVIDENCE_INDEX.md)）。
 
 ---
 
-## 2. 分支模型与 Git 协作规范
+## 2. 分支模型与标准 Git 提交流程
 
 | 分支 | 用途 | 规则 |
 |---|---|---|
@@ -65,7 +74,7 @@
 | `fix/<任务编号>-<简述>` | 缺陷修复 | 从最新 `master` 切出 |
 | `chore/<任务编号>-<简述>` | 工程治理、文档、配置、测试夹具 | 从最新 `master` 切出 |
 
-### 标准开发流程
+### 标准开发、暂存、提交、推送与核验顺序
 
 ```bash
 # 1. 同步主线（确认工作区干净或已妥善保存本地改动）
@@ -75,36 +84,45 @@ git pull --ff-only origin master
 # 2. 创建独立任务分支
 git checkout -b feature/T-001-example
 
-# 3. 开发并同步更新你的任务记录（docs/tasks/T-001-example.md）
-#    不要修改他人的任务记录，也不要并发修改 docs/integration/PROJECT_HANDOFF.md
+# 3. 开发并更新你的任务记录（docs/tasks/T-001-example.md）
+#    任务记录只写起始基线 SHA，不要求写入“包含本次提交自身”的提交哈希。
 
 # 4. 本地验证
 python -m ruff check .
 python -m pytest tests/test_<改动模块>.py
-git diff --check
+git status --short
 # 若改了前端：cd frontend && npm run lint && npm run build
 # 若改了文档：python scripts/check_docs.py
 
-# 5. 提交前检查（排除密钥、.env、*.db、临时日志、个人配置）
-git status --short
+# 5. 只暂存本任务相关文件（避免盲目 git add -A 夹带无关或敏感文件）
+git add <任务相关代码文件> <相关测试文件> docs/tasks/T-001-example.md
+
+# 6. 暂存后、提交前核对暂存内容与空白/冲突标记
+git diff --cached --stat
+git diff --cached --name-only
 git diff --cached --check
 
-# 6. 提交并推送你自己的任务分支（推荐发起 Pull Request）
+# 7. 提交并推送到自己的远端任务分支
 git commit -m "feat(模块): 简述改动内容"
 git push -u origin feature/T-001-example
+
+# 8. 核验远端分支已更新到本次提交
+git rev-parse HEAD
+git ls-remote origin refs/heads/feature/T-001-example
 ```
 
 提交说明建议采用简洁前缀：`feat:`、`fix:`、`refactor:`、`test:`、`docs:`、`chore:`，正文写清**改了什么、为什么、怎么验证**。
 
 ---
 
-## 3. 任务归属、写入责任与公共模块协调
+## 3. 任务生命周期、写入责任与公共模块协调
 
-1. **写入责任唯一化**：每个任务在 `docs/tasks/` 中明确负责人和涉及的文件范围；两名组员不得在未协商的情况下同时重构同一文件。
-2. **避免争抢全局交接文件**：
-   - 组员在自己的**任务文档**（`docs/tasks/<任务编号>-<简述>.md`）或 PR 描述中更新进度和交接；
-   - **`docs/integration/PROJECT_HANDOFF.md` 仅由集成负责人统一维护**（在合并阶段成果或签收时更新）。
-3. **公共模块变更先沟通**：以下模块被全站多处复用，改动前须在任务记录中说明影响范围并同步通知相关组员与总指挥：
+1. **完整生命周期（避免组员找不到未共享的任务文件）**：
+   - **创建与分配**：集成负责人或总指挥优先将初始任务文件 `docs/tasks/<任务编号>-<简述>.md` 提交并推送到 `master`（或随派发分支明确告知任务文件所在分支与路径）。
+   - **组员领取**：组员从包含该任务文件的最新 `master`（或指定基线分支）创建独立任务分支，在自己的任务文件中登记负责人、基线 SHA 和分支名。
+   - **并行更新**：每名组员只修改自己的任务文件和约定代码范围，**禁止**并发修改 `docs/integration/PROJECT_HANDOFF.md` 或他人任务文件；`docs/tasks/README.md` 索引行由集成负责人在合并时统一更新。
+   - **归档收口**：合并入 `master` 后由集成负责人将该任务状态标为 `已完成` 并在 `PROJECT_HANDOFF.md` 中汇总。
+2. **公共模块变更先沟通**：以下模块被全站多处复用，改动前须在任务记录中说明影响范围并通知相关组员与总指挥：
    - 数据库 schema 与迁移（`services/learning_data.py`、`services/teaching_data.py`、`services/plan_adjustment.py`）
    - 权限与范围（`api/deps.py`、`services/teaching_access.py`、`services/assignment_scope.py`、`services/quiz_service.py`）
    - 统一学情与掌握度（`services/class_analytics.py`、`services/mastery_service.py`、`services/graph_bridge.py`）
@@ -117,41 +135,59 @@ git push -u origin feature/T-001-example
 
 - **开始新任务或准备提 PR 前**：先 `git fetch origin`，检查 `origin/master` 是否已前进。
 - **本地有未提交改动且需要切分支/同步**：先 `git status` 确认内容，提交到自己的任务分支或使用 `git stash push -u -m "wip: 原因"` 暂存，**严禁**使用 `git reset --hard` 或 `git clean -fd` 丢弃未核查的改动。
-- **分支落后 `origin/master`**：优先在**自己的任务分支**执行 `git rebase origin/master` 或 `git merge origin/master` 解决冲突，重跑受影响测试后再推送（如已推送且 rebase 过，先与团队确认再决定是否 `--force-with-lease`，首选 `merge` 避免重写共享历史）。
+- **分支落后 `origin/master`**：优先在**自己的任务分支**执行 `git merge origin/master`（避免重写已共享历史），解决冲突并重跑受影响测试后再推送。
 - **遇到无法安全判断的业务冲突**：停止合并，保留冲突上下文，在任务记录中列清冲突文件与双方意图，交由总指挥或人类负责人拍板。
 
 ---
 
-## 5. 集成负责人接收、审查与合并清单
+## 5. 集成负责人接收、验证与合并清单
 
-收到组员分支或 PR 后，集成负责人按以下顺序处理（无需向组员索要原始 AI 聊天记录）：
+收到组员分支或 PR 后，集成负责人按以下顺序处理（**确保验证的是组员实际交付版本，而非误测自己当前的旧分支**）：
 
-1. 拉取分支并查看相对 `master` 的提交与差异：
+1. 获取最新远端引用并确认交付版本 SHA：
    ```bash
    git fetch origin
-   git log --oneline master..origin/<分支>
-   git diff --stat master...origin/<分支>
+   git ls-remote origin refs/heads/<任务分支>
+   git log --oneline master..origin/<任务分支>
+   git diff --stat master...origin/<任务分支>
    ```
-2. 阅读组员的任务文档或 PR 描述，核对：
-   - 改动范围是否越界、是否混入密钥 / `.env` / `*.db` / 个人绝对路径 / 无关文件；
-   - 是否遵循 [AGENTS.md](AGENTS.md) 与 [技术约定](docs/development/TECHNICAL_CONVENTIONS.md)（测试隔离、权限 fail-closed、无削弱断言）；
-   - 验证结果是否诚实区分实跑、历史复用和未验证边界。
-3. 在隔离数据目录复跑受影响的检查与测试；阶段汇合时统一跑一次全仓 `python -m pytest tests -n 4`。
-4. 审查通过后合入 `master`（建议 `--no-ff` 或 GitHub PR 合并，保留清晰记录），同步更新 `docs/integration/PROJECT_HANDOFF.md`。
+2. 切换到**待验任务分支或隔离集成候选分支**（不要停留在 `master` 直接跑测试）：
+   ```bash
+   # 方式 A：使用独立工作树（推荐，不打断当前工作区）
+   git worktree add ../review-<任务编号> origin/<任务分支>
+   # 方式 B：在干净工作区检出临时验证分支
+   git checkout -B verify/<任务编号> origin/<任务分支>
+   ```
+   确认 `git rev-parse HEAD` 与远端交付版本完全一致。
+3. 阅读任务文档或 PR 描述，核对是否越界修改公共模块、是否混入密钥 / `.env` / `*.db` / 个人路径 / 削弱断言。
+4. 在隔离数据目录复跑受影响的 `ruff`、`pytest`、`check_docs.py` 及必要的前端 lint/build；阶段汇合时统一跑一次全仓 `python -m pytest tests -n 4`。
+5. 审查通过后合入 `master`（建议 `--no-ff` 或 PR 合并），同步更新 `docs/integration/PROJECT_HANDOFF.md` 与 `docs/tasks/README.md` 索引，并清理临时验证工作树。
 
 ---
 
 ## 6. 任务中途交接与无聊天记录恢复
 
-若组员因请假、换电脑、换 AI 工具需要把未完成工作交给他人：
+若组员因请假、换电脑、换 AI 工具需要把未完成工作交给他人，**必须按以下顺序让代码与任务记录都进入远端分支**：
 
-1. 将当前可保存改动提交到任务分支（可用 `wip:` 前缀）并推送至个人远端分支（如尚未推送且无法推送，须明确告知集成负责人本地提交所在机器）。
-2. 更新对应 `docs/tasks/<任务编号>-<简述>.md`，写清：
-   - 当前分支与最新 commit SHA；
+1. 先更新 `docs/tasks/<任务编号>-<简述>.md`（**只填写起始基线 SHA，不要试图填写尚未产生的本次交接提交哈希**）：
+   - 任务状态（如 `进行中（待接手）`）；
    - 已完成 vs 未完成清单；
    - 已验证通过项与失败/未验证项（附复现命令）；
    - 已知坑、卡点及建议下一步动作。
-3. 接手人只需拉取分支 + 阅读任务文档 + 照 [docs/agents/WORKFLOW_TEMPLATES.md](docs/agents/WORKFLOW_TEMPLATES.md) 模板启动，即可无缝续接。
+2. 暂存任务相关代码与任务记录并检查：
+   ```bash
+   git status --short
+   git add <改动文件> docs/tasks/<任务编号>-<简述>.md
+   git diff --cached --stat
+   git diff --cached --check
+   ```
+3. 提交（未完成可使用 `wip:` 前缀）并推送到任务分支：
+   ```bash
+   git commit -m "wip(T-XXX): 中途交接〈简述已完成与待办〉"
+   git push -u origin <任务分支>
+   ```
+4. 核验远端引用（`git ls-remote origin refs/heads/<任务分支>`），将**分支名与本次最终交接提交 SHA**（`git rev-parse --short HEAD` 输出）通过 PR 评论或协作消息告知接手人。
+5. **接手人**只需 `git fetch origin` → 检出 `origin/<任务分支>` → 核对最新 commit SHA 与 `docs/tasks/<任务编号>-<简述>.md` → 按 [docs/agents/WORKFLOW_TEMPLATES.md](docs/agents/WORKFLOW_TEMPLATES.md) 继续开发即可。
 
 ---
 
