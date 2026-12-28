@@ -25,13 +25,13 @@
 ## 1. 试用前：启动与检查（约 15 分钟）
 
 ```powershell
-cd E:\WORKBUDDY\Game\git_text
+cd <repo-root>
 
 # 1) 自检（只读，不会在数据目录建表）
 python tests\check_first_run.py          # 退出码 0 = 必需项齐全
 
 # 2) 用【真实试用】目录启动后端（★ 不要用 .env 里默认的正式 data/）
-$env:EDU_DATA_DIR="E:/WORKBUDDY/Game/git_text_trial_data"
+$env:EDU_DATA_DIR="../git_text_trial_data"
 $env:ADMIN_USERS="<管理员账号名>"          # 只有这个账号能签发教师邀请码
 python -m uvicorn api.app:app --host 0.0.0.0 --port 8000
 
@@ -39,8 +39,8 @@ python -m uvicorn api.app:app --host 0.0.0.0 --port 8000
 cd frontend; npm run dev                   # 学生/老师用 http://<本机IP>:3000 访问
 
 # 4) 语音（可选，另开终端；只有要用语音才需要）
-$env:SPEECH_STACK_DIR="E:\WORKBUDDY\Game\speech_stack"
-E:\WORKBUDDY\Game\speech_stack\venv\Scripts\python.exe -m speech_service.server
+$env:SPEECH_STACK_DIR="<speech-stack-dir>"
+<speech-stack-dir>\venv\Scripts\python.exe -m speech_service.server
 ```
 
 **开跑前 4 项确认（缺一项就别开始）：**

@@ -277,7 +277,7 @@ ADMIN_USERS=管理员的登录名
 
 ```powershell
 # 1) 起后端（隔离目录 + 管理员白名单）
-$env:EDU_DATA_DIR="D:\项目\RAG\walkthrough_data"
+$env:EDU_DATA_DIR="..\walkthrough_data"
 $env:ADMIN_USERS="walk_admin"
 .\venv\Scripts\python.exe -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 

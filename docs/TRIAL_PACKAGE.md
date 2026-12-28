@@ -147,7 +147,7 @@
 
 ```powershell
 # 后端必须跑在隔离数据目录（脚本会自检，不满足直接拒绝运行）
-$env:EDU_DATA_DIR="E:/WORKBUDDY/Game/git_text_trial_data"
+$env:EDU_DATA_DIR="../git_text_trial_data"
 $env:ADMIN_USERS="your_admin_account"
 python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 

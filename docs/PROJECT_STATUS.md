@@ -1,6 +1,9 @@
 # 项目状态文档（PROJECT_STATUS）
 
-> **本文件是当前项目状态的唯一权威文档**，后续接手 Agent 应首先阅读本文件。
+> **[已归档 / 历史快照]** 本文为 2026-09-27 ~ 2026-10-01 期间的状态记录，**不再代表当前项目最新状态**。
+> 当前唯一权威项目状态见 [docs/integration/PROJECT_HANDOFF.md](integration/PROJECT_HANDOFF.md)，文档总导航见 [docs/README.md](README.md)，部署说明见 [docs/DEPLOY.md](DEPLOY.md)。
+
+> ~~本文件是当前项目状态的唯一权威文档~~（历史标注，已由 `PROJECT_HANDOFF.md` 替代）。
 > 更新日期：2026-09-27（本轮：安全修复 + 教学效果评测 + 演示部署）。
 > 本文件只记录经真实验证的状态，不包含任何真实 API Key。
 >

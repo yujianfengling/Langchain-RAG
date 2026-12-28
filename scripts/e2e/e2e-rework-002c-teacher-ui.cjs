@@ -19,7 +19,15 @@
  *   - 真实浏览器通过 <input type="file"> 上传只读拷贝的 3 页彩色 PPTX；
  *   - 点击「建立页面索引」按钮，观察状态变为「成功（3 页）」；
  *   - 打开「原页预览」，验证第 1/2/3 页红/绿/蓝正确对应且翻页上下限按钮禁用边界正常。
+ * 环境变量（跨电脑可移植，无本机硬编码路径）：
+ * - E2E_BASE_URL：隔离后端地址（默认 http://127.0.0.1:8151；须开启 TEACHER_USERS 包含 E2E_TEACHER_USER）
+ * - E2E_TEACHER_USER：教师测试账号（默认 e2e_teacher_002c）
+ * - E2E_SHOT_DIR：截图与报告输出目录（默认系统临时目录）
+ * - E2E_PPTX_PATH：可选自定义 3 页红/绿/蓝 PPTX；未提供时自动调用 scripts/e2e/make_rgb_pptx.py 在临时目录生成
+ * - E2E_PYTHON：可选 Python 可执行文件（默认 python）
+ * - E2E_BROWSER_CHANNEL：可选浏览器通道（默认 msedge；设为 empty/chromium 时使用 Playwright 自带 Chromium）
  */
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -27,7 +35,16 @@ const { chromium } = require(path.resolve(__dirname, '../../frontend/node_module
 
 const BASE = process.env.E2E_BASE_URL || 'http://127.0.0.1:8151';
 const SHOT_DIR = process.env.E2E_SHOT_DIR || path.join(os.tmpdir(), 'rag-rework-002c-shots');
-const PPTX_PATH = process.env.E2E_PPTX_PATH || 'E:\\WORKBUDDY\\Game\\git_text_rework_002c\\sub_c\\assets\\accept003_3pages.pptx';
+const PYTHON_BIN = process.env.E2E_PYTHON || 'python';
+const BROWSER_CHANNEL = (process.env.E2E_BROWSER_CHANNEL ?? 'msedge').trim();
+const PPTX_PATH = process.env.E2E_PPTX_PATH || path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'rag-e2e-002c-pptx-')),
+  'accept003_3pages.pptx',
+);
+const PPTX_BASENAME = path.basename(PPTX_PATH);
+if (!process.env.E2E_PPTX_PATH) {
+  execFileSync(PYTHON_BIN, [path.join(__dirname, 'make_rgb_pptx.py'), PPTX_PATH], { stdio: 'inherit' });
+}
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 const results = [];
@@ -227,7 +244,11 @@ async function analyzeImageColor(page, selector) {
   });
 
   // 3) 启动真实浏览器（Microsoft Edge headless）
-  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  const launchOpts = { headless: true };
+  if (BROWSER_CHANNEL && BROWSER_CHANNEL.toLowerCase() !== 'chromium' && BROWSER_CHANNEL.toLowerCase() !== 'none') {
+    launchOpts.channel = BROWSER_CHANNEL;
+  }
+  const browser = await chromium.launch(launchOpts);
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
   await ctx.addInitScript((tk) => { localStorage.setItem('edu_user_token', tk); }, tokT);
   const page = await ctx.newPage();
@@ -522,8 +543,8 @@ async function analyzeImageColor(page, selector) {
 
     resetReqLog();
     await fileInput.setInputFiles(PPTX_PATH);
-    await page.waitForSelector('[data-testid="teacher-materials-panel"] td:has-text("accept003_3pages.pptx")', { timeout: 30000 });
-    const pendingRowText = await page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: 'accept003_3pages.pptx' }).first().innerText();
+    await page.waitForSelector(`[data-testid="teacher-materials-panel"] td:has-text("${PPTX_BASENAME}")`, { timeout: 30000 });
+    const pendingRowText = await page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: PPTX_BASENAME }).first().innerText();
     evidence.shots.f03_uploaded = await shot(page, '11-pptx-uploaded-pending.png');
     assert(
       'F03_2_pptx_uploaded_shows_pending_page_index',
@@ -533,15 +554,15 @@ async function analyzeImageColor(page, selector) {
 
     await page.click('[data-testid="btn-build-page-index"]');
     await page.waitForFunction(
-      () => {
+      (fname) => {
         const row = Array.from(document.querySelectorAll('[data-testid="teacher-materials-panel"] tr'))
-          .find((tr) => tr.textContent && tr.textContent.includes('accept003_3pages.pptx'));
+          .find((tr) => tr.textContent && tr.textContent.includes(fname));
         return Boolean(row && row.textContent.includes('成功（3 页）'));
       },
-      null,
+      PPTX_BASENAME,
       { timeout: 60000 },
     );
-    const readyRowText = await page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: 'accept003_3pages.pptx' }).first().innerText();
+    const readyRowText = await page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: PPTX_BASENAME }).first().innerText();
     const bannerText = await page.locator('[data-testid="page-index-status-banner"]').innerText();
     const buildReqs = countReq(/\/api\/knowledge\/.*\/pages\/build/);
     const statusReqs = countReq(/\/api\/knowledge\/.*\/pages\/status/);
@@ -554,7 +575,7 @@ async function analyzeImageColor(page, selector) {
     );
 
     // 打开原页预览
-    const pptxRow = page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: 'accept003_3pages.pptx' }).first();
+    const pptxRow = page.locator('[data-testid="teacher-materials-panel"] tr', { hasText: PPTX_BASENAME }).first();
     await pptxRow.locator('button:has-text("原页预览")').click();
     await page.waitForSelector('[data-testid="textbook-page-drawer"]', { timeout: 10000 });
     await page.waitForSelector('[data-testid="textbook-page-image"]', { timeout: 15000 });

@@ -34,16 +34,16 @@
 
 ```powershell
 # 1) 启动隔离后端（必须带初始教师，教师身份不再由建课自动授予）
-$env:EDU_DATA_DIR="E:/WORKBUDDY/Game/git_text_e2e_data"   # 任意隔离目录
+$env:EDU_DATA_DIR="../git_text_e2e_data"   # 任意隔离目录
 $env:TEACHER_USERS="eval_teacher"
 python -m uvicorn api.app:app --host 127.0.0.1 --port 8001
 
 # 2) （可选）语音链路：启动本地语音服务
-$env:SPEECH_STACK_DIR="E:/WORKBUDDY/Game/speech_stack"
-E:\WORKBUDDY\Game\speech_stack\venv\Scripts\python.exe -m speech_service.server
+$env:SPEECH_STACK_DIR="<speech-stack-dir>"
+<speech-stack-dir>\venv\Scripts\python.exe -m speech_service.server
 
 # 3) 跑评测（注意：本脚本进程的 EDU_DATA_DIR 必须与后端一致，否则会被拒绝执行）
-$env:EDU_DATA_DIR="E:/WORKBUDDY/Game/git_text_e2e_data"
+$env:EDU_DATA_DIR="../git_text_e2e_data"
 python tests/eval/run_eval.py --base http://127.0.0.1:8001
 
 # 4) 查看结果

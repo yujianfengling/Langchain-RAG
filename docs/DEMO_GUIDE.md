@@ -1,6 +1,7 @@
 # 演示与部署指南（从启动到"教师查看学情"）
 
-> 更新时间：2026-09-27
+> **说明**：环境安装、离线 Embedding、轻量语音与生产启动请优先以 [DEPLOY.md](DEPLOY.md) 为准。本文保留首次自检与七步师生演示路线。
+> 更新时间：2026-09-27（2026-12-28 已移除个人绝对路径）
 > 目标：新成员照着这份文档，能从零启动服务并走通一条完整的师生演示路径。
 > 首次启动前**先跑自检**：`python tests/check_first_run.py`（只读，不会在目标目录建表）
 
@@ -19,7 +20,7 @@
 ### 1. 自检
 
 ```powershell
-cd E:\WORKBUDDY\Game\git_text
+cd <repo-root>
 python tests\check_first_run.py
 ```
 
@@ -63,8 +64,8 @@ python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 cd frontend; npm install; npm run dev
 
 # 终端三（可选，语音功能才需要）
-$env:SPEECH_STACK_DIR="E:\WORKBUDDY\Game\speech_stack"
-E:\WORKBUDDY\Game\speech_stack\venv\Scripts\python.exe -m speech_service.server
+$env:SPEECH_STACK_DIR="<path-to-speech_stack>"
+<path-to-speech_stack>\venv\Scripts\python.exe -m speech_service.server
 ```
 
 访问 http://localhost:3000 ，健康检查 `/api/health`（含各能力可用性与不可用原因）。

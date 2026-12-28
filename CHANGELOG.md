@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [phase35-governance-20261228] - 2026-12-28
+
+### 第 3.5 阶段正式签收（工程治理、多 AI 适配与团队协作体系建设）
+
+- 重构精简通用协作入口 `AGENTS.md`（去工具/模型硬绑定），原 §0–§13 有效技术约定与第 13 节融合契约完整迁入 `docs/development/TECHNICAL_CONVENTIONS.md`。
+- 建立统一文档导航 `docs/README.md`、长期路线图 `docs/ROADMAP.md`、便携证据索引 `docs/acceptance/EVIDENCE_INDEX.md` 与历史归档提示横幅，更新 `README.md`。
+- 新增跨工具轻量入口（`CLAUDE.md`、`.cursor/rules/project.mdc`）、`docs/agents/MULTI_AI_ADAPTERS.md` 及 6 类可复制指令模板 `docs/agents/WORKFLOW_TEMPLATES.md`。
+- 新增真人组员协作指南 `CONTRIBUTING.md`、任务模板 `docs/tasks/`、PR 模板 `.github/PULL_REQUEST_TEMPLATE.md`，统一 `git add` → 暂存检查 → 提交/推送/核验、本地跟踪分支交接、负责人与状态维护流程。
+- 新增 `scripts/check_docs.py`（自动发现有效协作目录、通用个人路径检测、拦截本地 `file://` 与越界引用）、`tests/test_check_docs.py` 与可移植 PPTX 合成脚本 `scripts/e2e/make_rgb_pptx.py`，移除 `e2e-rework-002c-teacher-ui.cjs` 与 `_e2e_run_path.cjs` 的硬编码本机路径。
+- 完成本地隔离多克隆交接演练与陌生组员盲测返工；**终审 A-，用户已正式签收**，标签：`phase35-governance-20261228`。下一阶段：**第四阶段规划准备，尚未正式启动**。
+- [当前项目交接](docs/integration/PROJECT_HANDOFF.md) · [证据索引](docs/acceptance/EVIDENCE_INDEX.md)
+
+## [phase23-acceptance-20261228] - 2026-12-28
+
+### 第二、三阶段正式签收
+
+- **第二阶段（错因诊所、阶梯提示与同考点巩固）** 与 **第三阶段（课件原页定位、分层补弱与教师讲评闭环）** 经 `003-F` 最终独立复核（B 级有条件通过）并获用户正式签收归档，标签：`phase23-acceptance-20261228`（提交 `f31b694`）。
+- 统一作业定向学生范围语义至纯函数模块 `services/assignment_scope.py`（DB 读取 fail-closed、API 写入严格拒绝非法类型与空白成员）。
+- 教师任务去重与孤儿清理全面改为逻辑归档（`archived_at` / `archive_reason`），消除跨库竞态下的悬空 `source_task_id`，完整保留历史正式成绩。
+- `plan_constraints` 幂等迁移区分历史人工截止日期与作业同步来源，支持多作业独立收紧/释放与学生防延后保护（已知边界 `N-05`：旧表同日碰撞无法事后区分，存量库升级前需备份核查）。
+- 补齐组卷预览与 Word 答案导出的服务端权限校验（学生及非本课教师导出 `403`）、私有教材元数据脱敏（`check_visibility=True`）。
+- 修复教师端 URL 路由重建与题库搜索失焦（`F-01` / `F-02`）；支持 PPT/PPTX 动态上传与页面索引构建/失败重试（`F-03`），新增 `.pptx` OOXML ZIP 完整性校验，并将 `tests/test_page_index.py` 旧假夹具替换为合法样本。
+- [最终复核报告](docs/integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) · [当前项目交接](docs/integration/PROJECT_HANDOFF.md)
+
 ## [phase1-profile-graph-20261226] - 2026-12-26
 
 ### 第一阶段正式签收

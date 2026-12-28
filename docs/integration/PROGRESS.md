@@ -1,5 +1,8 @@
 # 融合进度追踪（PROGRESS）
 
+> **[已归档 / 历史进度]** 本文记录 2026-12-20 教师端×学生端融合初期进度，**不再维护最新状态**。
+> 当前唯一权威状态见 [PROJECT_HANDOFF.md](PROJECT_HANDOFF.md)。
+
 - 基线：`master @ 64733a7`，`redesign/teacher-workflow @ c023605`，`merge-base @ 3ad7ae7`
 - 隔离工作树：`D:\项目\RAG\Langchain-RAG-integration`（`feature/teacher-student-integration`）
 - 隔离 Python 3.12 环境：`D:\项目\RAG\venv-integration`（`torch==2.16.0+cpu`）

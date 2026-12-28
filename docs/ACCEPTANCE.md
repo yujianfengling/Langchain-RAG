@@ -1,5 +1,8 @@
 # 收尾验收说明（2026-10-05）
 
+> **[已归档 / 历史快照]** 本文记录 2026-10-05 时期的收尾验收流程与启动说明，部分路径与现状已漂移。
+> 当前部署方式见 [DEPLOY.md](DEPLOY.md)，最新验收结论见 [integration/PROJECT_HANDOFF.md](integration/PROJECT_HANDOFF.md) 与 [acceptance/EVIDENCE_INDEX.md](acceptance/EVIDENCE_INDEX.md)。
+
 项目：**RAG与LangChain融合的智慧教育系统** —— 基于课程资料的检索增强问答与教学辅助。
 
 主线保留：① RAG 课程资料问答；② 教师 RAG 备课；③ 基于真实学习证据持续适应的 Agent。
