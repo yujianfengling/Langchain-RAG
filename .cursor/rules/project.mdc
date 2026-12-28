@@ -1,0 +1,19 @@
+---
+description: 知学 AI 教育平台统一项目协作规则入口（指向 AGENTS.md）
+alwaysApply: true
+---
+
+# 项目规则入口（Cursor 轻量适配）
+
+本仓库使用统一的跨工具协作规范，**请先阅读以下权威文档，勿在此重复维护规则**：
+
+- `AGENTS.md`（通用协作底线、角色、验证流程、会话管理）
+- `docs/integration/PROJECT_HANDOFF.md`（当前全局状态与下一步）
+- `docs/development/TECHNICAL_CONVENTIONS.md`（改动代码/跑测试前的模块约定）
+- `CONTRIBUTING.md`（分支命名、任务归属、PR 交接）
+
+核心红线：
+- 必须用 `python -m pytest` 运行测试（禁止 `unittest discover`），绝不写入正式 `data/`。
+- 严禁提交真实密钥、`.env`、`config/local_secrets.json` 或 `*.db`。
+- 组员在 `docs/tasks/` 更新自己任务的进展，不并发修改 `docs/integration/PROJECT_HANDOFF.md`。
+- 改动文档后运行 `python scripts/check_docs.py`。

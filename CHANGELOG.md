@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [phase23-acceptance-20261228] - 2026-12-28
+
+### 第二、三阶段正式签收
+
+- **第二阶段（错因诊所、阶梯提示与同考点巩固）** 与 **第三阶段（课件原页定位、分层补弱与教师讲评闭环）** 经 `003-F` 最终独立复核（B 级有条件通过）并获用户正式签收归档，标签：`phase23-acceptance-20261228`（提交 `f31b694`）。
+- 统一作业定向学生范围语义至纯函数模块 `services/assignment_scope.py`（DB 读取 fail-closed、API 写入严格拒绝非法类型与空白成员）。
+- 教师任务去重与孤儿清理全面改为逻辑归档（`archived_at` / `archive_reason`），消除跨库竞态下的悬空 `source_task_id`，完整保留历史正式成绩。
+- `plan_constraints` 幂等迁移区分历史人工截止日期与作业同步来源，支持多作业独立收紧/释放与学生防延后保护（已知边界 `N-05`：旧表同日碰撞无法事后区分，存量库升级前需备份核查）。
+- 补齐组卷预览与 Word 答案导出的服务端权限校验（学生及非本课教师导出 `403`）、私有教材元数据脱敏（`check_visibility=True`）。
+- 修复教师端 URL 路由重建与题库搜索失焦（`F-01` / `F-02`）；支持 PPT/PPTX 动态上传与页面索引构建/失败重试（`F-03`），新增 `.pptx` OOXML ZIP 完整性校验，并将 `tests/test_page_index.py` 旧假夹具替换为合法样本。
+- [最终复核报告](docs/integration/23_PHASE23_FINAL_ACCEPTANCE_REVIEW.md) · [当前项目交接](docs/integration/PROJECT_HANDOFF.md)
+
 ## [phase1-profile-graph-20261226] - 2026-12-26
 
 ### 第一阶段正式签收
