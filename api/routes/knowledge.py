@@ -730,6 +730,9 @@ def _subject_file_exists(subject_id: str, filename: str) -> bool:
         return False
 
 
+_STUDENT_MATERIAL_DENIED_DETAIL = "无权访问该资料或资料不可用"
+
+
 @router.get("/knowledge/{subject_id}/pages/resolve", response_model=SuccessResponse)
 async def resolve_page_source(
     subject_id: str,
@@ -742,11 +745,15 @@ async def resolve_page_source(
     解析课件出处并返回真实可读状态（教师原页对照 / 学生原页预览统一权威入口）。
 
     关键不变量：
-    - `m:<material_id>` 严格按当前课程/学科内的 material 记录解析；记录已删或不属于本学科时
-      直接返回 `status="deleted"`，**绝不静默回退到其他同名文件**。
-    - 区分 `ready`（`pdf` / `page_index`）、`indexing`、`index_not_ready`、`deleted`，
-      避免把已删除资料误报为「未建立页面索引」。
-    - 学生访问 `teacher_only` 资料一律 403，不泄露资料存在性或文件名。
+    - 授课教师 / 管理员 / 个人学科创建者（`allowed is None`）：
+      - `m:<material_id>` 严格按当前课程/学科内的 material 记录解析；记录已删或不属于本学科时
+        返回 `status="deleted"`，**绝不静默回退到其他同名文件**。
+      - 区分 `ready`（`pdf` / `page_index`）、`indexing`、`index_not_ready`、`deleted`，
+        避免把已删除资料误报为「未建立页面索引」。
+    - 学生等非特权角色（`allowed is not None`）：
+      - 对不存在、跨课程、已删除或 `teacher_only` 的 `m:<id>` 与 `f:<name>` 返回**完全一致的
+        HTTP 403 与脱敏提示**，杜绝通过响应差异探测受限资料存在性或文件名元数据。
+      - 对已公开（`students`）资料保留正常预览能力。
     """
     _ensure_subject_id(subject_id)
     from services import page_index, teaching_data as td
@@ -766,8 +773,10 @@ async def resolve_page_source(
         mat_id = raw_doc_id[2:].strip()
         mat = await run_in_threadpool(td.get_material, mat_id) if mat_id else None
         if not mat or str(mat.get("subject_id") or "") != subject_id:
-            # 若存在同名文件但原 material_id 已删/跨科，严禁跳去别的文件。
-            # 学生视角若对未知/不可见资料也不泄露额外信息。
+            if not is_privileged:
+                # 学生视角：不存在、跨课程、已删除与 teacher_only 统一返回相同 403，消除存在性侧信道
+                raise HTTPException(status_code=403, detail=_STUDENT_MATERIAL_DENIED_DETAIL)
+            # 授课教师视角：若存在同名文件但原 material_id 已删/跨科，明确标 deleted 且严禁跳去别的文件
             return SuccessResponse(
                 data={
                     "status": "deleted",
@@ -786,8 +795,8 @@ async def resolve_page_source(
                 message="ok",
             )
         resolved_file_name = str(mat.get("filename") or "").strip()
-        if allowed is not None and resolved_file_name not in allowed:
-            raise HTTPException(status_code=403, detail="该资料仅授课教师可见")
+        if not is_privileged and resolved_file_name not in allowed:
+            raise HTTPException(status_code=403, detail=_STUDENT_MATERIAL_DENIED_DETAIL)
         canonical_doc_id = "f:" + resolved_file_name
     else:
         if raw_doc_id.startswith("f:"):
@@ -816,9 +825,9 @@ async def resolve_page_source(
                 message="ok",
             )
 
-        # 学生必须先过文件级可见性，防止通过 status 探测 teacher_only 资料是否存在
-        if allowed is not None and resolved_file_name not in allowed:
-            raise HTTPException(status_code=403, detail="该资料仅授课教师可见")
+        # 学生必须先过文件级可见性，且对不可见/不存在文件返回与 m:<id> 完全一致的 403
+        if not is_privileged and resolved_file_name not in allowed:
+            raise HTTPException(status_code=403, detail=_STUDENT_MATERIAL_DENIED_DETAIL)
         canonical_doc_id = "f:" + resolved_file_name
 
     file_exists = await run_in_threadpool(_subject_file_exists, subject_id, resolved_file_name)
@@ -923,6 +932,9 @@ async def resolve_page_source(
             },
             message="ok",
         )
+
+    if not is_privileged:
+        raise HTTPException(status_code=403, detail=_STUDENT_MATERIAL_DENIED_DETAIL)
 
     return SuccessResponse(
         data={

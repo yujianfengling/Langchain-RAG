@@ -165,6 +165,10 @@ const ProfilePage: React.FC = () => {
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [wrongsError, setWrongsError] = useState<string | null>(null);
+  const [artifactsError, setArtifactsError] = useState<string | null>(null);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
   const [graphNodes, setGraphNodes] = useState<GraphNode[]>([]);
   // 图谱是否已完成一次加载（含空图/失败回调）：用于区分「正在定位」与「原节点已失效」。
   const [graphLoaded, setGraphLoaded] = useState(false);
@@ -261,6 +265,10 @@ const ProfilePage: React.FC = () => {
       setArtifactsExpanded(false);
       setDataError(null);
       setFeedbackError(null);
+      setStatsError(null);
+      setWrongsError(null);
+      setArtifactsError(null);
+      setMemoryError(null);
     }
     if (authUser) {
       setUser(authUser);
@@ -278,7 +286,9 @@ const ProfilePage: React.FC = () => {
       setFeedback(null); setQuizStats(null);
       setWrongs([]); setArtifacts([]); setMemories([]);
       setLoadedScope(null);
-      setDataError(null); setFeedbackError(null); setDataLoading(false);
+      setDataError(null); setFeedbackError(null);
+      setStatsError(null); setWrongsError(null); setArtifactsError(null); setMemoryError(null);
+      setDataLoading(false);
       return;
     }
     const sid = effectiveSubjectId;
@@ -297,6 +307,10 @@ const ProfilePage: React.FC = () => {
     setDataLoading(true);
     setDataError(null);
     setFeedbackError(null);
+    setStatsError(null);
+    setWrongsError(null);
+    setArtifactsError(null);
+    setMemoryError(null);
     const [fb, q, w, a, mem] = await Promise.allSettled([
       getStudentFeedback(sid, days),
       getQuizStats(sid),
@@ -312,13 +326,25 @@ const ProfilePage: React.FC = () => {
       setFeedbackError(errorText(fb.reason, '学情反馈加载失败，请稍后重试'));
     }
     if (q.status === 'fulfilled') setQuizStats((q.value?.data as QuizStats) ?? null);
-    else setQuizStats(null);
+    else {
+      setQuizStats(null);
+      setStatsError(errorText(q.reason, '作答统计加载失败，请稍后重试'));
+    }
     if (w.status === 'fulfilled') setWrongs(w.value?.data ?? []);
-    else setWrongs([]);
+    else {
+      setWrongs([]);
+      setWrongsError(errorText(w.reason, '待清错题加载失败，请稍后重试'));
+    }
     if (a.status === 'fulfilled') setArtifacts(Array.isArray(a.value) ? a.value as ArtifactItem[] : []);
-    else setArtifacts([]);
+    else {
+      setArtifacts([]);
+      setArtifactsError(errorText(a.reason, '学习成果加载失败，请稍后重试'));
+    }
     if (mem.status === 'fulfilled') setMemories(mem.value?.data?.items ?? []);
-    else setMemories([]);
+    else {
+      setMemories([]);
+      setMemoryError(errorText(mem.reason, '学习记忆加载失败，请稍后重试'));
+    }
     setLoadedScope({ userId: currentUid, subjectId: sid, days });
     if ([fb, q, w, a, mem].every((r) => r.status === 'rejected')) {
       setDataError('学习数据加载失败，请稍后重试');
@@ -693,7 +719,12 @@ const ProfilePage: React.FC = () => {
   const distribution = summary?.distribution;
   const evaluated = (summary?.total_points ?? 0) - (distribution?.pending ?? 0);
   const totalAttempts = quizStats?.total_attempts ?? 0;
-  const accuracyText = quizStats?.accuracy == null ? '—' : Math.round(quizStats.accuracy * 100) + '%';
+  const pendingSelfEval = quizStats?.pending_self_eval ?? 0;
+  const accuracyText = quizStats?.accuracy != null
+    ? `${Math.round(quizStats.accuracy * 100)}%`
+    : pendingSelfEval > 0
+      ? '待判分'
+      : '—';
   const kpList = feedback?.knowledge_points || [];
   const forgettingAlerts = feedback?.forgetting_alerts || [];
   const teacherFeedback = feedback?.teacher_feedback || [];
@@ -706,17 +737,39 @@ const ProfilePage: React.FC = () => {
   const currentSubjectName = subjects.find((s) => s.subject_id === effectiveSubjectId)?.name || '未选学科';
   const currentCourseTitle = courses.find((c) => c.subject_id === effectiveSubjectId)?.title || null;
   const activeUserId = authUser?.id ?? user?.id ?? null;
+
+  const criticalSliceErrors: Array<{ label: string; detail: string }> = [
+    ...(feedbackError ? [{ label: '学情反馈', detail: feedbackError }] : []),
+    ...(statsError ? [{ label: '作答统计', detail: statsError }] : []),
+    ...(wrongsError ? [{ label: '待清错题', detail: wrongsError }] : []),
+  ];
+  const allSliceErrors: Array<{ label: string; detail: string }> = [
+    ...criticalSliceErrors,
+    ...(artifactsError ? [{ label: '学习成果', detail: artifactsError }] : []),
+    ...(memoryError ? [{ label: '学习记忆', detail: memoryError }] : []),
+  ];
+  const hasCriticalSliceError = criticalSliceErrors.length > 0;
+
   const briefScopeReady = Boolean(
     effectiveSubjectId
     && !dataLoading
     && !userLoading
     && !dataError
+    && !hasCriticalSliceError
+    && feedback !== null
+    && quizStats !== null
     && loadedScope
     && loadedScope.subjectId === effectiveSubjectId
     && loadedScope.days === days
     && loadedScope.userId === activeUserId
-    && (!feedback || (feedback.subject_id === effectiveSubjectId && feedback.days === days)),
+    && feedback.subject_id === effectiveSubjectId
+    && feedback.days === days,
   );
+  const briefDisabledReason = briefScopeReady
+    ? ''
+    : hasCriticalSliceError
+      ? `部分关键数据加载失败（${criticalSliceErrors.map((e) => e.label).join('、')}），暂不可生成简报，请先重试加载`
+      : '请先选择学科并等待当前学情加载完成';
 
   const handleOpenBrief = () => {
     if (!briefScopeReady || !effectiveSubjectId) return;
@@ -730,8 +783,11 @@ const ProfilePage: React.FC = () => {
       feedback,
       feedbackError,
       quizStats,
-      wrongs,
-      artifacts,
+      quizStatsError: statsError,
+      wrongs: wrongsError ? null : wrongs,
+      wrongsError,
+      artifacts: artifactsError ? null : artifacts,
+      artifactsError,
     });
     setBriefSnapshot(model);
     setBriefOpen(true);
@@ -1075,12 +1131,13 @@ const ProfilePage: React.FC = () => {
                 { label: '90天', value: 90 },
               ]}
             />
-            <Tooltip title={briefScopeReady ? '基于当前已加载真实记录生成可打印/PDF 简报（不调用大模型）' : '请先选择学科并等待当前学情加载完成'}>
+            <Tooltip title={briefScopeReady ? '基于当前已加载真实记录生成可打印/PDF 简报（不调用大模型）' : briefDisabledReason}>
               <span>
                 <Button
                   icon={<PrinterOutlined />}
                   disabled={!briefScopeReady}
                   data-testid="profile-open-brief-btn"
+                  data-brief-blocked-reason={briefScopeReady ? '' : hasCriticalSliceError ? 'slice_error' : 'loading'}
                   onClick={handleOpenBrief}
                 >
                   导出诊断简报
@@ -1101,6 +1158,25 @@ const ProfilePage: React.FC = () => {
       </Card>
 
       {dataError && <div style={{ marginBottom: 12 }}><ErrorAlert message={dataError} onRetry={refreshAll} /></div>}
+      {!dataError && allSliceErrors.length > 0 && (
+        <div style={{ marginBottom: 12 }} data-testid="profile-partial-error-banner">
+          <Alert
+            type={hasCriticalSliceError ? 'error' : 'warning'}
+            showIcon
+            message={`部分学情数据加载失败：${allSliceErrors.map((e) => e.label).join('、')}`}
+            description={
+              hasCriticalSliceError
+                ? `失败模块已标为「加载失败/数据不可用」，不会按 0 次作答或无记录展示；在重试恢复前已暂停生成诊断简报。详情：${allSliceErrors.map((e) => `${e.label}（${e.detail}）`).join('；')}`
+                : `失败模块已标为「加载失败」，其余已成功数据可正常查看。详情：${allSliceErrors.map((e) => `${e.label}（${e.detail}）`).join('；')}`
+            }
+            action={
+              <Button size="small" data-testid="profile-partial-retry-btn" onClick={refreshAll}>
+                重试加载
+              </Button>
+            }
+          />
+        </div>
+      )}
 
       {/* 仅首次加载 / 切换学科时用整页 loading 占位；同一学科切换 7/30/90 天时保留已挂载的页签与图谱，
           避免无意义卸载重建公共图谱、ECharts 与证据面板（只刷新近期动态相关数据）。 */}
@@ -1131,6 +1207,16 @@ const ProfilePage: React.FC = () => {
                   showIcon
                   message="学情反馈加载失败"
                   description={`${feedbackError}（没有把失败当作无证据；其他已加载数据仍保留）`}
+                  action={<Button size="small" onClick={refreshAll}>重试</Button>}
+                />
+              </div>
+            ) : !hasLearningData && (statsError || wrongsError) ? (
+              <div data-testid="profile-critical-slice-error">
+                <Alert
+                  type="error"
+                  showIcon
+                  message="部分关键学情数据加载失败，暂无法确认当前作答与错题记录"
+                  description={`${criticalSliceErrors.map((e) => `${e.label}：${e.detail}`).join('；')}（未按 0 次作答或暂无记录处理）`}
                   action={<Button size="small" onClick={refreshAll}>重试</Button>}
                 />
               </div>
@@ -1332,37 +1418,54 @@ const ProfilePage: React.FC = () => {
                   >
                     <Row gutter={[12, 10]}>
                       <Col span={12}>
-                        <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>近 {days} 天正确率</div>
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 2 }}>
-                          <span style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-text)' }}>
-                            {accuracyText}
-                          </span>
-                          <span style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>
-                            作答 {totalAttempts} 次
-                          </span>
-                        </div>
-                        {accDelta != null && (
-                          <Tag color={accDelta >= 0 ? 'success' : 'error'} style={{ marginTop: 3, marginInlineEnd: 0, fontSize: 11 }}>
-                            近7天 {accDelta >= 0 ? '+' : ''}{Math.round(accDelta * 100)}%
-                          </Tag>
+                        <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>累计正确率（全历史）</div>
+                        {statsError || !quizStats ? (
+                          <div style={{ marginTop: 2 }} data-testid="profile-stats-error">
+                            <span style={{ fontSize: 15, fontWeight: 600, color: '#cf1322' }}>加载失败</span>
+                            <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>统计数据不可用</div>
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 2 }}>
+                              <span style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-text)' }}>
+                                {accuracyText}
+                              </span>
+                              <span style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>
+                                作答 {totalAttempts} 次{pendingSelfEval > 0 ? `（待判 ${pendingSelfEval}）` : ''}
+                              </span>
+                            </div>
+                            {accDelta != null && (
+                              <Tag color={accDelta >= 0 ? 'success' : 'error'} style={{ marginTop: 3, marginInlineEnd: 0, fontSize: 11 }}>
+                                近7天 {accDelta >= 0 ? '+' : ''}{Math.round(accDelta * 100)}%
+                              </Tag>
+                            )}
+                          </>
                         )}
                       </Col>
                       <Col span={12} style={{ borderLeft: '1px solid var(--color-border-light)', paddingLeft: 12 }}>
                         <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>已评估知识点</div>
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 4, marginTop: 2 }}>
-                          <span style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-text)' }}>
-                            {evaluated}
-                          </span>
-                          <span style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
-                            / {summary?.total_points ?? 0}
-                          </span>
-                        </div>
+                        {feedbackError || !summary ? (
+                          <div style={{ marginTop: 2, fontSize: 15, fontWeight: 600, color: '#cf1322' }}>加载失败</div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'baseline', gap: 4, marginTop: 2 }}>
+                            <span style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-text)' }}>
+                              {evaluated}
+                            </span>
+                            <span style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
+                              / {summary.total_points ?? 0}
+                            </span>
+                          </div>
+                        )}
                       </Col>
                       <Col span={12} style={{ borderTop: '1px solid var(--color-border-light)', paddingTop: 8 }}>
                         <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>复测转对</div>
-                        <div style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-success-text)', marginTop: 1 }}>
-                          {progress?.recovered_questions ?? 0} <span style={{ fontSize: 12, fontWeight: 400 }}>题</span>
-                        </div>
+                        {feedbackError || !progress ? (
+                          <div style={{ marginTop: 2, fontSize: 15, fontWeight: 600, color: '#cf1322' }}>加载失败</div>
+                        ) : (
+                          <div style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: 'var(--color-success-text)', marginTop: 1 }}>
+                            {progress.recovered_questions ?? 0} <span style={{ fontSize: 12, fontWeight: 400 }}>题</span>
+                          </div>
+                        )}
                       </Col>
                       <Col
                         span={12}
@@ -1370,12 +1473,19 @@ const ProfilePage: React.FC = () => {
                         onClick={() => setActiveTab('assets')}
                       >
                         <div style={{ fontSize: 11.5, color: 'var(--color-text-secondary)' }}>待清错题</div>
-                        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 1 }}>
-                          <span style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: wrongs.length > 0 ? '#d97706' : 'var(--color-text)' }}>
-                            {wrongs.length} <span style={{ fontSize: 12, fontWeight: 400 }}>道</span>
-                          </span>
-                          <span style={{ fontSize: 11, color: 'var(--color-primary)' }}>查看 →</span>
-                        </div>
+                        {wrongsError ? (
+                          <div style={{ marginTop: 1 }} data-testid="profile-wrongs-error">
+                            <span style={{ fontSize: 15, fontWeight: 600, color: '#cf1322' }}>加载失败</span>
+                            <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>错题数据不可用</div>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 1 }}>
+                            <span style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: wrongs.length > 0 ? '#d97706' : 'var(--color-text)' }}>
+                              {wrongs.length} <span style={{ fontSize: 12, fontWeight: 400 }}>道</span>
+                            </span>
+                            <span style={{ fontSize: 11, color: 'var(--color-primary)' }}>查看 →</span>
+                          </div>
+                        )}
                       </Col>
                     </Row>
 
@@ -1940,7 +2050,7 @@ const ProfilePage: React.FC = () => {
                     <Space size={6}>
                       <FileTextOutlined />
                       <span>错题与成果</span>
-                      {wrongs.length > 0 && <Badge count={wrongs.length} color="#f59e0b" size="small" />}
+                      {!wrongsError && wrongs.length > 0 && <Badge count={wrongs.length} color="#f59e0b" size="small" />}
                     </Space>
                   ),
                   children: (
@@ -1957,7 +2067,11 @@ const ProfilePage: React.FC = () => {
                           }
                           style={{ height: '100%' }}
                         >
-                          {wrongs.length === 0 ? (
+                          {wrongsError ? (
+                            <div data-testid="profile-assets-wrongs-error">
+                              <ErrorAlert message={`待清错题加载失败：${wrongsError}`} onRetry={refreshAll} />
+                            </div>
+                          ) : wrongs.length === 0 ? (
                             <EmptyBlock description="暂无待清错题。">
                               <Button size="small" onClick={() => navigate('/student')}>去做几道练习</Button>
                             </EmptyBlock>
@@ -2055,9 +2169,13 @@ const ProfilePage: React.FC = () => {
                             size="small"
                             type="inner"
                             title={<Space><FileTextOutlined />最近学习成果</Space>}
-                            extra={<Text type="secondary" style={{ fontSize: 12 }}>{artifacts.length} 项</Text>}
+                            extra={<Text type="secondary" style={{ fontSize: 12 }}>{artifactsError ? '加载失败' : `${artifacts.length} 项`}</Text>}
                           >
-                            {artifacts.length === 0 ? (
+                            {artifactsError ? (
+                              <div data-testid="profile-assets-artifacts-error">
+                                <ErrorAlert message={`学习成果加载失败：${artifactsError}`} onRetry={refreshAll} />
+                              </div>
+                            ) : artifacts.length === 0 ? (
                               <EmptyBlock description="在 AI 伴学里整理笔记或生成学习路线后会保存在这里。" />
                             ) : (
                               <>
@@ -2130,7 +2248,11 @@ const ProfilePage: React.FC = () => {
                               </Button>
                             }
                           >
-                            {memories.length === 0 ? (
+                            {memoryError ? (
+                              <div data-testid="profile-assets-memory-error">
+                                <ErrorAlert message={`学习记忆加载失败：${memoryError}`} onRetry={refreshAll} />
+                              </div>
+                            ) : memories.length === 0 ? (
                               <EmptyBlock description="助手还没有形成学习记忆，多提问或设置讲解偏好后会出现在这里。" />
                             ) : (
                               <List

@@ -78,6 +78,12 @@
   border: 1px solid #cbd5e1;
 }
 
+.diag-brief-badge.is-unavailable {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+
 .diag-brief-headline {
   margin: 0 0 12px;
   padding: 10px 12px;

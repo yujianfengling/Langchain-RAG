@@ -33,11 +33,21 @@ export interface DiagnosticBriefInput {
   feedback: StudentFeedbackSummary | null;
   feedbackError?: string | null;
   quizStats: BriefQuizStats | null;
-  wrongs: WrongQuestion[];
-  artifacts: ViewableArtifact[];
+  quizStatsError?: string | null;
+  wrongs: WrongQuestion[] | null;
+  wrongsError?: string | null;
+  artifacts: ViewableArtifact[] | null;
+  artifactsError?: string | null;
 }
 
-export type BriefScenario = 'empty' | 'low_sample' | 'normal';
+export type BriefScenario = 'empty' | 'low_sample' | 'normal' | 'unavailable';
+
+export interface BriefSliceStatus {
+  feedback: 'ok' | 'error';
+  quizStats: 'ok' | 'error';
+  wrongs: 'ok' | 'error';
+  artifacts: 'ok' | 'error';
+}
 
 export interface BriefStateDistribution {
   totalPoints: number;
@@ -111,29 +121,35 @@ export interface DiagnosticBriefModel {
   generatedAt: string;
   scenario: BriefScenario;
   scenarioLabel: string;
+  hasCriticalFailure: boolean;
+  sliceStatus: BriefSliceStatus;
+  unavailableSlices: string[];
   feedbackError: string | null;
+  quizStatsError: string | null;
+  wrongsError: string | null;
+  artifactsError: string | null;
   scopeSummary: string;
   scopeNote: string;
   headline: string;
   limitations: string[];
   overview: {
-    allTimeAttempts: number;
-    allTimeCorrect: number;
-    allTimeWrong: number;
-    allTimePending: number;
+    allTimeAttempts: number | null;
+    allTimeCorrect: number | null;
+    allTimeWrong: number | null;
+    allTimePending: number | null;
     allTimeAccuracyPct: number | null;
-    windowAttempts: number;
-    windowCorrect: number;
+    windowAttempts: number | null;
+    windowCorrect: number | null;
     windowAccuracyPct: number | null;
     recent7dDeltaPct: number | null;
-    recoveredQuestions: number;
-    pendingWrongsCount: number;
-    independentEvidenceTotal: number;
-    excludedTotal: number;
-    consolidatedPoints: number;
-    unverifiedPoints: number;
+    recoveredQuestions: number | null;
+    pendingWrongsCount: number | null;
+    independentEvidenceTotal: number | null;
+    excludedTotal: number | null;
+    consolidatedPoints: number | null;
+    unverifiedPoints: number | null;
   };
-  distribution: BriefStateDistribution;
+  distribution: BriefStateDistribution | null;
   recentEvidence: BriefEvidenceRow[];
   teacherFeedback: Array<{
     id: string;
@@ -249,89 +265,154 @@ function pretestJudgeLabel(kind?: string | null): string {
  */
 export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): DiagnosticBriefModel {
   const { feedback, quizStats, wrongs, artifacts, days } = input;
-  const kpList: StudentFeedbackPoint[] = feedback?.knowledge_points || [];
-  const distribution = computeDistribution(feedback);
-  const summary = feedback?.summary || null;
+  const feedbackUnavailable = Boolean(input.feedbackError) || !feedback;
+  const quizStatsUnavailable = Boolean(input.quizStatsError) || !quizStats;
+  const wrongsUnavailable = Boolean(input.wrongsError) || wrongs == null;
+  const artifactsUnavailable = Boolean(input.artifactsError) || artifacts == null;
 
-  const allTimeAttempts = Number(quizStats?.total_attempts ?? 0);
-  const allTimeCorrect = Number(quizStats?.correct ?? 0);
-  const allTimeWrong = Number(quizStats?.wrong ?? 0);
-  const allTimePending = Number(quizStats?.pending_self_eval ?? 0);
-  const allTimeAccuracyPct = quizStats?.accuracy != null ? Math.round(quizStats.accuracy * 100) : null;
+  const sliceStatus: BriefSliceStatus = {
+    feedback: feedbackUnavailable ? 'error' : 'ok',
+    quizStats: quizStatsUnavailable ? 'error' : 'ok',
+    wrongs: wrongsUnavailable ? 'error' : 'ok',
+    artifacts: artifactsUnavailable ? 'error' : 'ok',
+  };
 
-  const trendRows = feedback?.progress?.daily_trend || [];
-  const windowAttempts = trendRows.reduce((acc, r) => acc + Number(r.attempts || 0), 0);
-  const windowCorrect = trendRows.reduce((acc, r) => acc + Number(r.correct || 0), 0);
-  const windowAccuracyPct = windowAttempts > 0 ? Math.round((windowCorrect / windowAttempts) * 100) : null;
-  const recent7dDeltaPct = feedback?.progress?.accuracy_delta != null
+  const unavailableCriticalLabels: string[] = [];
+  if (feedbackUnavailable) unavailableCriticalLabels.push('学情反馈');
+  if (quizStatsUnavailable) unavailableCriticalLabels.push('作答统计');
+  if (wrongsUnavailable) unavailableCriticalLabels.push('待清错题');
+  const unavailableSlices = [
+    ...unavailableCriticalLabels,
+    ...(artifactsUnavailable ? ['学习成果'] : []),
+  ];
+  const hasCriticalFailure = unavailableCriticalLabels.length > 0;
+
+  const kpList: StudentFeedbackPoint[] = feedbackUnavailable ? [] : (feedback?.knowledge_points || []);
+  const distribution: BriefStateDistribution | null = feedbackUnavailable ? null : computeDistribution(feedback);
+  const summary = feedbackUnavailable ? null : (feedback?.summary || null);
+
+  const allTimeAttempts = quizStatsUnavailable ? null : Number(quizStats!.total_attempts ?? 0);
+  const allTimeCorrect = quizStatsUnavailable ? null : Number(quizStats!.correct ?? 0);
+  const allTimeWrong = quizStatsUnavailable ? null : Number(quizStats!.wrong ?? 0);
+  const allTimePending = quizStatsUnavailable ? null : Number(quizStats!.pending_self_eval ?? 0);
+  const allTimeAccuracyPct = quizStatsUnavailable || quizStats!.accuracy == null
+    ? null
+    : Math.round(quizStats!.accuracy * 100);
+
+  const trendRows = feedbackUnavailable ? [] : (feedback?.progress?.daily_trend || []);
+  const windowAttempts = feedbackUnavailable
+    ? null
+    : trendRows.reduce((acc, r) => acc + Number(r.attempts || 0), 0);
+  const windowCorrect = feedbackUnavailable
+    ? null
+    : trendRows.reduce((acc, r) => acc + Number(r.correct || 0), 0);
+  const windowAccuracyPct = (windowAttempts != null && windowAttempts > 0 && windowCorrect != null)
+    ? Math.round((windowCorrect / windowAttempts) * 100)
+    : null;
+  const recent7dDeltaPct = (!feedbackUnavailable && feedback?.progress?.accuracy_delta != null)
     ? Math.round(feedback.progress.accuracy_delta * 100)
     : null;
-  const recoveredQuestions = Number(feedback?.progress?.recovered_questions ?? 0);
+  const recoveredQuestions = feedbackUnavailable
+    ? null
+    : Number(feedback?.progress?.recovered_questions ?? 0);
 
-  const independentEvidenceTotal = Number(
-    summary?.evidence_total
-      ?? kpList.reduce((acc, p) => acc + Number(p.evidence_count || 0), 0),
-  );
-  const excludedTotal = Number(
-    summary?.excluded_total
-      ?? kpList.reduce((acc, p) => acc + Number((p as any).excluded_count || 0), 0),
-  );
-  const consolidatedPoints = Number(summary?.consolidated_points ?? distribution.mastered);
-  const unverifiedPoints = Number(summary?.unverified_points ?? 0);
+  const independentEvidenceTotal = feedbackUnavailable
+    ? null
+    : Number(
+      summary?.evidence_total
+        ?? kpList.reduce((acc, p) => acc + Number(p.evidence_count || 0), 0),
+    );
+  const excludedTotal = feedbackUnavailable
+    ? null
+    : Number(
+      summary?.excluded_total
+        ?? kpList.reduce((acc, p) => acc + Number((p as any).excluded_count || 0), 0),
+    );
+  const consolidatedPoints = feedbackUnavailable
+    ? null
+    : Number(summary?.consolidated_points ?? distribution?.mastered ?? 0);
+  const unverifiedPoints = feedbackUnavailable
+    ? null
+    : Number(summary?.unverified_points ?? 0);
 
-  const teacherFbRaw: TeacherFeedbackItem[] = feedback?.teacher_feedback || [];
-  const pretestRaw: PracticePretestFeedbackItem[] = feedback?.practice_pretest_feedback || [];
+  const safeWrongs: WrongQuestion[] = wrongsUnavailable ? [] : (wrongs || []);
+  const safeArtifacts: ViewableArtifact[] = artifactsUnavailable ? [] : (artifacts || []);
+  const pendingWrongsCount = wrongsUnavailable ? null : safeWrongs.length;
+
+  const teacherFbRaw: TeacherFeedbackItem[] = feedbackUnavailable ? [] : (feedback?.teacher_feedback || []);
+  const pretestRaw: PracticePretestFeedbackItem[] = feedbackUnavailable ? [] : (feedback?.practice_pretest_feedback || []);
 
   const hasAnyRecord = (
-    allTimeAttempts > 0
-    || distribution.evaluatedPoints > 0
-    || independentEvidenceTotal > 0
-    || wrongs.length > 0
+    (allTimeAttempts ?? 0) > 0
+    || (distribution?.evaluatedPoints ?? 0) > 0
+    || (independentEvidenceTotal ?? 0) > 0
+    || safeWrongs.length > 0
     || teacherFbRaw.length > 0
     || pretestRaw.length > 0
   );
 
   let scenario: BriefScenario = 'normal';
-  if (!hasAnyRecord) {
+  if (hasCriticalFailure) {
+    scenario = 'unavailable';
+  } else if (!hasAnyRecord) {
     scenario = 'empty';
   } else if (
-    independentEvidenceTotal < 3
-    || distribution.evaluatedPoints < 2
-    || (allTimeCorrect + allTimeWrong) < 3
-    || distribution.evaluatedPoints === 0
+    (independentEvidenceTotal ?? 0) < 3
+    || (distribution?.evaluatedPoints ?? 0) < 2
+    || ((allTimeCorrect ?? 0) + (allTimeWrong ?? 0)) < 3
+    || (distribution?.evaluatedPoints ?? 0) === 0
   ) {
     scenario = 'low_sample';
   }
 
-  const scenarioLabel = scenario === 'empty'
-    ? '暂无作答记录'
-    : scenario === 'low_sample'
-      ? '样本较少 · 初步诊断'
-      : '有效证据诊断';
+  const scenarioLabel = scenario === 'unavailable'
+    ? '部分数据不可用'
+    : scenario === 'empty'
+      ? '暂无作答记录'
+      : scenario === 'low_sample'
+        ? '样本较少 · 初步诊断'
+        : '有效证据诊断';
 
   // ---- 局限与口径诚实说明 ----
   const limitations: string[] = [];
-  if (input.feedbackError && !feedback) {
-    limitations.push(`部分学情反馈接口加载失败（${input.feedbackError}），下方仅展示当前已成功加载的本地数据，未加载部分不按 0 分处理。`);
+  if (feedbackUnavailable) {
+    limitations.push(
+      `学情反馈接口加载失败（${input.feedbackError || '未返回有效数据'}），知识点掌握分布、近期动态与错因画像暂不可用，不按 0 分或无记录处理。`,
+    );
+  }
+  if (quizStatsUnavailable) {
+    limitations.push(
+      `作答统计接口加载失败（${input.quizStatsError || '未返回有效数据'}），累计作答次数与正确率数据不可用，不按零值作答处理。`,
+    );
+  }
+  if (wrongsUnavailable) {
+    limitations.push(
+      `待清错题接口加载失败（${input.wrongsError || '未返回有效数据'}），待清错题数量与清单数据不可用，不按零道错题处理。`,
+    );
+  }
+  if (artifactsUnavailable) {
+    limitations.push(
+      `学习成果接口加载失败（${input.artifactsError || '未返回有效数据'}），学习成果清单暂不可用。`,
+    );
   }
   if (scenario === 'empty') {
     limitations.push('当前学科尚未产生可评估的作答记录；所有未评估知识点均保持「未评估」状态，不计作 0 分或薄弱。');
   } else if (scenario === 'low_sample') {
     limitations.push(
-      `当前独立有效证据仅 ${independentEvidenceTotal} 条（已评估知识点 ${distribution.evaluatedPoints} 个），`
+      `当前独立有效证据仅 ${independentEvidenceTotal ?? 0} 条（已评估知识点 ${distribution?.evaluatedPoints ?? 0} 个），`
       + '诊断结论属于初步估计，建议继续完成更多独立检测题后再复核。',
     );
   }
-  if (distribution.unassessedPoints > 0 && scenario !== 'empty') {
+  if (distribution && distribution.unassessedPoints > 0 && scenario !== 'empty') {
     limitations.push(`本学科仍有 ${distribution.unassessedPoints}/${distribution.totalPoints} 个知识点处于「未评估」，未测知识点不按 0 分计入掌握度。`);
   }
-  if (allTimePending > 0) {
+  if ((allTimePending ?? 0) > 0) {
     limitations.push(`有 ${allTimePending} 次作答处于「待判分/待自评」状态，未计入正确率分母，也不当作答错或 0 分。`);
   }
-  if (excludedTotal > 0) {
+  if ((excludedTotal ?? 0) > 0) {
     limitations.push(`有 ${excludedTotal} 次作答属于看答案后练习或单向从严排除记录，已保留在历史中但不计入独立掌握度。`);
   }
-  if (scenario !== 'empty' && consolidatedPoints === 0 && unverifiedPoints > 0) {
+  if (scenario !== 'empty' && scenario !== 'unavailable' && consolidatedPoints === 0 && (unverifiedPoints ?? 0) > 0) {
     limitations.push(`当前有 ${unverifiedPoints} 个知识点尚处于单日初学/待跨日验证阶段，需要间隔复测确认长期掌握。`);
   }
 
@@ -449,7 +530,7 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
   const errorCauses = (feedback?.error_causes || []).slice(0, 6);
 
   // ---- 待清错题（严格白名单字段，绝不读 correct_option_* / explanation / reference_answer）----
-  const pendingWrongs: BriefWrongRow[] = wrongs.slice(0, 8).map((w) => ({
+  const pendingWrongs: BriefWrongRow[] = safeWrongs.slice(0, 8).map((w) => ({
     questionId: w.question_id,
     stem: truncateText(w.stem, 90) || '错题',
     knowledgePoint: w.knowledge_point || '未标注知识点',
@@ -461,7 +542,7 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
     lastAttemptAt: w.last_attempt_at ? fmtDateTime(w.last_attempt_at) : null,
   }));
 
-  const nextAction = feedback?.next_action
+  const nextAction = !feedbackUnavailable && feedback?.next_action
     ? {
         label: feedback.next_action.label,
         concept: feedback.next_action.concept,
@@ -469,12 +550,23 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
       }
     : null;
 
-  const learningChain = (feedback?.learning_chain || []).slice(0, 6);
-  const forgettingAlerts = (feedback?.forgetting_alerts || []).slice(0, 6);
+  const learningChain = feedbackUnavailable ? [] : (feedback?.learning_chain || []).slice(0, 6);
+  const forgettingAlerts = feedbackUnavailable ? [] : (feedback?.forgetting_alerts || []).slice(0, 6);
 
   // ---- 确定性可执行复习建议（零大模型）----
   const actionTips: string[] = [];
-  if (scenario === 'empty') {
+  if (scenario === 'unavailable') {
+    actionTips.push(
+      `关键学情数据加载失败（${unavailableCriticalLabels.join('、')}），请先返回个人学情页点击「重试」确认数据完整后再导出正式诊断简报。`,
+    );
+    if (!wrongsUnavailable && pendingWrongs.length > 0) {
+      actionTips.push(`已成功获取 ${safeWrongs.length} 道待清错题，可先在「任务与复习」中进行原题重做。`);
+    }
+    if (!feedbackUnavailable && forgettingAlerts.length > 0) {
+      const topNames = forgettingAlerts.slice(0, 3).map((a) => a.knowledge_point).join('、');
+      actionTips.push(`当前可确认的遗忘复测提醒：${topNames}，建议按期回访复测。`);
+    }
+  } else if (scenario === 'empty') {
     actionTips.push('先进入「AI 伴学」围绕当前学科的基础知识点完成 2–3 道独立检测题，建立首批有效学情证据。');
     if (unassessedPointNames.length > 0) {
       actionTips.push(`可优先从本学科待评估知识点开始：${unassessedPointNames.slice(0, 4).join('、')}。`);
@@ -483,7 +575,7 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
   } else {
     if (pendingWrongs.length > 0) {
       actionTips.push(
-        `优先清理 ${wrongs.length} 道待清错题：在「任务与复习」或「错题与成果」中先进行「原题重做」（不要提前看答案），答错再看解析并补做同考点新题。`,
+        `优先清理 ${safeWrongs.length} 道待清错题：在「任务与复习」或「错题与成果」中先进行「原题重做」（不要提前看答案），答错再看解析并补做同考点新题。`,
       );
     }
     if (forgettingAlerts.length > 0) {
@@ -501,9 +593,9 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
         `近期最高频错因为「${top.label}」（占比 ${Math.round(top.ratio * 100)}%）：${top.advice || '做题前先重点自检该类失误。'}`,
       );
     }
-    if (scenario === 'low_sample' || distribution.unassessedPoints > 0) {
+    if (scenario === 'low_sample' || (distribution && distribution.unassessedPoints > 0)) {
       actionTips.push(
-        `当前样本仍有限（未评估知识点 ${distribution.unassessedPoints} 个），建议跨日完成 1–2 轮独立检测，使掌握度评估更稳健。`,
+        `当前样本仍有限（未评估知识点 ${distribution?.unassessedPoints ?? 0} 个），建议跨日完成 1–2 轮独立检测，使掌握度评估更稳健。`,
       );
     }
     if (actionTips.length === 0) {
@@ -511,7 +603,7 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
     }
   }
 
-  const briefArtifacts: BriefArtifactRow[] = artifacts.slice(0, 5).map((a) => ({
+  const briefArtifacts: BriefArtifactRow[] = safeArtifacts.slice(0, 5).map((a) => ({
     id: a.id,
     kindLabel: a.kind_label || a.kind,
     title: a.title,
@@ -521,13 +613,18 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
   }));
 
   const scopeSummary = `近期动态：近 ${days} 天 · 长期掌握：全历史独立证据`;
-  const scopeNote = feedback?.statistics_scope?.note
+  const baseScopeNote = (!feedbackUnavailable && feedback?.statistics_scope?.note)
     || '长期掌握度与累计作答基于本学科全历史记录；近期动态与错因分布基于所选时间窗；练习观察与看答案后练习不计入正式成绩或独立掌握度。';
+  const scopeNote = unavailableSlices.length > 0
+    ? `${baseScopeNote}（当前存在接口加载失败项，已标为「数据不可用」，未按零值填充。）`
+    : baseScopeNote;
 
-  const headline = feedback?.headline
-    || (scenario === 'empty'
-      ? `「${input.subjectName}」暂无作答记录，完成首批练习后将生成完整学情画像。`
-      : `「${input.subjectName}」已汇集 ${allTimeAttempts} 次真实作答记录。`);
+  const headline = scenario === 'unavailable'
+    ? `「${input.subjectName}」部分关键数据加载失败（${unavailableCriticalLabels.join('、')}），暂无法形成完整诊断结论，请重试后再导出。`
+    : (feedback?.headline
+      || (scenario === 'empty'
+        ? `「${input.subjectName}」暂无作答记录，完成首批练习后将生成完整学情画像。`
+        : `「${input.subjectName}」已汇集 ${allTimeAttempts ?? 0} 次真实作答记录。`));
 
   return {
     snapshotKey: input.snapshotKey,
@@ -539,7 +636,13 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
     generatedAt: fmtDateTime(input.generatedAt || feedback?.generated_at),
     scenario,
     scenarioLabel,
+    hasCriticalFailure,
+    sliceStatus,
+    unavailableSlices,
     feedbackError: input.feedbackError || null,
+    quizStatsError: input.quizStatsError || null,
+    wrongsError: input.wrongsError || null,
+    artifactsError: input.artifactsError || null,
     scopeSummary,
     scopeNote,
     headline,
@@ -555,7 +658,7 @@ export function buildDiagnosticBriefModel(input: DiagnosticBriefInput): Diagnost
       windowAccuracyPct,
       recent7dDeltaPct,
       recoveredQuestions,
-      pendingWrongsCount: wrongs.length,
+      pendingWrongsCount,
       independentEvidenceTotal,
       excludedTotal,
       consolidatedPoints,
@@ -599,14 +702,42 @@ export function buildBriefMarkdown(m: DiagnosticBriefModel): string {
   }
 
   lines.push('## 一、学情总览与掌握分布');
-  lines.push(`- 累计作答：${m.overview.allTimeAttempts} 次（对 ${m.overview.allTimeCorrect} / 错 ${m.overview.allTimeWrong}${m.overview.allTimePending > 0 ? ` / 待判分 ${m.overview.allTimePending}` : ''}），累计正确率：${m.overview.allTimeAccuracyPct != null ? `${m.overview.allTimeAccuracyPct}%` : '—（暂无已判分样本）'}`);
-  lines.push(`- 近 ${m.days} 天作答：${m.overview.windowAttempts} 次，近期正确率：${m.overview.windowAccuracyPct != null ? `${m.overview.windowAccuracyPct}%` : '—'}`);
-  lines.push(`- 知识点分布（共 ${m.distribution.totalPoints} 个，已评估 ${m.distribution.evaluatedPoints} 个）：已巩固 ${m.distribution.mastered} · 巩固中 ${m.distribution.developing} · 待复习 ${m.distribution.forgetting} · 优先巩固 ${m.distribution.weak} · 未评估 ${m.distribution.unassessed}`);
-  lines.push(`- 复测转对：${m.overview.recoveredQuestions} 题 · 当前待清错题：${m.overview.pendingWrongsCount} 道`);
+  if (m.sliceStatus.quizStats === 'error' || m.overview.allTimeAttempts == null) {
+    lines.push('- 累计作答：数据不可用（作答统计接口加载失败）');
+  } else {
+    const pendingCount = m.overview.allTimePending ?? 0;
+    const accLabel = m.overview.allTimeAccuracyPct != null
+      ? `${m.overview.allTimeAccuracyPct}%`
+      : pendingCount > 0
+        ? `待判分（暂无已判分样本，待判分 ${pendingCount} 次）`
+        : '—（暂无已判分样本）';
+    lines.push(
+      `- 累计作答：${m.overview.allTimeAttempts} 次（对 ${m.overview.allTimeCorrect ?? 0} / 错 ${m.overview.allTimeWrong ?? 0}${pendingCount > 0 ? ` / 待判分 ${pendingCount}` : ''}），累计正确率：${accLabel}`,
+    );
+  }
+  if (m.sliceStatus.feedback === 'error' || m.overview.windowAttempts == null) {
+    lines.push(`- 近 ${m.days} 天作答：数据不可用（学情反馈接口加载失败）`);
+  } else {
+    lines.push(`- 近 ${m.days} 天作答：${m.overview.windowAttempts} 次，近期正确率：${m.overview.windowAccuracyPct != null ? `${m.overview.windowAccuracyPct}%` : '—'}`);
+  }
+  if (m.sliceStatus.feedback === 'error' || !m.distribution) {
+    lines.push('- 知识点分布：数据不可用（学情反馈接口加载失败）');
+  } else {
+    lines.push(`- 知识点分布（共 ${m.distribution.totalPoints} 个，已评估 ${m.distribution.evaluatedPoints} 个）：已巩固 ${m.distribution.mastered} · 巩固中 ${m.distribution.developing} · 待复习 ${m.distribution.forgetting} · 优先巩固 ${m.distribution.weak} · 未评估 ${m.distribution.unassessed}`);
+  }
+  const recoveredText = m.sliceStatus.feedback === 'error' || m.overview.recoveredQuestions == null
+    ? '数据不可用'
+    : `${m.overview.recoveredQuestions} 题`;
+  const pendingWrongsText = m.sliceStatus.wrongs === 'error' || m.overview.pendingWrongsCount == null
+    ? '数据不可用'
+    : `${m.overview.pendingWrongsCount} 道`;
+  lines.push(`- 复测转对：${recoveredText} · 当前待清错题：${pendingWrongsText}`);
   lines.push('');
 
   lines.push('## 二、关键学习证据');
-  if (m.recentEvidence.length === 0) {
+  if (m.sliceStatus.feedback === 'error') {
+    lines.push('- 关键学习证据：数据不可用（学情反馈接口加载失败）。');
+  } else if (m.recentEvidence.length === 0) {
     lines.push('- 暂无近期作答证据。');
   } else {
     m.recentEvidence.forEach((ev) => {
@@ -630,7 +761,9 @@ export function buildBriefMarkdown(m: DiagnosticBriefModel): string {
   lines.push('');
 
   lines.push('## 三、薄弱点与错因画像');
-  if (m.weakPoints.length === 0) {
+  if (m.sliceStatus.feedback === 'error') {
+    lines.push('- 薄弱知识点与错因画像：数据不可用（学情反馈接口加载失败）。');
+  } else if (m.weakPoints.length === 0) {
     lines.push('- 暂无已评估的薄弱知识点。');
   } else {
     m.weakPoints.forEach((wp) => {
@@ -644,7 +777,11 @@ export function buildBriefMarkdown(m: DiagnosticBriefModel): string {
       lines.push(`- **${ec.label}**：${ec.count} 次（${Math.round(ec.ratio * 100)}%）${ec.advice ? ` — ${ec.advice}` : ''}`);
     });
   }
-  if (m.pendingWrongs.length > 0) {
+  if (m.sliceStatus.wrongs === 'error') {
+    lines.push('');
+    lines.push('### 待清错题摘要（不含标准答案）');
+    lines.push('- 待清错题：数据不可用（错题列表接口加载失败）。');
+  } else if (m.pendingWrongs.length > 0) {
     lines.push('');
     lines.push('### 待清错题摘要（不含标准答案）');
     m.pendingWrongs.forEach((w) => {
@@ -661,6 +798,17 @@ export function buildBriefMarkdown(m: DiagnosticBriefModel): string {
     lines.push(`- 第 ${step.step_no} 步（${step.phase_label}）**${step.concept}**：${step.action_label} — ${step.reason}`);
   });
   m.actionTips.forEach((tip) => lines.push(`- ${tip}`));
+  if (m.sliceStatus.artifacts === 'error') {
+    lines.push('');
+    lines.push('### 近期已保存学习成果');
+    lines.push('- 学习成果列表：数据不可用（接口加载失败）。');
+  } else if (m.artifacts.length > 0) {
+    lines.push('');
+    lines.push('### 近期已保存学习成果');
+    m.artifacts.forEach((a) => {
+      lines.push(`- [${a.kindLabel}] ${a.title}${a.updatedAt ? `（更新于 ${a.updatedAt}）` : ''}${a.stale ? ' · 关联资料已更新' : ''}`);
+    });
+  }
   lines.push('');
   lines.push('---');
   lines.push('*说明：本简报由前端基于个人已授权可见学情记录实时生成，未调用大模型；练习观察不计入正式成绩，不含他人信息、标准答案与教师私有资料。*');

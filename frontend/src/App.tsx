@@ -89,6 +89,7 @@ const AppRoutes: React.FC = () => {
   const routeKey = (
     location.pathname === '/me'
     || location.pathname === '/student'
+    || location.pathname === '/student/tasks'
     || location.pathname === '/teacher'
   )
     ? location.pathname

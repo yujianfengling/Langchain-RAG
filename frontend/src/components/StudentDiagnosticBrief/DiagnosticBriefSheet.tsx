@@ -11,7 +11,12 @@ interface DiagnosticBriefSheetProps {
  * 纯语义 HTML/CSS 学情诊断简报正文：屏幕预览与 A4 打印/PDF 共用同一组件。
  */
 const DiagnosticBriefSheet: React.FC<DiagnosticBriefSheetProps> = ({ model, testId }) => {
-  const { overview, distribution } = model;
+  const { overview, distribution, sliceStatus } = model;
+  const statsError = sliceStatus.quizStats === 'error' || overview.allTimeAttempts == null;
+  const feedbackError = sliceStatus.feedback === 'error' || !distribution;
+  const wrongsError = sliceStatus.wrongs === 'error' || overview.pendingWrongsCount == null;
+  const artifactsError = sliceStatus.artifacts === 'error';
+  const pendingCount = overview.allTimePending ?? 0;
 
   return (
     <article
@@ -58,64 +63,98 @@ const DiagnosticBriefSheet: React.FC<DiagnosticBriefSheetProps> = ({ model, test
           <div className="diag-brief-kpi-card">
             <div className="diag-brief-kpi-label">累计正确率（全历史）</div>
             <div className="diag-brief-kpi-value" data-testid="brief-kpi-accuracy">
-              {overview.allTimeAccuracyPct != null ? `${overview.allTimeAccuracyPct}%` : '—'}
+              {statsError
+                ? '数据不可用'
+                : overview.allTimeAccuracyPct != null
+                  ? `${overview.allTimeAccuracyPct}%`
+                  : pendingCount > 0
+                    ? '待判分'
+                    : '—'}
             </div>
             <div className="diag-brief-kpi-sub">
-              累计 {overview.allTimeAttempts} 次（对 {overview.allTimeCorrect} / 错 {overview.allTimeWrong}
-              {overview.allTimePending > 0 ? ` / 待判 ${overview.allTimePending}` : ''}）
+              {statsError
+                ? '作答统计接口加载失败（暂未纳入统计）'
+                : (
+                  <>
+                    累计 {overview.allTimeAttempts} 次（对 {overview.allTimeCorrect ?? 0} / 错 {overview.allTimeWrong ?? 0}
+                    {pendingCount > 0 ? ` / 待判 ${pendingCount}` : ''}）
+                  </>
+                )}
             </div>
           </div>
 
           <div className="diag-brief-kpi-card">
             <div className="diag-brief-kpi-label">近 {model.days} 天动态</div>
             <div className="diag-brief-kpi-value" data-testid="brief-kpi-window">
-              {overview.windowAccuracyPct != null ? `${overview.windowAccuracyPct}%` : '—'}
+              {feedbackError
+                ? '数据不可用'
+                : overview.windowAccuracyPct != null
+                  ? `${overview.windowAccuracyPct}%`
+                  : '—'}
             </div>
             <div className="diag-brief-kpi-sub">
-              窗口内 {overview.windowAttempts} 次作答
-              {overview.recent7dDeltaPct != null
-                ? ` · 近7天 ${overview.recent7dDeltaPct >= 0 ? '+' : ''}${overview.recent7dDeltaPct}%`
-                : ''}
+              {feedbackError
+                ? '学情反馈接口加载失败'
+                : (
+                  <>
+                    窗口内 {overview.windowAttempts ?? 0} 次作答
+                    {overview.recent7dDeltaPct != null
+                      ? ` · 近7天 ${overview.recent7dDeltaPct >= 0 ? '+' : ''}${overview.recent7dDeltaPct}%`
+                      : ''}
+                  </>
+                )}
             </div>
           </div>
 
           <div className="diag-brief-kpi-card">
             <div className="diag-brief-kpi-label">已评估知识点</div>
             <div className="diag-brief-kpi-value" data-testid="brief-kpi-evaluated">
-              {distribution.evaluatedPoints} / {distribution.totalPoints}
+              {feedbackError ? '数据不可用' : `${distribution.evaluatedPoints} / ${distribution.totalPoints}`}
             </div>
             <div className="diag-brief-kpi-sub">
-              独立有效证据 {overview.independentEvidenceTotal} 条 · 复测转对 {overview.recoveredQuestions} 题
+              {feedbackError
+                ? '知识点掌握分布加载失败'
+                : `独立有效证据 ${overview.independentEvidenceTotal ?? 0} 条 · 复测转对 ${overview.recoveredQuestions ?? 0} 题`}
             </div>
           </div>
 
           <div className="diag-brief-kpi-card">
             <div className="diag-brief-kpi-label">当前待清错题</div>
             <div className="diag-brief-kpi-value" data-testid="brief-kpi-wrongs">
-              {overview.pendingWrongsCount} 道
+              {wrongsError ? '数据不可用' : `${overview.pendingWrongsCount} 道`}
             </div>
             <div className="diag-brief-kpi-sub">
-              {overview.excludedTotal > 0
-                ? `另含 ${overview.excludedTotal} 次看答案后/排除记录`
-                : '按最近一次独立/复测结果统计'}
+              {wrongsError
+                ? '错题列表接口加载失败（暂未纳入统计）'
+                : (overview.excludedTotal ?? 0) > 0
+                  ? `另含 ${overview.excludedTotal} 次看答案后/排除记录`
+                  : '按最近一次独立/复测结果统计'}
             </div>
           </div>
         </div>
 
-        <div className="diag-brief-dist-row" data-testid="brief-state-distribution">
-          <span className="diag-brief-dist-pill is-mastered">已巩固：{distribution.mastered}</span>
-          <span className="diag-brief-dist-pill is-developing">巩固中：{distribution.developing}</span>
-          <span className="diag-brief-dist-pill is-forgetting">待复习：{distribution.forgetting}</span>
-          <span className="diag-brief-dist-pill is-weak">优先巩固：{distribution.weak}</span>
-          <span className="diag-brief-dist-pill is-unassessed">未评估：{distribution.unassessed}</span>
-        </div>
+        {feedbackError ? (
+          <div className="diag-brief-muted" data-testid="brief-state-distribution" style={{ marginTop: 6 }}>
+            知识点掌握分布：数据不可用（学情反馈接口加载失败）。
+          </div>
+        ) : (
+          <div className="diag-brief-dist-row" data-testid="brief-state-distribution">
+            <span className="diag-brief-dist-pill is-mastered">已巩固：{distribution.mastered}</span>
+            <span className="diag-brief-dist-pill is-developing">巩固中：{distribution.developing}</span>
+            <span className="diag-brief-dist-pill is-forgetting">待复习：{distribution.forgetting}</span>
+            <span className="diag-brief-dist-pill is-weak">优先巩固：{distribution.weak}</span>
+            <span className="diag-brief-dist-pill is-unassessed">未评估：{distribution.unassessed}</span>
+          </div>
+        )}
         <div className="diag-brief-muted" style={{ marginTop: 6 }}>{model.scopeNote}</div>
       </section>
 
       {/* 二、关键学习证据 */}
       <section className="diag-brief-section">
         <h2 className="diag-brief-section-title">二、关键学习证据</h2>
-        {model.recentEvidence.length === 0 ? (
+        {feedbackError ? (
+          <div className="diag-brief-muted">关键学习证据：数据不可用（学情反馈接口加载失败，请重试后查看）。</div>
+        ) : model.recentEvidence.length === 0 ? (
           <div className="diag-brief-muted">当前暂无已记录的近期作答证据。</div>
         ) : (
           <ul className="diag-brief-list" data-testid="brief-evidence-list">
@@ -177,7 +216,9 @@ const DiagnosticBriefSheet: React.FC<DiagnosticBriefSheetProps> = ({ model, test
       {/* 三、薄弱点、前置溯因与错因画像 */}
       <section className="diag-brief-section">
         <h2 className="diag-brief-section-title">三、薄弱知识点与错因画像</h2>
-        {model.weakPoints.length === 0 ? (
+        {feedbackError ? (
+          <div className="diag-brief-muted">薄弱知识点与错因画像：数据不可用（学情反馈接口加载失败）。</div>
+        ) : model.weakPoints.length === 0 ? (
           <div className="diag-brief-muted">
             {model.unassessedPointNames.length > 0
               ? `当前所有知识点尚未评估（包括：${model.unassessedPointNames.slice(0, 6).join('、')}${model.unassessedPointNames.length > 6 ? ' 等' : ''}），暂不判定为薄弱。`
@@ -255,7 +296,14 @@ const DiagnosticBriefSheet: React.FC<DiagnosticBriefSheetProps> = ({ model, test
           </>
         )}
 
-        {model.pendingWrongs.length > 0 && (
+        {wrongsError ? (
+          <>
+            <h3 className="diag-brief-subsection-title">待清错题摘要（不含标准答案与解析）</h3>
+            <div className="diag-brief-muted" data-testid="brief-wrongs-unavailable">
+              待清错题列表：数据不可用（错题列表接口加载失败，暂未纳入统计）。
+            </div>
+          </>
+        ) : model.pendingWrongs.length > 0 && (
           <>
             <h3 className="diag-brief-subsection-title">待清错题摘要（不含标准答案与解析）</h3>
             <ul className="diag-brief-list" data-testid="brief-wrongs-list">
@@ -331,7 +379,12 @@ const DiagnosticBriefSheet: React.FC<DiagnosticBriefSheetProps> = ({ model, test
           ))}
         </ul>
 
-        {model.artifacts.length > 0 && (
+        {artifactsError ? (
+          <>
+            <h3 className="diag-brief-subsection-title">近期已保存学习成果</h3>
+            <div className="diag-brief-muted">学习成果列表：数据不可用（接口加载失败）。</div>
+          </>
+        ) : model.artifacts.length > 0 && (
           <>
             <h3 className="diag-brief-subsection-title">近期已保存学习成果</h3>
             <ul className="diag-brief-list">

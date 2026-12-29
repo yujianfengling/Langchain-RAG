@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert, Button, Card, Collapse, Dropdown, Empty, List, Modal, Select, Space, Spin,
@@ -10,6 +10,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import { useAuth } from '../context/AuthContext';
 import { useCourse } from '../context/CourseContext';
 import { describeError } from '../utils/errors';
 import {
@@ -120,6 +121,7 @@ const changesToText = (adj: PlanAdjustment): string[] => {
 const TasksPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { user: authUser } = useAuth();
   const ctx = useCourse();
 
   const [home, setHome] = useState<LearningHome | null>(null);
@@ -131,14 +133,38 @@ const TasksPage: React.FC = () => {
   const [failed, setFailed] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   /** 任务页自己的学科筛选：默认全部，并支持 URL ?subject= 保持返回来源一致 */
-  const [subjectFilter, setSubjectFilter] = useState(() => searchParams.get('subject') || '');
+  const urlSubjectParam = searchParams.get('subject') || '';
+  const [subjectFilter, setSubjectFilter] = useState(() => urlSubjectParam);
+  const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
   const [explainWrong, setExplainWrong] = useState<WrongQuestion | null>(null);
 
+  const activeUserId = authUser?.id ?? null;
+  const currentScopeKey = `${activeUserId || ''}|${subjectFilter}`;
+  const loadSeqRef = useRef(0);
+  const activeScopeRef = useRef(currentScopeKey);
+  activeScopeRef.current = currentScopeKey;
+  const lastScopeKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  // 浏览器前进/后退或外部路由切换带入新 ?subject= 时同步筛选器
+  useEffect(() => {
+    setSubjectFilter((prev) => (prev === urlSubjectParam ? prev : urlSubjectParam));
+  }, [urlSubjectParam]);
+
   const handleSubjectFilterChange = (val: string) => {
-    setSubjectFilter(val);
+    const nextVal = String(val || '');
+    setSubjectFilter(nextVal);
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (val) next.set('subject', val);
+      if (nextVal) next.set('subject', nextVal);
       else next.delete('subject');
       return next;
     }, { replace: true });
@@ -149,6 +175,30 @@ const TasksPage: React.FC = () => {
   ), [subjectFilter]);
 
   const load = useCallback(async () => {
+    const reqScopeKey = `${activeUserId || ''}|${subjectFilter}`;
+    // 防止已卸载组件或异步操作（完成/改期/应用调整）持有旧作用域闭包时清空新学科或卡死 loading
+    if (!mountedRef.current || activeScopeRef.current !== reqScopeKey) return;
+    const seq = ++loadSeqRef.current;
+    const isCurrent = () => (
+      mountedRef.current
+      && seq === loadSeqRef.current
+      && activeScopeRef.current === reqScopeKey
+    );
+
+    // 切换学科或切换账号时，立即清空上一作用域的所有旧数据，杜绝在途或局部失败时跨科/跨号残留
+    if (lastScopeKeyRef.current !== reqScopeKey) {
+      lastScopeKeyRef.current = reqScopeKey;
+      setHome(null);
+      setBuckets(null);
+      setWrongs([]);
+      setReviews([]);
+      setAssignments([]);
+      setAdjustments([]);
+      setFailed([]);
+      setExplainWrong(null);
+      setLoadedScopeKey(null);
+    }
+
     setLoading(true);
     const sid = subjectFilter || undefined;
     const params = sid ? { subject_id: sid } : {};
@@ -163,6 +213,9 @@ const TasksPage: React.FC = () => {
         settle(listMyAssignments(), null as ApiResponse<{ assignments: StudentAssignment[] }> | null, '作业', failures),
         settle(adjPromise, null as { data?: PlanAdjustment[] } | null, '计划调整', failures),
       ]);
+      // 仅当本次请求仍属于最新代次且学科/账号未变时才写回状态（丢弃乱序晚到的旧响应）
+      if (!isCurrent()) return;
+
       const rawTasks = taskRes?.data;
       let nextBuckets: TaskBuckets | null = null;
       if (rawTasks && !Array.isArray(rawTasks)) {
@@ -180,10 +233,14 @@ const TasksPage: React.FC = () => {
       setAssignments(asgRes?.data?.assignments ?? []);
       setAdjustments(adjRes?.data ?? []);
       setFailed(failures);
+      setLoadedScopeKey(reqScopeKey);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [subjectFilter]);
+  }, [subjectFilter, activeUserId]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -193,6 +250,8 @@ const TasksPage: React.FC = () => {
   }, [load]);
 
   const items = useMemo<UnifiedItem[]>(() => {
+    // 作用域未对齐（刚切学科/账号在途）时不展示旧数据
+    if (loadedScopeKey !== currentScopeKey) return [];
     const today = dayjs().format('YYYY-MM-DD');
     const subjectName = (sid?: string | null): string => {
       if (!sid) return '个人资料';
@@ -215,6 +274,7 @@ const TasksPage: React.FC = () => {
     const coveredKp = new Set<string>();
     // 教师布置的作业（含已发布/已关闭）以 assignments 列表为权威呈现，
     // 避免 learning_tasks 中同步物化的 teacher_assignment 任务重复展示或被误当作自主任务改期。
+    const assignmentsLoadedOk = !failed.includes('作业');
     const knownAssignmentIds = new Set(assignments.map((a) => a.id).filter(Boolean));
 
     const asgSeen = new Set<string>();
@@ -248,15 +308,16 @@ const TasksPage: React.FC = () => {
 
     const addTask = (t: StudentTask) => {
       if (!t || !t.id || t.status === 'COMPLETED') return;
+      if (subjectFilter && t.subject_id !== subjectFilter) return;
       if (taskSeen.has(t.id)) return;
       // 教师作业物化行由上方 assignment 卡片统一承接（不重复出现、不允许误点改期/走错路由）
       if (t.source === 'teacher_assignment' && t.assignment_id) {
-        if (knownAssignmentIds.has(t.assignment_id) || assignments.length > 0) return;
+        if (knownAssignmentIds.has(t.assignment_id) || assignmentsLoadedOk) return;
       }
       taskSeen.add(t.id);
       // 复习去重会丢掉 review 行：FSRS 到期日以 review_tasks 为准，别用计划任务的旧日期
       const rv = t.task_type === 'REVIEW' && t.knowledge_point_id
-        ? reviews.find((r) => r.knowledge_point_id === t.knowledge_point_id && r.status === 'PENDING')
+        ? reviews.find((r) => r.knowledge_point_id === t.knowledge_point_id && r.status === 'PENDING' && (!subjectFilter || r.subject_id === subjectFilter))
         : undefined;
       const dueRaw = rv?.due_date || t.planned_date;
       const due = dueRaw ? String(dueRaw).slice(0, 10) : null;
@@ -286,6 +347,7 @@ const TasksPage: React.FC = () => {
     const reviewSeen = new Set<string>();
     for (const r of reviews) {
       if (!r || !r.id) continue;
+      if (subjectFilter && r.subject_id !== subjectFilter) continue;
       if (r.knowledge_point_id && coveredKp.has(r.knowledge_point_id)) continue;
       if (reviewSeen.has(r.id)) continue;
       reviewSeen.add(r.id);
@@ -310,6 +372,7 @@ const TasksPage: React.FC = () => {
     const wrongSeen = new Set<string>();
     for (const w of wrongs) {
       if (!w || !w.question_id) continue;
+      if (subjectFilter && w.subject_id !== subjectFilter) continue;
       if (wrongSeen.has(w.question_id)) continue;
       wrongSeen.add(w.question_id);
       const wSid = w.subject_id || null;
@@ -330,7 +393,7 @@ const TasksPage: React.FC = () => {
       });
     }
     return out;
-  }, [buckets, home, assignments, reviews, wrongs, subjectFilter, ctx.courses, ctx.personalSubjects]);
+  }, [loadedScopeKey, currentScopeKey, failed, buckets, home, assignments, reviews, wrongs, subjectFilter, ctx.courses, ctx.personalSubjects]);
 
   const todayStr = dayjs().format('YYYY-MM-DD');
   const overdueItems = useMemo(() => items.filter((i) => i.overdue), [items]);
@@ -339,7 +402,10 @@ const TasksPage: React.FC = () => {
   const futureItems = useMemo(
     () => items.filter((i) => !i.overdue && !!i.due && i.due > todayStr), [items, todayStr]);
   const pendingAdjustments = useMemo(
-    () => adjustments.filter((a) => a.status === 'PROPOSED'), [adjustments]);
+    () => (loadedScopeKey !== currentScopeKey
+      ? []
+      : adjustments.filter((a) => a.status === 'PROPOSED' && (!subjectFilter || !a.subject_id || a.subject_id === subjectFilter))),
+    [loadedScopeKey, currentScopeKey, adjustments, subjectFilter]);
 
   const actionLabel = (it: UnifiedItem): string => {
     if (it.kind === 'assignment') {
@@ -438,7 +504,7 @@ const TasksPage: React.FC = () => {
     try {
       await completeTask(it.task.id, it.task.estimated_minutes || undefined);
       message.success('已标记完成');
-      await load();
+      await loadRef.current();
     } catch (e) {
       message.error(describeError(e, '完成失败，请重试'));
     }
@@ -451,7 +517,7 @@ const TasksPage: React.FC = () => {
     try {
       await rescheduleTask(it.task.id, newDate, '学生手动改期');
       message.success('已改到 ' + newDate);
-      await load();
+      await loadRef.current();
     } catch (e) {
       message.error(describeError(e, '改期失败，请重试'));
     }
@@ -461,7 +527,7 @@ const TasksPage: React.FC = () => {
     try {
       await applyAdjustment(adj.id, !!adj.requires_confirmation);
       message.success('调整已应用');
-      await load();
+      await loadRef.current();
     } catch (e) {
       message.error(describeError(e, '应用失败，请重试'));
     }
@@ -485,7 +551,7 @@ const TasksPage: React.FC = () => {
     try {
       await rejectAdjustment(adj.id);
       message.success('已忽略该建议');
-      await load();
+      await loadRef.current();
     } catch (e) {
       message.error(describeError(e, '操作失败，请重试'));
     }
@@ -495,6 +561,9 @@ const TasksPage: React.FC = () => {
     if (it.kind === 'assignment') {
       if (it.assignment?.purpose === 'remedial') return <Tag color="purple">教师补弱作业</Tag>;
       if (it.assignment?.targeted) return <Tag color="geekblue">教师定向作业</Tag>;
+      return <Tag color="blue">教师作业</Tag>;
+    }
+    if (it.kind === 'task' && it.task?.source === 'teacher_assignment' && it.task.assignment_id) {
       return <Tag color="blue">教师作业</Tag>;
     }
     if (it.kind === 'review') return <Tag color="cyan">自主复习</Tag>;
@@ -578,10 +647,10 @@ const TasksPage: React.FC = () => {
         {actionLabel(it)}
       </Button>,
     ];
-    if (canComplete(it)) {
+    if (canComplete(it) && !(it.task?.source === 'teacher_assignment' && it.task.assignment_id)) {
       nodes.push(<Button key="done" type="text" icon={<CheckOutlined />} onClick={() => onComplete(it)}>标记完成</Button>);
     }
-    if (it.kind === 'task') {
+    if (it.kind === 'task' && !(it.task?.source === 'teacher_assignment' && it.task.assignment_id)) {
       nodes.push(
         <Dropdown key="defer" menu={{ items: deferItems, onClick: ({ key }) => onReschedule(it, key) }}>
           <Button type="text" icon={<CalendarOutlined />}>改期</Button>
@@ -645,27 +714,29 @@ const TasksPage: React.FC = () => {
         <Space className="page-actions" wrap>
           <Select
             allowClear
+            data-testid="tasks-subject-select"
             value={subjectFilter || undefined}
             placeholder="全部学科"
             style={{ minWidth: 180 }}
             options={ctx.subjects.map((s) => ({ value: s.subject_id, label: s.name }))}
             onChange={(value) => handleSubjectFilterChange(String(value || ''))}
           />
-          <Button type="text" icon={<ReloadOutlined />} aria-label="刷新任务" onClick={() => load()} />
+          <Button type="text" icon={<ReloadOutlined />} aria-label="刷新任务" data-testid="tasks-refresh-btn" onClick={() => load()} />
         </Space>
       </header>
 
       {failed.length > 0 && (
         <Alert
+          data-testid="tasks-partial-error-banner"
           type="warning" showIcon style={{ marginBottom: 12 }}
           message={'部分内容加载失败：' + failed.join('、')}
           description="其余内容已正常显示，可点重试再拉取一次。"
-          action={<Button icon={<SyncOutlined />} onClick={() => load()}>重试</Button>}
+          action={<Button icon={<SyncOutlined />} data-testid="tasks-retry-btn" onClick={() => load()}>重试</Button>}
         />
       )}
       {ctx.forbidden && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={ctx.forbidden} />}
 
-      {loading ? (
+      {loading || loadedScopeKey !== currentScopeKey ? (
         <div style={{ display: 'flex', justifyContent: 'center', padding: 64 }}><Spin tip="正在加载任务…" /></div>
       ) : (
         <>
@@ -755,11 +826,11 @@ const TasksPage: React.FC = () => {
       )}
 
       <WrongQuestionExplainModal
-        open={Boolean(explainWrong)}
+        open={Boolean(explainWrong) && loadedScopeKey === currentScopeKey}
         wrong={explainWrong}
         subjectId={explainWrong?.subject_id || subjectFilter || undefined}
         onClose={() => setExplainWrong(null)}
-        onRevealed={() => { void load(); }}
+        onRevealed={() => { void loadRef.current(); }}
         onRedo={(w) => gotoRedoWrong(w)}
         onSameKpPractice={(w) => gotoSameKpWrong(w)}
       />

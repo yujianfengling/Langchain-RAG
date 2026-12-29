@@ -88,6 +88,22 @@ function makePdfBuffer(lines) {
   return buf;
 }
 
+function inspectPdf(pdfPath) {
+  const py = [
+    'import sys, json, fitz',
+    'doc = fitz.open(sys.argv[1])',
+    'pages = []',
+    'for p in doc:',
+    '    r = p.rect',
+    '    txt = (p.get_text("text") or "").strip()',
+    '    pages.append({"width": round(r.width, 1), "height": round(r.height, 1), "chars": len(txt), "text": txt})',
+    'print(json.dumps({"page_count": len(doc), "pages": pages}, ensure_ascii=False))',
+    'doc.close()',
+  ].join('\n');
+  const raw = execFileSync(PYTHON_BIN, ['-c', py, pdfPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return JSON.parse(raw);
+}
+
 async function shot(page, filename) {
   const out = path.join(SHOT_DIR, filename);
   await page.screenshot({ path: out, fullPage: true });
@@ -108,7 +124,7 @@ async function attachGuards(page, tag, buckets) {
   page.on('response', (res) => {
     const url = res.url();
     const status = res.status();
-    if (status >= 500 && url.includes('/api/')) {
+    if (status >= 500 && url.includes('/api/') && res.headers()['x-e2e-injected-error'] !== '1') {
       buckets.serverErrors.push(`[${tag}] ${status} ${url}`);
     }
   });
@@ -436,39 +452,104 @@ async function createAuthedContext(browser, token, tag, buckets) {
     await pT1.locator('.ant-drawer-close').click();
     await drawer.waitFor({ state: 'hidden', timeout: 8000 });
 
-    // 发布定向补弱作业（只发给失分生 S1）
+    // 发布定向补弱作业（只发给失分生 S1），并捕获本次发布产生的精确作业 ID 与标题
     await pT1.locator('button:has-text("一键发布为补弱作业")').click();
     const modal = pT1.locator('.ant-modal-content').last();
     await modal.waitFor({ timeout: 8000 });
     await modal.locator('label:has-text("仅分层派发给失分")').click();
-    await modal.locator('button:has-text("确认发布")').click();
+    const [publishResp] = await Promise.all([
+      pT1.waitForResponse((r) => r.url().includes('/api/teacher/review-plans/') && r.url().endsWith('/publish') && r.request().method() === 'POST', { timeout: 15000 }),
+      modal.locator('button:has-text("确认发布")').click(),
+    ]);
+    const publishJson = await publishResp.json();
+    const publishedAsgId = publishJson?.data?.assignment?.id || '';
+    const publishedAsgTitle = publishJson?.data?.assignment?.title || '';
+    const targetStudentIds = publishJson?.data?.assignment?.target_student_ids || [];
     await pT1.waitForURL((u) => u.pathname === '/teacher' && u.searchParams.get('section') === 'assignments', { timeout: 15000 });
-    assert('B7_remedial_assignment_published', true);
+    assert('B7_remedial_assignment_published',
+      publishResp.status() === 200
+      && Boolean(publishedAsgId && publishedAsgTitle)
+      && targetStudentIds.includes(s1Id)
+      && !targetStudentIds.includes(s2Id),
+      `assignmentId=${publishedAsgId} title=${publishedAsgTitle} targets=${targetStudentIds.length}`,
+    );
 
-    // ==================== FLOW C：定向补弱作业隔离（S1 收到且不重复、区分教师与自主；S2 不可见；非本课教师 403） ====================
+    // ==================== FLOW C：定向补弱作业精确 ID 隔离（S1 恰好收到一次且不重复；S2 列表与直接请求均不可访问；教材访问权限防存在性探测） ====================
+    const s1AsgList = (await api('/api/student/assignments', { token: tokS1 })).json?.data?.assignments || [];
+    const s1RemedialMatches = s1AsgList.filter((a) => a.id === publishedAsgId);
+    assert('C1a_s1_api_receives_exact_remedial_id_once',
+      s1RemedialMatches.length === 1
+      && s1RemedialMatches[0].purpose === 'remedial'
+      && s1RemedialMatches[0].targeted === true,
+      `matches=${s1RemedialMatches.length} id=${publishedAsgId}`,
+    );
+
     await pS1.goto(`${BASE}/student/tasks?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
-    await pS1.locator('text=教师补弱作业').waitFor({ timeout: 15000 });
-    const s1TaskCount = await pS1.locator('[data-testid^="task-asg-item-"]').count();
+    const exactAsgLocator = pS1.getByTestId(`task-asg-item-${publishedAsgId}`);
+    await exactAsgLocator.waitFor({ timeout: 15000 });
+    const exactAsgCount = await exactAsgLocator.count();
+    const titleOccurrences = await pS1.locator('.task-list .ant-list-item', { hasText: publishedAsgTitle }).count();
     const s1PageText = await pS1.locator('.app-page').innerText();
-    assert('C1_s1_sees_remedial_once_with_teacher_tag', s1TaskCount >= 1 && s1PageText.includes('教师补弱作业'));
+    assert('C1_s1_sees_remedial_once_with_teacher_tag',
+      exactAsgCount === 1
+      && titleOccurrences === 1
+      && s1PageText.includes('教师补弱作业')
+      && s1PageText.includes(publishedAsgTitle),
+      `exactAsgCount=${exactAsgCount} titleOccurrences=${titleOccurrences}`,
+    );
     await shot(pS1, '05_s1_tasks_remedial_received.png');
 
-    // S2 视角：看不到定向补弱作业，且直接请求 teacher_only 课件 403、pages/status 不泄露私有文件名
+    // S2 视角：列表与页面均不可见该作业 ID，直接请求 /api/student/assignments/{id} 返回 403
+    const s2AsgList = (await api('/api/student/assignments', { token: tokS2 })).json?.data?.assignments || [];
+    const s2DirectRemedial = await api(`/api/student/assignments/${encodeURIComponent(publishedAsgId)}`, { token: tokS2 });
+    assert('C2a_s2_api_list_and_direct_remedial_blocked',
+      !s2AsgList.some((a) => a.id === publishedAsgId) && s2DirectRemedial.status === 403,
+      `listHas=${s2AsgList.some((a) => a.id === publishedAsgId)} directStatus=${s2DirectRemedial.status}`,
+    );
+
     const { context: ctxS2, page: pS2 } = await createAuthedContext(browser, tokS2, 'S2', guards);
     await pS2.goto(`${BASE}/student/tasks?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
     await pS2.waitForTimeout(800);
+    const s2ExactCount = await pS2.getByTestId(`task-asg-item-${publishedAsgId}`).count();
     const s2Text = await pS2.locator('.app-page').innerText();
-    assert('C2_s2_does_not_see_targeted_remedial', !s2Text.includes('教师补弱作业') && !s2Text.includes('讲评补弱'));
-    const s2PrivResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('f:' + privName)}`, { token: tokS2 });
-    const s2Status = await api(`/api/knowledge/${cA.subject_id}/pages/status`, { token: tokS2 });
-    const t2Resolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('f:' + sharedName)}`, { token: tokT2 });
-    assert('C3_three_role_privacy_enforced',
-      s2PrivResolve.status === 403
-      && !JSON.stringify(s2Status.json).includes(privName)
-      && t2Resolve.status === 403,
+    assert('C2_s2_does_not_see_targeted_remedial',
+      s2ExactCount === 0
+      && !s2Text.includes(publishedAsgTitle)
+      && !s2Text.includes('教师补弱作业')
+      && !s2Text.includes('讲评补弱'),
     );
 
-    // ==================== FLOW D：学生个人学情诊断简报（正常 / 无记录 / 切科隔离 / 真实 A4 PDF 打印） ====================
+    // 三角色隔离 + 学生端 pages/resolve 不可区分性（不存在 / 已删除 / 跨课程 / teacher_only 响应完全一致）
+    const s2PrivResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('f:' + privName)}`, { token: tokS2 });
+    const s2PrivMatResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('m:' + upPriv.json.data.id)}`, { token: tokS2 });
+    const s2NonexistMatResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('m:nonexistent_' + sfx)}`, { token: tokS2 });
+    const s2CrossMatResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('m:' + upB.json.data.id)}`, { token: tokS2 });
+    const s2DeletedMatResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('m:' + deletedMatId)}`, { token: tokS2 });
+    const s2PublicResolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('f:' + sharedName)}`, { token: tokS2 });
+    const s2Status = await api(`/api/knowledge/${cA.subject_id}/pages/status`, { token: tokS2 });
+    const t2Resolve = await api(`/api/knowledge/${cA.subject_id}/pages/resolve?doc_id=${encodeURIComponent('f:' + sharedName)}`, { token: tokT2 });
+    const studentDeniedBodies = new Set([
+      JSON.stringify(s2PrivResolve.json),
+      JSON.stringify(s2PrivMatResolve.json),
+      JSON.stringify(s2NonexistMatResolve.json),
+      JSON.stringify(s2CrossMatResolve.json),
+      JSON.stringify(s2DeletedMatResolve.json),
+    ]);
+    assert('C3_three_role_privacy_enforced',
+      s2PrivResolve.status === 403
+      && s2PrivMatResolve.status === 403
+      && s2NonexistMatResolve.status === 403
+      && s2CrossMatResolve.status === 403
+      && s2DeletedMatResolve.status === 403
+      && studentDeniedBodies.size === 1
+      && s2PublicResolve.status === 200
+      && s2PublicResolve.json?.data?.status === 'ready'
+      && !JSON.stringify(s2Status.json).includes(privName)
+      && t2Resolve.status === 403,
+      `uniqueDeniedBodies=${studentDeniedBodies.size}`,
+    );
+
+    // ==================== FLOW D：学生个人学情诊断简报（正常 / 真实 A4 PDF 内容与分页核验 / 切科隔离 / 无记录） ====================
     await pS1.goto(`${BASE}/me?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
     const briefBtn = pS1.getByTestId('profile-open-brief-btn');
     await briefBtn.waitFor({ timeout: 15000 });
@@ -488,7 +569,7 @@ async function createAuthedContext(browser, token, tag, buckets) {
     );
     await shot(pS1, '06_s1_brief_preview_course_a.png');
 
-    // 验证打印 Portal 已挂载到 body 并生成真实 A4 PDF（检查非空 & 正常分页）
+    // 验证打印 Portal 已挂载到 body 并生成真实 A4 PDF，且用 PyMuPDF 核验 PDF 正文内容、分页与脱敏
     const hasPortal = await pS1.evaluate(() => (
       document.body.classList.contains('zhixue-printing-brief')
       && Boolean(document.querySelector('body > .diag-brief-print-portal [data-testid="diagnostic-brief-print-sheet"]'))
@@ -498,6 +579,28 @@ async function createAuthedContext(browser, token, tag, buckets) {
     await pS1.pdf({ path: pdfPath, format: 'A4', printBackground: true });
     const pdfSize = fs.statSync(pdfPath).size;
     assert('D3_real_a4_pdf_generated', pdfSize > 10000, `size=${pdfSize}B path=${pdfPath}`);
+
+    const pdfInfo = inspectPdf(pdfPath);
+    const pdfFullText = pdfInfo.pages.map((p) => p.text).join('\n');
+    const allPagesA4 = pdfInfo.pages.every((p) => Math.abs(p.width - 595) < 5 && Math.abs(p.height - 842) < 5);
+    const noBlankPages = pdfInfo.pages.every((p) => p.chars >= 20);
+    assert('D3b_pdf_content_pagination_and_privacy_verified',
+      pdfInfo.page_count >= 1
+      && pdfInfo.page_count <= 6
+      && allPagesA4
+      && noBlankPages
+      && pdfFullText.includes('个人学情诊断简报')
+      && pdfFullText.includes('学生甲')
+      && pdfFullText.includes(`七上数学_${sfx}`)
+      && pdfFullText.includes('学情总览与掌握分布')
+      && pdfFullText.includes('可执行复习建议')
+      && pdfFullText.includes('未调用大模型')
+      && !pdfFullText.includes('SECRET_EXPLANATION_Q1')
+      && !pdfFullText.includes('SECRET_EXPLANATION_Q3')
+      && !pdfFullText.includes(privName)
+      && !pdfFullText.includes('学生乙'),
+      `pages=${pdfInfo.page_count} pageChars=[${pdfInfo.pages.map((p) => p.chars).join(',')}]`,
+    );
 
     // 关闭弹窗，切换到课程 B，重新打开简报 → 绝不混入课程 A 数据
     await pS1.locator('.ant-modal-footer button').filter({ hasText: /关\s*闭/ }).last().click();
@@ -514,8 +617,9 @@ async function createAuthedContext(browser, token, tag, buckets) {
       && !briefBText.includes(`七上数学_${sfx}`)
       && !briefBText.includes('SECRET_EXPLANATION_Q3'),
     );
+    await pS1.locator('.ant-modal-footer button').filter({ hasText: /关\s*闭/ }).last().click();
 
-    // 无记录学生 S3 视角：生成空记录简报，正确率显示 — 而非 0%，有清晰局限与起步建议
+    // 无记录学生 S3 视角（独立上下文）：生成空记录简报，正确率显示 — 而非 0%，有清晰局限与起步建议
     const { context: ctxS3, page: pS3 } = await createAuthedContext(browser, tokS3, 'S3', guards);
     await pS3.goto(`${BASE}/me?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
     await pS3.waitForFunction(() => {
@@ -537,6 +641,245 @@ async function createAuthedContext(browser, token, tag, buckets) {
       `scenario=${s3Scenario} acc=${s3Acc}`,
     );
     await shot(pS3, '08_s3_empty_brief.png');
+
+    // ==================== FLOW E：真实页面快速切科、请求乱序返回与局部失败隔离（TasksPage） ====================
+    await pS1.goto(`${BASE}/student/tasks?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
+    await pS1.getByTestId(`task-asg-item-${publishedAsgId}`).waitFor({ timeout: 15000 });
+
+    // E1: 延迟课程 A 的任务/作业/错题/复习响应（800ms），点击刷新后立即在 80ms 内切到课程 B → 课程 A 晚到响应绝不覆盖课程 B
+    let delayCourseA = true;
+    let delayedAssignmentsOnce = false;
+    const raceHandler = async (route) => {
+      const url = route.request().url();
+      const isTaskSlice = url.includes('/api/student/home')
+        || url.includes('/api/student/tasks')
+        || url.includes('/api/quiz/reviews')
+        || url.includes('/api/quiz/wrong')
+        || url.includes('/api/student/assignments');
+      if (delayCourseA && isTaskSlice) {
+        const isSubA = url.includes(`subject_id=${encodeURIComponent(cA.subject_id)}`)
+          || (url.includes('/api/student/assignments') && !delayedAssignmentsOnce);
+        if (isSubA) {
+          if (url.includes('/api/student/assignments')) delayedAssignmentsOnce = true;
+          const resp = await route.fetch();
+          await new Promise((r) => setTimeout(r, 850));
+          await route.fulfill({ response: resp });
+          return;
+        }
+      }
+      await route.continue();
+    };
+    await pS1.route('**/api/**', raceHandler);
+
+    await pS1.getByTestId('tasks-refresh-btn').click();
+    await pS1.waitForTimeout(80);
+    // 在课程 A 慢请求尚未返回时，通过页面学科下拉框快速切换到课程 B
+    await pS1.getByTestId('tasks-subject-select').click();
+    await pS1.locator('.ant-select-item-option').filter({ hasText: `强化数学_${sfx}` }).click();
+    await pS1.getByTestId(`task-wrong-redo-${q3.id}`).waitFor({ timeout: 15000 });
+    // 故意等待 1100ms 让早先发出的课程 A 延迟响应全部落地，确认没有覆盖课程 B 视图
+    await pS1.waitForTimeout(1100);
+    delayCourseA = false;
+    await pS1.unroute('**/api/**', raceHandler);
+
+    const bWrongStillVisible = await pS1.getByTestId(`task-wrong-redo-${q3.id}`).count();
+    const aAsgLeakedIntoB = await pS1.getByTestId(`task-asg-item-${publishedAsgId}`).count();
+    const bPageText = await pS1.locator('.app-page').innerText();
+    assert('E1_tasks_rapid_switch_out_of_order_no_overwrite',
+      bWrongStillVisible === 1
+      && aAsgLeakedIntoB === 0
+      && bPageText.includes(`P4-B1-${sfx}`)
+      && !bPageText.includes(publishedAsgTitle),
+      `bWrong=${bWrongStillVisible} aAsg=${aAsgLeakedIntoB}`,
+    );
+
+    // E2: 切回课程 A 时仅 /api/quiz/wrong 失败（500）→ 不得残留课程 B 错题，且显式提示错题失败并支持重试恢复
+    let failCourseAWrongs = true;
+    const wrongFailHandler = async (route) => {
+      const url = route.request().url();
+      if (failCourseAWrongs && url.includes('/api/quiz/wrong') && url.includes(encodeURIComponent(cA.subject_id))) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          headers: { 'x-e2e-injected-error': '1' },
+          body: JSON.stringify({ detail: 'Simulated wrongs API outage' }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await pS1.route('**/api/quiz/wrong*', wrongFailHandler);
+
+    await pS1.getByTestId('tasks-subject-select').click();
+    await pS1.locator('.ant-select-item-option').filter({ hasText: `七上数学_${sfx}` }).click();
+    await pS1.getByTestId('tasks-partial-error-banner').waitFor({ timeout: 15000 });
+    await pS1.getByTestId(`task-asg-item-${publishedAsgId}`).waitFor({ timeout: 15000 });
+    const partialBannerText = await pS1.getByTestId('tasks-partial-error-banner').innerText();
+    const leakedBWrong = await pS1.getByTestId(`task-wrong-redo-${q3.id}`).count();
+    assert('E2_tasks_partial_failure_isolates_previous_subject_and_alerts',
+      partialBannerText.includes('错题') && leakedBWrong === 0,
+      `banner=${partialBannerText.slice(0, 60)} leakedBWrong=${leakedBWrong}`,
+    );
+
+    // 取消故障注入并点击重试 → 警告消失、恢复正常
+    failCourseAWrongs = false;
+    await pS1.unroute('**/api/quiz/wrong*', wrongFailHandler);
+    await pS1.getByTestId('tasks-retry-btn').click();
+    await pS1.getByTestId('tasks-partial-error-banner').waitFor({ state: 'hidden', timeout: 15000 });
+    assert('E3_tasks_partial_failure_recovers_on_retry', true);
+
+    // ==================== FLOW F：个人学情页关键接口局部失败 → 绝不误报零值/无记录、禁止导出并可重试恢复 ====================
+    let injectStats500 = true;
+    let injectWrongs500 = false;
+    const profileFaultHandler = async (route) => {
+      const url = route.request().url();
+      if (injectStats500 && url.includes('/api/quiz/stats')) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          headers: { 'x-e2e-injected-error': '1' },
+          body: JSON.stringify({ detail: 'Simulated quiz stats outage' }),
+        });
+        return;
+      }
+      if (injectWrongs500 && url.includes('/api/quiz/wrong')) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          headers: { 'x-e2e-injected-error': '1' },
+          body: JSON.stringify({ detail: 'Simulated wrongs outage' }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await pS1.route('**/api/quiz/**', profileFaultHandler);
+
+    await pS1.goto(`${BASE}/me?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
+    await pS1.getByTestId('profile-partial-error-banner').waitFor({ timeout: 15000 });
+    await pS1.getByTestId('profile-stats-error').waitFor({ timeout: 10000 });
+    const statsBannerText = await pS1.getByTestId('profile-partial-error-banner').innerText();
+    const statsCardText = await pS1.getByTestId('profile-priority-card').innerText();
+    const briefBlockedOnStats = await pS1.getByTestId('profile-open-brief-btn').isDisabled();
+    const blockedReasonStats = await pS1.getByTestId('profile-open-brief-btn').getAttribute('data-brief-blocked-reason');
+    assert('F1_profile_stats_failure_blocks_brief_and_never_shows_zero_attempts',
+      statsBannerText.includes('作答统计')
+      && statsCardText.includes('加载失败')
+      && !statsCardText.includes('作答 0 次')
+      && briefBlockedOnStats
+      && blockedReasonStats === 'slice_error',
+      `disabled=${briefBlockedOnStats} reason=${blockedReasonStats}`,
+    );
+    await shot(pS1, '09_s1_profile_partial_failure_blocked.png');
+
+    // 再测错题接口失败（作答统计恢复，但错题 500）→ 概览与「错题与成果」均报加载失败、不报 0 道/暂无待清错题、简报仍受限
+    injectStats500 = false;
+    injectWrongs500 = true;
+    await pS1.getByTestId('profile-partial-retry-btn').click();
+    await pS1.getByTestId('profile-wrongs-error').waitFor({ timeout: 15000 });
+    const briefBlockedOnWrongs = await pS1.getByTestId('profile-open-brief-btn').isDisabled();
+    await pS1.locator('.ant-tabs-tab', { hasText: '错题与成果' }).click();
+    await pS1.getByTestId('profile-assets-wrongs-error').waitFor({ timeout: 10000 });
+    const assetsErrText = await pS1.getByTestId('profile-assets-wrongs-error').innerText();
+    assert('F2_profile_wrongs_failure_blocks_brief_and_shows_assets_error',
+      briefBlockedOnWrongs && assetsErrText.includes('待清错题加载失败'),
+    );
+
+    // 恢复接口并点击重试 → 警告消失、简报按钮重新启用并可正常打开
+    injectWrongs500 = false;
+    await pS1.unroute('**/api/quiz/**', profileFaultHandler);
+    await pS1.getByTestId('profile-partial-retry-btn').click();
+    await pS1.getByTestId('profile-partial-error-banner').waitFor({ state: 'hidden', timeout: 15000 });
+    await pS1.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="profile-open-brief-btn"]');
+      return Boolean(b && !b.hasAttribute('disabled'));
+    }, { timeout: 15000 });
+    assert('F3_profile_partial_failure_recovers_and_reenables_brief', true);
+
+    // ==================== FLOW G：同一浏览器上下文内切换账号（S1 退出 → S2 登录 → S3 登录）数据完全隔离 ====================
+    // 绝不新建浏览器上下文，直接在刚刚浏览过 S1 数据的 ctxS1/pS1 内真实展开顶栏点击退出并登录非目标学生 S2
+    const switchAccountInSamePage = async (username) => {
+      const navTab = pS1.getByTestId('nav-tab');
+      if ((await navTab.count()) > 0 && (await navTab.getAttribute('aria-expanded')) !== 'true') {
+        await navTab.click();
+        await pS1.waitForTimeout(350);
+      }
+      await pS1.locator('.app-account-trigger').first().click();
+      await pS1.locator('.ant-dropdown-menu-item').filter({ hasText: /退出登录/ }).click();
+      const loginUserInput = pS1.locator('input[autocomplete="username"]').first();
+      await loginUserInput.waitFor({ timeout: 15000 });
+      await loginUserInput.fill(username);
+      await pS1.locator('input[autocomplete="current-password"]').first().fill(pass);
+      await pS1.locator('button:has-text("进入学生学习空间")').click();
+      await pS1.waitForURL((u) => u.pathname === '/me', { timeout: 15000 });
+    };
+
+    // G1–G3: S1 → S2（已掌握生、非定向补弱目标、未加入课程 B）
+    await switchAccountInSamePage(s2User);
+    await pS1.goto(`${BASE}/me?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
+    await pS1.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="profile-open-brief-btn"]');
+      return Boolean(b && !b.hasAttribute('disabled'));
+    }, { timeout: 15000 });
+
+    const switchedS2MeText = await pS1.locator('.app-page').innerText();
+    assert('G1_same_browser_switch_profile_shows_s2_only',
+      switchedS2MeText.includes('学生乙')
+      && !switchedS2MeText.includes('学生甲')
+      && !switchedS2MeText.includes(`合并同类项速记_${sfx}`)
+      && !switchedS2MeText.includes(`强化数学_${sfx}`),
+    );
+
+    // 同一浏览器内切换账号后打开简报 → 必须是 S2（100% 正确率、0 错题），零 S1 残留
+    await pS1.getByTestId('profile-open-brief-btn').click();
+    const switchedS2Brief = pS1.getByTestId('diagnostic-brief-preview');
+    await switchedS2Brief.waitFor({ timeout: 10000 });
+    const switchedS2Acc = await switchedS2Brief.getByTestId('brief-kpi-accuracy').innerText();
+    const switchedS2BriefText = await switchedS2Brief.innerText();
+    assert('G2_same_browser_switch_brief_zero_s1_bleed',
+      switchedS2Acc.trim() === '100%'
+      && switchedS2BriefText.includes('学生乙')
+      && !switchedS2BriefText.includes('学生甲')
+      && !switchedS2BriefText.includes(`合并同类项速记_${sfx}`),
+      `acc=${switchedS2Acc}`,
+    );
+    await pS1.locator('.ant-modal-footer button').filter({ hasText: /关\s*闭/ }).last().click();
+
+    // 同一浏览器内跳转任务页（含全部学科视图）→ S1 的定向补弱作业与课程 B 错题全部彻底清空
+    await pS1.goto(`${BASE}/student/tasks`, { waitUntil: 'networkidle' });
+    await pS1.waitForTimeout(800);
+    const switchedAsgCount = await pS1.getByTestId(`task-asg-item-${publishedAsgId}`).count();
+    const switchedWrongCount = await pS1.getByTestId(`task-wrong-redo-${q3.id}`).count();
+    const switchedTasksText = await pS1.locator('.app-page').innerText();
+    assert('G3_same_browser_switch_tasks_zero_s1_bleed',
+      switchedAsgCount === 0
+      && switchedWrongCount === 0
+      && !switchedTasksText.includes(publishedAsgTitle)
+      && !switchedTasksText.includes(`P4-B1-${sfx}`),
+      `asg=${switchedAsgCount} wrong=${switchedWrongCount}`,
+    );
+    await shot(pS1, '10_same_browser_switched_to_s2.png');
+
+    // G4: 同一浏览器继续从 S2 切换到无记录生 S3 → 简报严格切为 empty 且无 S1/S2 残留
+    await switchAccountInSamePage(s3User);
+    await pS1.goto(`${BASE}/me?subject=${encodeURIComponent(cA.subject_id)}`, { waitUntil: 'networkidle' });
+    await pS1.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="profile-open-brief-btn"]');
+      return Boolean(b && !b.hasAttribute('disabled'));
+    }, { timeout: 15000 });
+    await pS1.getByTestId('profile-open-brief-btn').click();
+    const switchedS3Brief = pS1.getByTestId('diagnostic-brief-preview');
+    await switchedS3Brief.waitFor({ timeout: 10000 });
+    const switchedS3Scenario = await switchedS3Brief.getAttribute('data-scenario');
+    const switchedS3Text = await switchedS3Brief.innerText();
+    assert('G4_same_browser_switch_s2_to_s3_empty_brief_isolated',
+      switchedS3Scenario === 'empty'
+      && switchedS3Text.includes('无记录生丙')
+      && !switchedS3Text.includes('学生甲')
+      && !switchedS3Text.includes('学生乙'),
+      `scenario=${switchedS3Scenario}`,
+    );
+    await pS1.locator('.ant-modal-footer button').filter({ hasText: /关\s*闭/ }).last().click();
 
     await ctxS1.close();
     await ctxT1.close();

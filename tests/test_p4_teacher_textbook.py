@@ -308,3 +308,120 @@ def test_p4_review_plan_textbook_source_and_targeted_remedial_publish():
         s2_list = client.get("/api/student/assignments", headers=h_s2).json()["data"]["assignments"]
         assert all(a["id"] != asg_id for a in s2_list)
         assert client.get(f"/api/student/assignments/{asg_id}", headers=h_s2).status_code == 403
+
+
+def test_p4_pages_resolve_student_indistinguishable_for_nonexistent_cross_course_and_teacher_only():
+    """学生端调用 /pages/resolve 时，不存在、跨课程、已删除、teacher_only 的 m:<id> 与 f:<name>
+    必须返回完全一致的状态码与脱敏响应体，绝不暴露受限资料存在性或文件名元数据；
+    同时保留授课教师的 deleted / index_not_ready / ready 区分能力与学生正常预览可见资料能力。
+    """
+    mastery_service._get_db().close()
+    sfx = uuid.uuid4().hex[:8]
+    with TestClient(app) as client:
+        t_id, h_t = _register_and_login(client, f"p4ora_t_{sfx}", "张老师")
+        auth_service.grant_role(t_id, auth_service.ROLE_TEACHER, reason="p4_rework")
+        s1_id, h_s1 = _register_and_login(client, f"p4ora_s1_{sfx}", "在班生")
+
+        c1 = client.post("/api/teacher/courses", headers=h_t, json={"title": f"课程甲_{sfx}"}).json()["data"]
+        c2 = client.post("/api/teacher/courses", headers=h_t, json={"title": f"课程乙_{sfx}"}).json()["data"]
+        cls1 = client.post(f"/api/teacher/courses/{c1['id']}/classes", headers=h_t, json={"name": "一班"}).json()["data"]
+        assert client.post("/api/student/courses/join", headers=h_s1, json={"code": cls1["join_code"]}).status_code == 200
+
+        sub1 = c1["subject_id"]
+        pub_name = f"student_ok_{sfx}.pdf"
+        priv_name = f"teacher_secret_{sfx}.pdf"
+        del_name = f"deleted_file_{sfx}.pdf"
+        other_course_name = f"course2_file_{sfx}.pdf"
+
+        with mock.patch.object(knowledge_service, "rebuild_subject_knowledge", return_value={"ok": True}):
+            m_pub = teaching_service.upload_material(
+                t_id, c1["id"], _make_pdf_bytes(["Visible P1"]), pub_name, visibility="students",
+            )
+            m_priv = teaching_service.upload_material(
+                t_id, c1["id"], _make_pdf_bytes(["Secret P1"]), priv_name, visibility="teacher_only",
+            )
+            m_del = teaching_service.upload_material(
+                t_id, c1["id"], _make_pdf_bytes(["Deleted P1"]), del_name, visibility="students",
+            )
+            m_c2 = teaching_service.upload_material(
+                t_id, c2["id"], _make_pdf_bytes(["Other Course P1"]), other_course_name, visibility="students",
+            )
+            teaching_service.delete_material(t_id, c1["id"], m_del["id"])
+
+        # 1) 学生探测 4 类受限/无效 m:<id>：必须状态码与响应体完全一致（均 403 且不可区分）
+        r_nonexistent = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"m:nonexistent_{sfx}"},
+        )
+        r_cross_course = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"m:{m_c2['id']}"},
+        )
+        r_deleted = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"m:{m_del['id']}"},
+        )
+        r_teacher_only = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"m:{m_priv['id']}"},
+        )
+        # 2) 学生探测 f:<name>（不存在 vs teacher_only）同样必须完全一致
+        r_f_nonexistent = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"f:ghost_{sfx}.pdf"},
+        )
+        r_f_teacher_only = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"f:{priv_name}"},
+        )
+
+        probed = [r_nonexistent, r_cross_course, r_deleted, r_teacher_only, r_f_nonexistent, r_f_teacher_only]
+        for resp in probed:
+            assert resp.status_code == 403, f"expected 403, got {resp.status_code}: {resp.text}"
+            body_text = resp.text
+            assert priv_name not in body_text
+            assert other_course_name not in body_text
+            assert del_name not in body_text
+            assert m_priv["id"] not in body_text
+            assert m_c2["id"] not in body_text
+
+        # 核心防探测断言：全部 6 个响应的 JSON 体必须完全一致，无法区分是否存在或是否仅教师可见
+        canonical_body = r_nonexistent.json()
+        for resp in probed[1:]:
+            assert resp.json() == canonical_body, f"Oracle leak: {resp.json()} != {canonical_body}"
+
+        # 3) 兼容已有正常预览：学生访问 students 可见资料（m:<id> 与 f:<name>）仍返回 200 ready
+        r_s_pub_m = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_s1,
+            params={"doc_id": f"m:{m_pub['id']}"},
+        )
+        assert r_s_pub_m.status_code == 200
+        assert r_s_pub_m.json()["data"]["status"] == "ready"
+        assert r_s_pub_m.json()["data"]["file_name"] == pub_name
+
+        # 4) 授课教师依然保留完整诊断能力：teacher_only → ready，已删 m:<id> → deleted，跨课 m:<id> → deleted
+        r_t_priv = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_t,
+            params={"doc_id": f"m:{m_priv['id']}"},
+        )
+        assert r_t_priv.status_code == 200 and r_t_priv.json()["data"]["status"] == "ready"
+        r_t_del = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_t,
+            params={"doc_id": f"m:{m_del['id']}"},
+        )
+        assert r_t_del.status_code == 200 and r_t_del.json()["data"]["status"] == "deleted"
+        r_t_cross = client.get(
+            f"/api/knowledge/{sub1}/pages/resolve",
+            headers=h_t,
+            params={"doc_id": f"m:{m_c2['id']}"},
+        )
+        assert r_t_cross.status_code == 200 and r_t_cross.json()["data"]["status"] == "deleted"
